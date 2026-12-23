@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -32,7 +33,23 @@ from config import PUBLIC_FAPI_URL
 
 logger = logging.getLogger("binance_futures_bot.market_intel")
 
-HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CryptoSignalBot/2.0)"}
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; CryptoSignalBot/2.0)",
+    "Connection": "keep-alive",
+    "Accept-Encoding": "gzip, deflate",
+}
+_INTEL_TL = threading.local()
+
+
+def _get_session() -> requests.Session:
+    s = getattr(_INTEL_TL, "session", None)
+    if s is None:
+        s = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        s.mount("https://", adapter)
+        s.headers.update(HTTP_HEADERS)
+        _INTEL_TL.session = s
+    return s
 
 COIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "BTCUSDT": ("bitcoin", "btc"),
@@ -139,7 +156,7 @@ def _is_ci() -> bool:
 
 def fetch_fear_greed(timeout: int = 5) -> tuple[int | None, str | None, int | None]:
     try:
-        r = requests.get("https://api.alternative.me/fng/?limit=2", headers=HTTP_HEADERS, timeout=timeout)
+        r = _get_session().get("https://api.alternative.me/fng/?limit=2", headers=HTTP_HEADERS, timeout=timeout)
         if r.status_code != 200:
             return None, None, None
         data = r.json().get("data") or []
@@ -156,7 +173,7 @@ def fetch_fear_greed(timeout: int = 5) -> tuple[int | None, str | None, int | No
 
 def fetch_global_market(timeout: int = 5) -> tuple[float | None, float | None]:
     try:
-        r = requests.get("https://api.coingecko.com/api/v3/global", headers=HTTP_HEADERS, timeout=timeout)
+        r = _get_session().get("https://api.coingecko.com/api/v3/global", headers=HTTP_HEADERS, timeout=timeout)
         if r.status_code != 200:
             return None, None
         d = r.json().get("data") or {}
@@ -177,7 +194,7 @@ def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
     for src in endpoints:
         try:
             if src == "binance":
-                r = requests.get(
+                r = _get_session().get(
                     f"{PUBLIC_FAPI_URL}/fapi/v1/premiumIndex",
                     params={"symbol": symbol},
                     headers=HTTP_HEADERS,
@@ -188,7 +205,7 @@ def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
                     if rate is not None:
                         return round(float(rate) * 100.0, 4)
             else:
-                r = requests.get(
+                r = _get_session().get(
                     "https://www.okx.com/api/v5/public/funding-rate",
                     params={"instId": f"{ccy}-USDT-SWAP"},
                     headers=HTTP_HEADERS,
@@ -207,7 +224,7 @@ def fetch_okx_oi_and_change(symbol: str, timeout: int = 5) -> tuple[float | None
     """Return (current_oi_usd, oi_4h_change_pct) from OKX public rubik API."""
     ccy = _base_ccy(symbol)
     try:
-        r = requests.get(
+        r = _get_session().get(
             "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume",
             params={"ccy": ccy, "period": "1H"},
             headers=HTTP_HEADERS,
@@ -235,7 +252,7 @@ def fetch_okx_ls_ratio(symbol: str, timeout: int = 5) -> float | None:
     """Return global accounts Long/Short ratio from OKX public rubik API."""
     ccy = _base_ccy(symbol)
     try:
-        r = requests.get(
+        r = _get_session().get(
             "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
             params={"ccy": ccy, "period": "1H"},
             headers=HTTP_HEADERS,
@@ -259,7 +276,7 @@ def fetch_okx_taker_buy_pct(symbol: str, buckets: int = 4, timeout: int = 5) -> 
     """
     ccy = _base_ccy(symbol)
     try:
-        r = requests.get(
+        r = _get_session().get(
             "https://www.okx.com/api/v5/rubik/stat/taker-volume",
             params={"ccy": ccy, "instType": "CONTRACTS", "period": "1H"},
             headers=HTTP_HEADERS,
@@ -285,7 +302,7 @@ def fetch_okx_liquidations(symbol: str, timeout: int = 5) -> tuple[float | None,
     """Return (long_liq_usd, short_liq_usd) across recent filled OKX perp liquidation orders."""
     ccy = _base_ccy(symbol)
     try:
-        r = requests.get(
+        r = _get_session().get(
             "https://www.okx.com/api/v5/public/liquidation-orders",
             params={"instType": "SWAP", "uly": f"{ccy}-USDT", "state": "filled", "limit": 50},
             headers=HTTP_HEADERS,
@@ -320,7 +337,7 @@ def fetch_coinglass_cme_btc_oi(timeout: int = 5) -> float | None:
     if not api_key:
         return None
     try:
-        r = requests.get(
+        r = _get_session().get(
             "https://open-api-v4.coinglass.com/api/futures/open-interest/exchange-list",
             params={"symbol": "BTC"},
             headers={"CG-API-KEY": api_key, **HTTP_HEADERS},
@@ -350,7 +367,7 @@ def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[di
 
     for source, url in feeds:
         try:
-            r = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            r = _get_session().get(url, headers=HTTP_HEADERS, timeout=timeout)
             if r.status_code != 200:
                 continue
             root = ET.fromstring(r.content)

@@ -45,7 +45,7 @@ from config import (
     TELEGRAM_CHAT_ID,
 )
 from data_fetcher import fetch_futures_klines
-from indicators import adx, atr, donchian_channel, ema, rsi, sma
+from indicators import adx, atr, bollinger_bands, donchian_channel, ema, rsi, sma
 from logger_setup import setup_logger
 from market_intel import (
     CoinDerivatives,
@@ -56,6 +56,7 @@ from market_intel import (
     format_derivatives_block,
     format_macro_heartbeat,
 )
+from ml_ranker import MLMetaRanker, extract_feature_vector
 
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
@@ -80,11 +81,12 @@ HTF_MAP: dict[str, str] = {
     "1h": "4h",
     "4h": "1d",
 }
+# Compact single-request windows (~280-336 bars) minimize HTTP payload size & RTT
 LOOKBACK_DAYS: dict[str, int] = {
-    "15m": 10,
-    "30m": 14,   # ~672 bars
-    "1h": 24,    # ~576 bars
-    "4h": 75,    # ~450 bars
+    "15m": 4,    # ~384 bars
+    "30m": 7,    # ~336 bars
+    "1h": 12,    # ~288 bars
+    "4h": 30,    # ~180 bars
 }
 VALIDITY_MINUTES: dict[str, int] = {
     "15m": 30,
@@ -125,7 +127,7 @@ GRADE_RISK_PCT: dict[str, float] = {
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 3            # Top-N cap across 30 pairs avoids BTC-correlated spam
+MAX_ALERTS_PER_SCAN: int = 5            # Up to 5 top ML-ranked trade calls per scan (max 1 per coin)
 COOLDOWN_SECONDS: dict[str, int] = {
     "15m": 45 * 60,
     "30m": 90 * 60,
@@ -140,7 +142,7 @@ class TradeSignal:
     timeframe: str
     setup_type: str      # "Trend Pullback" or "Volume Breakout"
     direction: str       # "LONG" or "SHORT"
-    grade: str           # "A+" or "A"
+    grade: str           # "A+", "A", "B+", "B", "C+", "C"
     score: int           # 0..100 confluence score
     bar_ts: str
     htf_bias: str        # "BULL", "BEAR", "NEUTRAL"
@@ -172,6 +174,9 @@ class TradeSignal:
     notes: list[str]
     btc_1h_bias: str = "NEUTRAL"
     derivatives_block: str = ""
+    ml_prob: float = 0.50
+    expected_r: float = 0.0
+    sweep_detected: bool = False
 
 
 def _macd_histogram(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.Series:
@@ -291,8 +296,9 @@ def evaluate_symbol_timeframe(
     funding_rate_pct: float | None = None,
     min_pullback_score: int = MIN_PULLBACK_SCORE,
     min_breakout_score: int = MIN_BREAKOUT_SCORE,
+    ml_model: MLMetaRanker | None = None,
 ) -> TradeSignal | None:
-    """Score the latest CLOSED candle for Grade A / A+ Trend-Pullback or Volume-Breakout setup."""
+    """Score the latest CLOSED candle using Confluence + optional pure-NumPy ML Meta-Labeler."""
     if len(df) < 210:
         return None
 
@@ -310,8 +316,11 @@ def evaluate_symbol_timeframe(
     e200 = ema(close, 200)
     adx_s, pdi_s, mdi_s = adx(closed, 14)
     atr_s = atr(closed, 14)
+    atr_med_s = atr_s.rolling(80, min_periods=20).median()
     rsi_s = rsi(close, 14)
     mh_s = _macd_histogram(close)
+    _, _, _, bb_bw_s = bollinger_bands(close, 20, 2.0)
+    bb_bw_avg_s = bb_bw_s.rolling(40, min_periods=10).mean()
     dc_u, dc_l, _ = donchian_channel(closed, 20)
     vol_sma = sma(vol, 20).shift(1)
 
@@ -327,6 +336,10 @@ def evaluate_symbol_timeframe(
     e20_v, e50_v, e200_v = float(e20.iloc[i]), float(e50.iloc[i]), float(e200.iloc[i])
     adx_v, pdi_v, mdi_v = float(adx_s.iloc[i]), float(pdi_s.iloc[i]), float(mdi_s.iloc[i])
     atr_v, rsi_v = float(atr_s.iloc[i]), float(rsi_s.iloc[i])
+    atr_med_v = float(atr_med_s.iloc[i]) if pd.notna(atr_med_s.iloc[i]) else atr_v
+    rsi_prev3 = float(rsi_s.iloc[max(0, i - 3)])
+    bb_bw_v = float(bb_bw_s.iloc[i]) if pd.notna(bb_bw_s.iloc[i]) else 0.0
+    bb_bw_avg_v = float(bb_bw_avg_s.iloc[i]) if pd.notna(bb_bw_avg_s.iloc[i]) else bb_bw_v
     mh_v, mh_prev = float(mh_s.iloc[i]), float(mh_s.iloc[i - 1])
     dc_uv, dc_lv = float(dc_u.iloc[i]), float(dc_l.iloc[i])
 
@@ -339,6 +352,12 @@ def evaluate_symbol_timeframe(
     # Structural swing high/low of previous 10 closed bars
     swing_low = float(low.iloc[max(0, i - 10):i].min())
     swing_high = float(high.iloc[max(0, i - 10):i].max())
+    prior_low_15 = float(low.iloc[max(0, i - 20):max(1, i - 3)].min())
+    prior_high_15 = float(high.iloc[max(0, i - 20):max(1, i - 3)].max())
+    recent_low_4 = float(low.iloc[max(0, i - 3):i + 1].min())
+    recent_high_4 = float(high.iloc[max(0, i - 3):i + 1].max())
+    long_sweep = (recent_low_4 < prior_low_15) and (c > prior_low_15)
+    short_sweep = (recent_high_4 > prior_high_15) and (c < prior_high_15)
 
     # Confluence score LONG (0..100)
     l_score = 0
@@ -505,6 +524,45 @@ def evaluate_symbol_timeframe(
         elif direction == "SHORT" and funding_rate_pct < -0.05:
             notes.append(f"Negative funding ({funding_rate_pct:+.3f}%) — shorts crowded")
 
+    sweep_detected = bool(long_sweep if direction == "LONG" else short_sweep)
+    ml_prob = 0.50
+    expected_r = 0.0
+    if ml_model is not None and ml_model.loaded:
+        try:
+            utc_hour = int(pd.to_datetime(bar_ts, utc=True).hour)
+        except Exception:
+            utc_hour = datetime.now(timezone.utc).hour
+        feat_vec = extract_feature_vector(
+            direction=direction,
+            close=c,
+            open_=o,
+            high=h,
+            low=lo,
+            e20=e20_v,
+            e50=e50_v,
+            e200=e200_v,
+            adx_v=adx_v,
+            pdi=pdi_v,
+            mdi=mdi_v,
+            rsi_v=rsi_v,
+            rsi_prev3=rsi_prev3,
+            mh=mh_v,
+            mh_prev=mh_prev,
+            atr_v=atr_v,
+            atr_med=atr_med_v,
+            bb_width=bb_bw_v,
+            bb_width_avg=bb_bw_avg_v,
+            vol_ratio=vol_ratio,
+            htf_bias=htf_bias,
+            btc_bias=btc_bias if symbol != "BTCUSDT" else htf_bias,
+            stop_dist=stop_dist,
+            utc_hour=utc_hour,
+            sweep_flag=1.0 if sweep_detected else 0.0,
+        )
+        ml_prob = round(ml_model.predict_proba(feat_vec), 3)
+        fee_r = (entry * ROUND_TRIP_FEE_RATE) / stop_dist if stop_dist > 0 else 0.08
+        expected_r = round(ml_model.expected_value_r(ml_prob, fee_r=fee_r), 3)
+
     return TradeSignal(
         symbol=symbol,
         timeframe=timeframe,
@@ -540,6 +598,9 @@ def evaluate_symbol_timeframe(
         approx_liq_price=approx_liq,
         validity_mins=VALIDITY_MINUTES.get(timeframe, 60),
         notes=notes,
+        ml_prob=ml_prob,
+        expected_r=expected_r,
+        sweep_detected=sweep_detected,
     )
 
 
@@ -564,6 +625,9 @@ def format_signal_card(s: TradeSignal) -> str:
     else:
         grade_note = ""
 
+    sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
+    ml_line = f"🤖 <b>AI/ML:</b> <code>{s.ml_prob * 100:.1f}%</code> win · E[R] <code>{s.expected_r:+.2f}R</code>{sweep_tag}\n"
+
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
         f"{s.setup_type} · Isolated <b>{s.leverage}x</b> · {spot_badge}{grade_note}\n"
@@ -578,6 +642,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"   TP2 (2.5R)  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
         f"   TP3 (3.5R)  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{ml_line}"
         f"💼 <b>Sizing:</b> ~{s.suggested_wallet_margin_pct:.0f}% wallet margin ({grade_risk:.2f}% risk)\n"
         f"⚡️ Est. Liq ({s.leverage}x): <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 4H: <b>{s.htf_bias}</b> · BTC 4H/1H: <b>{s.btc_bias}/{s.btc_1h_bias}</b>\n"
@@ -690,12 +755,15 @@ def scan_market_once(
             logger.warning("Fetch failed %s %s: %s", sym, tf, exc)
             return pair, None
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=16) as pool:
         futures = [pool.submit(_fetch, p) for p in needed_pairs]
         for fut in as_completed(futures):
             pair, df = fut.result()
             if df is not None and not df.empty:
                 data_cache[pair] = df
+
+    fetch_ms = (time.monotonic() - t0) * 1000.0
+    ml_model = MLMetaRanker.load()
 
     btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
     btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
@@ -724,6 +792,7 @@ def scan_market_once(
                 df=df,
                 htf_bias=htf_bias,
                 btc_bias=btc_bias,
+                ml_model=ml_model,
             )
             if sig is None:
                 continue
@@ -735,9 +804,12 @@ def scan_market_once(
             sig.btc_1h_bias = _bias_label(btc_1h_bias)
             candidates.append(sig)
 
-    # Sort best Grade A+ / highest confluence score first, cap at MAX_ALERTS_PER_SCAN
-    candidates.sort(key=lambda s: (s.score, s.vol_ratio), reverse=True)
-    # Keep at most 1 signal per symbol so we don't alert BTC 30m + BTC 1h simultaneously
+    # Smart hybrid ranking: 60% calibrated ML P(Win) + 40% multi-TF Confluence score
+    candidates.sort(
+        key=lambda s: ((s.ml_prob * 100.0 * 0.60) + (s.score * 0.40), s.ml_prob, s.score),
+        reverse=True,
+    )
+    # Keep at most 1 signal per symbol, up to MAX_ALERTS_PER_SCAN (5)
     selected: list[TradeSignal] = []
     seen_symbols: set[str] = set()
     for c in candidates:
@@ -748,21 +820,34 @@ def scan_market_once(
         if len(selected) >= MAX_ALERTS_PER_SCAN:
             break
 
-    # Fetch live Macro / Derivatives / News intel ONLY when alerting or sending manual heartbeat
+    # Fetch live Macro / Derivatives / News intel in PARALLEL for minimal RTT
     macro: MacroIntel | None = None
+    coin_intel_map: dict[str, CoinDerivatives] = {}
     if selected or send_heartbeat:
         macro = fetch_macro_intel()
+    if selected:
+        with ThreadPoolExecutor(max_workers=min(len(selected), 6)) as pool:
+            f_map = {
+                pool.submit(fetch_coin_derivatives, sig.symbol, macro): sig.symbol
+                for sig in selected
+            }
+            for fut in as_completed(f_map):
+                sym_key = f_map[fut]
+                try:
+                    coin_intel_map[sym_key] = fut.result()
+                except Exception as exc:
+                    logger.warning("Derivatives fetch warning for %s: %s", sym_key, exc)
 
     for sig in selected:
-        cd = fetch_coin_derivatives(sig.symbol, macro=macro)
+        cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         sig.funding_rate_pct = cd.funding_pct
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
         sig.derivatives_block = format_derivatives_block(cd, macro)
 
         card = format_signal_card(sig)
         logger.info(
-            "ALERT [%s %d]: %s %s %s (%s) lev=%dx entry=%.4f sl=-%.1f%%m tp2=+%.1f%%m(net)",
-            sig.grade, sig.score, sig.direction, sig.symbol, sig.timeframe,
+            "ALERT [%s %d | ML %.1f%%]: %s %s %s (%s) lev=%dx entry=%.4f sl=-%.1f%%m tp2=+%.1f%%m(net)",
+            sig.grade, sig.score, sig.ml_prob * 100.0, sig.direction, sig.symbol, sig.timeframe,
             sig.setup_type, sig.leverage, sig.entry, sig.margin_risk_pct, sig.tp2_net_margin_pct,
         )
         print("\n" + card + "\n")
@@ -776,10 +861,12 @@ def scan_market_once(
 
     save_state(state, state_path)
     elapsed = time.monotonic() - t0
+    avg_rtt = fetch_ms / max(len(data_cache), 1)
     logger.info(
-        "Scan done in %.2fs | %d fetched | %d candidates | %d sent | BTC 4h=%s 1h=%s",
-        elapsed, len(data_cache), len(candidates), len(selected),
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d candidates | %d sent | BTC 4h=%s 1h=%s | ML=%s",
+        elapsed, fetch_ms, avg_rtt, len(data_cache), len(candidates), len(selected),
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
+        "ON" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:

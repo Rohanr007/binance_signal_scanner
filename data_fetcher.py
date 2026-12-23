@@ -49,16 +49,38 @@ def _normalize_df(rows: list[list]) -> pd.DataFrame:
     return df
 
 
+_THREAD_LOCAL = __import__("threading").local()
+
+
+def _get_pooled_session() -> requests.Session:
+    """Return a thread-local persistent HTTP Keep-Alive session with connection pooling."""
+    session = getattr(_THREAD_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update(
+            {
+                "User-Agent": "binance-futures-suite/2.0",
+                "Connection": "keep-alive",
+                "Accept-Encoding": "gzip, deflate",
+            }
+        )
+        _THREAD_LOCAL.session = session
+    return session
+
+
 def fetch_futures_klines(
     symbol: str,
     interval: str,
-    days: int = 60,
+    days: int = 90,
     base_url: str = PUBLIC_FAPI_URL,
     limit_per_request: int = 1500,
     use_cache: bool = True,
     cache_dir: Path = CACHE_DIR,
     max_retries: int = 5,
-    timeout: int = 15,
+    timeout: int = 10,
 ) -> pd.DataFrame:
     """Fetch paginated historical klines from Binance USDⓈ-M Futures public API.
 
@@ -106,8 +128,7 @@ def fetch_futures_klines(
     endpoint_idx = 0
     url = endpoints[endpoint_idx]
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": "binance-futures-suite/1.0"})
+    session = _get_pooled_session()
 
     all_rows: list[list] = []
     cursor = start_ms
