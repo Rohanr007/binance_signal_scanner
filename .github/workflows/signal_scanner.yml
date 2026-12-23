@@ -46,6 +46,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          COINGLASS_API_KEY: ${{ secrets.COINGLASS_API_KEY }}
         run: |
           if [ "${{ github.event.inputs.heartbeat }}" = "true" ]; then
             python3 signal_bot.py --heartbeat

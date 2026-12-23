@@ -1,0 +1,555 @@
+"""Free, open-access Crypto Macro, Derivatives & Headline Intelligence module.
+
+Aggregates real-time public market intelligence with zero paid API keys required:
+- Crypto Fear & Greed Index (alternative.me)
+- BTC Dominance % & Total Market Cap 24h % (CoinGecko public global API)
+- Open Interest (USD) & 4h OI Change % (OKX public rubik / Binance fapi)
+- Long / Short Account Ratio (OKX public rubik / Binance fapi)
+- Taker Buy / Sell Volume Flow over last 4h (OKX public rubik: [ts, sellVol, buyVol])
+- Perpetual Funding Rate % (OKX public / Binance fapi)
+- Recent Filled Liquidations (long vs short count & notional USD, OKX public)
+- Breaking Headlines Scan (Cointelegraph RSS + Cryptonews RSS via stdlib XML)
+- Optional CoinGlass CME BTC Futures OI hook (auto-activates if COINGLASS_API_KEY is set)
+
+All network calls use tight timeouts and fail gracefully so a single slow endpoint
+never delays or breaks trade signal alerts.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from typing import Any
+
+import requests
+
+from config import PUBLIC_FAPI_URL
+
+logger = logging.getLogger("binance_futures_bot.market_intel")
+
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CryptoSignalBot/2.0)"}
+
+COIN_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "BTCUSDT": ("bitcoin", "btc"),
+    "ETHUSDT": ("ethereum", "eth", "ether"),
+    "SOLUSDT": ("solana", "sol"),
+    "BNBUSDT": ("bnb", "binance"),
+    "XRPUSDT": ("xrp", "ripple"),
+    "DOGEUSDT": ("dogecoin", "doge"),
+    "ADAUSDT": ("cardano", "ada"),
+    "AVAXUSDT": ("avalanche", "avax"),
+    "LINKUSDT": ("chainlink", "link"),
+    "SUIUSDT": ("sui ", "sui's", "sui network", "sui token"),
+}
+MACRO_KEYWORDS: tuple[str, ...] = (
+    "fed", "fomc", "cpi", "inflation", "rate hike", "rate cut",
+    "sec ", "etf", "hack", "exploit", "tariff", "liquidation", "ban",
+)
+
+
+@dataclass
+class MacroIntel:
+    fear_greed_value: int | None = None
+    fear_greed_label: str | None = None
+    fear_greed_prev: int | None = None
+    btc_dominance_pct: float | None = None
+    mcap_24h_pct: float | None = None
+    btc_oi_usd: float | None = None
+    btc_oi_4h_pct: float | None = None
+    btc_ls_ratio: float | None = None
+    btc_taker_buy_pct: float | None = None
+    btc_funding_pct: float | None = None
+    btc_liq_longs_usd: float | None = None
+    btc_liq_shorts_usd: float | None = None
+    cme_btc_oi_usd: float | None = None
+    headlines: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class CoinDerivatives:
+    symbol: str
+    oi_usd: float | None = None
+    oi_4h_pct: float | None = None
+    ls_ratio: float | None = None
+    taker_buy_pct: float | None = None
+    funding_pct: float | None = None
+    liq_longs_usd: float | None = None
+    liq_shorts_usd: float | None = None
+    matched_headlines: list[str] = field(default_factory=list)
+
+
+def _base_ccy(symbol: str) -> str:
+    clean = symbol.upper().replace("/", "").replace(":USDT", "")
+    return clean[:-4] if clean.endswith("USDT") else clean
+
+
+def _fmt_compact_usd(val: float | None) -> str:
+    if val is None:
+        return "N/A"
+    abs_v = abs(val)
+    if abs_v >= 1e9:
+        return f"${val / 1e9:.2f}B"
+    if abs_v >= 1e6:
+        return f"${val / 1e6:.2f}M"
+    if abs_v >= 1e3:
+        return f"${val / 1e3:.0f}K"
+    return f"${val:.0f}"
+
+
+def _is_ci() -> bool:
+    return os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+
+
+def fetch_fear_greed(timeout: int = 5) -> tuple[int | None, str | None, int | None]:
+    try:
+        r = requests.get("https://api.alternative.me/fng/?limit=2", headers=HTTP_HEADERS, timeout=timeout)
+        if r.status_code != 200:
+            return None, None, None
+        data = r.json().get("data") or []
+        if not data:
+            return None, None, None
+        val = int(data[0]["value"])
+        label = str(data[0].get("value_classification", ""))
+        prev = int(data[1]["value"]) if len(data) > 1 else None
+        return val, label, prev
+    except Exception as exc:
+        logger.debug("Fear & Greed fetch failed: %s", exc)
+        return None, None, None
+
+
+def fetch_global_market(timeout: int = 5) -> tuple[float | None, float | None]:
+    try:
+        r = requests.get("https://api.coingecko.com/api/v3/global", headers=HTTP_HEADERS, timeout=timeout)
+        if r.status_code != 200:
+            return None, None
+        d = r.json().get("data") or {}
+        btc_dom = d.get("market_cap_percentage", {}).get("btc")
+        mcap_24h = d.get("market_cap_change_percentage_24h_usd")
+        return (
+            round(float(btc_dom), 2) if btc_dom is not None else None,
+            round(float(mcap_24h), 2) if mcap_24h is not None else None,
+        )
+    except Exception as exc:
+        logger.debug("CoinGecko global fetch failed: %s", exc)
+        return None, None
+
+
+def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
+    endpoints = ["okx", "binance"] if _is_ci() else ["binance", "okx"]
+    ccy = _base_ccy(symbol)
+    for src in endpoints:
+        try:
+            if src == "binance":
+                r = requests.get(
+                    f"{PUBLIC_FAPI_URL}/fapi/v1/premiumIndex",
+                    params={"symbol": symbol},
+                    headers=HTTP_HEADERS,
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    rate = r.json().get("lastFundingRate")
+                    if rate is not None:
+                        return round(float(rate) * 100.0, 4)
+            else:
+                r = requests.get(
+                    "https://www.okx.com/api/v5/public/funding-rate",
+                    params={"instId": f"{ccy}-USDT-SWAP"},
+                    headers=HTTP_HEADERS,
+                    timeout=timeout,
+                )
+                if r.status_code == 200:
+                    data = r.json().get("data") or []
+                    if data and data[0].get("fundingRate") is not None:
+                        return round(float(data[0]["fundingRate"]) * 100.0, 4)
+        except Exception:
+            continue
+    return None
+
+
+def fetch_okx_oi_and_change(symbol: str, timeout: int = 5) -> tuple[float | None, float | None]:
+    """Return (current_oi_usd, oi_4h_change_pct) from OKX public rubik API."""
+    ccy = _base_ccy(symbol)
+    try:
+        r = requests.get(
+            "https://www.okx.com/api/v5/rubik/stat/contracts/open-interest-volume",
+            params={"ccy": ccy, "period": "1H"},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None, None
+        rows = r.json().get("data") or []
+        if not rows:
+            return None, None
+        # Rows are newest-first: [ts, oiUsd, volUsd]
+        cur_oi = float(rows[0][1])
+        oi_4h_pct = None
+        if len(rows) >= 5:
+            prev_oi = float(rows[4][1])
+            if prev_oi > 0:
+                oi_4h_pct = round(((cur_oi - prev_oi) / prev_oi) * 100.0, 2)
+        return cur_oi, oi_4h_pct
+    except Exception as exc:
+        logger.debug("OKX OI fetch failed for %s: %s", symbol, exc)
+        return None, None
+
+
+def fetch_okx_ls_ratio(symbol: str, timeout: int = 5) -> float | None:
+    """Return global accounts Long/Short ratio from OKX public rubik API."""
+    ccy = _base_ccy(symbol)
+    try:
+        r = requests.get(
+            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
+            params={"ccy": ccy, "period": "1H"},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        rows = r.json().get("data") or []
+        if not rows:
+            return None
+        return round(float(rows[0][1]), 2)
+    except Exception as exc:
+        logger.debug("OKX L/S ratio fetch failed for %s: %s", symbol, exc)
+        return None
+
+
+def fetch_okx_taker_buy_pct(symbol: str, buckets: int = 4, timeout: int = 5) -> float | None:
+    """Return aggressive taker buy share (%) over the last N 1H buckets.
+
+    IMPORTANT: Per OKX docs, rubik/stat/taker-volume returns [ts, sellVol, buyVol] (sell FIRST!).
+    """
+    ccy = _base_ccy(symbol)
+    try:
+        r = requests.get(
+            "https://www.okx.com/api/v5/rubik/stat/taker-volume",
+            params={"ccy": ccy, "instType": "CONTRACTS", "period": "1H"},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        rows = (r.json().get("data") or [])[:buckets]
+        if not rows:
+            return None
+        sell_sum = sum(float(row[1]) for row in rows)
+        buy_sum = sum(float(row[2]) for row in rows)
+        total = buy_sum + sell_sum
+        if total <= 0:
+            return None
+        return round((buy_sum / total) * 100.0, 1)
+    except Exception as exc:
+        logger.debug("OKX taker volume fetch failed for %s: %s", symbol, exc)
+        return None
+
+
+def fetch_okx_liquidations(symbol: str, timeout: int = 5) -> tuple[float | None, float | None]:
+    """Return (long_liq_usd, short_liq_usd) across recent filled OKX perp liquidation orders."""
+    ccy = _base_ccy(symbol)
+    try:
+        r = requests.get(
+            "https://www.okx.com/api/v5/public/liquidation-orders",
+            params={"instType": "SWAP", "uly": f"{ccy}-USDT", "state": "filled", "limit": 50},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None, None
+        groups = r.json().get("data") or []
+        long_usd = 0.0
+        short_usd = 0.0
+        for g in groups:
+            for d in g.get("details") or []:
+                pos_side = str(d.get("posSide") or "").lower()
+                px = float(d.get("bkPx") or 0.0)
+                sz = float(d.get("sz") or 0.0)
+                # Note: OKX SWAP contract sizes vary (BTC=0.01 BTC, ETH=0.1 ETH, SOL=1 SOL)
+                ct_mult = {"BTC": 0.01, "ETH": 0.1, "BNB": 0.01}.get(ccy, 1.0)
+                notional = px * sz * ct_mult
+                if pos_side == "long":
+                    long_usd += notional
+                elif pos_side == "short":
+                    short_usd += notional
+        return round(long_usd, 0), round(short_usd, 0)
+    except Exception as exc:
+        logger.debug("OKX liquidation fetch failed for %s: %s", symbol, exc)
+        return None, None
+
+
+def fetch_coinglass_cme_btc_oi(timeout: int = 5) -> float | None:
+    """Optional hook: fetches CME BTC Futures OI if COINGLASS_API_KEY is configured."""
+    api_key = os.getenv("COINGLASS_API_KEY", "").strip()
+    if not api_key:
+        return None
+    try:
+        r = requests.get(
+            "https://open-api-v4.coinglass.com/api/futures/open-interest/exchange-list",
+            params={"symbol": "BTC"},
+            headers={"CG-API-KEY": api_key, **HTTP_HEADERS},
+            timeout=timeout,
+        )
+        if r.status_code != 200:
+            return None
+        for row in r.json().get("data") or []:
+            if str(row.get("exchange", "")).upper() == "CME":
+                oi = row.get("open_interest_usd") or row.get("openInterest")
+                if oi is not None:
+                    return float(oi)
+    except Exception as exc:
+        logger.debug("CoinGlass CME OI fetch failed: %s", exc)
+    return None
+
+
+def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[dict[str, str]]:
+    """Fetch recent crypto headlines from public RSS feeds (Cointelegraph + Cryptonews)."""
+    feeds = [
+        ("Cointelegraph", "https://cointelegraph.com/rss"),
+        ("Cryptonews", "https://cryptonews.com/news/feed/"),
+    ]
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    results: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+
+    for source, url in feeds:
+        try:
+            r = requests.get(url, headers=HTTP_HEADERS, timeout=timeout)
+            if r.status_code != 200:
+                continue
+            root = ET.fromstring(r.content)
+            for item in root.findall("./channel/item")[:15]:
+                title = (item.findtext("title") or "").strip()
+                pub = (item.findtext("pubDate") or "").strip()
+                if not title or title.lower() in seen_titles:
+                    continue
+                if pub:
+                    try:
+                        dt = parsedate_to_datetime(pub)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        if dt < cutoff:
+                            continue
+                    except Exception:
+                        pass
+                seen_titles.add(title.lower())
+                results.append({"source": source, "title": title, "pubDate": pub})
+        except Exception as exc:
+            logger.debug("RSS fetch failed (%s): %s", source, exc)
+    return results
+
+
+def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2) -> list[str]:
+    """Match coin-specific or high-impact macro headlines for a given symbol."""
+    coin_kws = COIN_KEYWORDS.get(symbol.upper(), (_base_ccy(symbol).lower(),))
+    hits: list[str] = []
+    # Prioritize coin-specific headlines first, then major macro headlines
+    for h in headlines:
+        t_low = h["title"].lower()
+        if any(kw in t_low for kw in coin_kws):
+            hits.append(h["title"][:95])
+            if len(hits) >= limit:
+                return hits
+    for h in headlines:
+        t_low = h["title"].lower()
+        if any(kw in t_low for kw in MACRO_KEYWORDS) and h["title"][:95] not in hits:
+            hits.append(h["title"][:95])
+            if len(hits) >= limit:
+                return hits
+    return hits
+
+
+def fetch_macro_intel() -> MacroIntel:
+    """Fetch global sentiment, BTC dominance, BTC derivatives, optional CME OI, and headlines."""
+    intel = MacroIntel()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        f_fg = pool.submit(fetch_fear_greed)
+        f_gl = pool.submit(fetch_global_market)
+        f_oi = pool.submit(fetch_okx_oi_and_change, "BTCUSDT")
+        f_ls = pool.submit(fetch_okx_ls_ratio, "BTCUSDT")
+        f_tk = pool.submit(fetch_okx_taker_buy_pct, "BTCUSDT")
+        f_fr = pool.submit(fetch_funding_rate_pct, "BTCUSDT")
+        f_lq = pool.submit(fetch_okx_liquidations, "BTCUSDT")
+        f_cm = pool.submit(fetch_coinglass_cme_btc_oi)
+        f_nw = pool.submit(fetch_recent_headlines)
+
+        intel.fear_greed_value, intel.fear_greed_label, intel.fear_greed_prev = f_fg.result()
+        intel.btc_dominance_pct, intel.mcap_24h_pct = f_gl.result()
+        intel.btc_oi_usd, intel.btc_oi_4h_pct = f_oi.result()
+        intel.btc_ls_ratio = f_ls.result()
+        intel.btc_taker_buy_pct = f_tk.result()
+        intel.btc_funding_pct = f_fr.result()
+        intel.btc_liq_longs_usd, intel.btc_liq_shorts_usd = f_lq.result()
+        intel.cme_btc_oi_usd = f_cm.result()
+        intel.headlines = f_nw.result()
+    return intel
+
+
+def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> CoinDerivatives:
+    """Fetch coin-level OI, L/S ratio, taker flow, funding, liquidations, and news hits."""
+    if symbol == "BTCUSDT" and macro is not None:
+        return CoinDerivatives(
+            symbol=symbol,
+            oi_usd=macro.btc_oi_usd,
+            oi_4h_pct=macro.btc_oi_4h_pct,
+            ls_ratio=macro.btc_ls_ratio,
+            taker_buy_pct=macro.btc_taker_buy_pct,
+            funding_pct=macro.btc_funding_pct,
+            liq_longs_usd=macro.btc_liq_longs_usd,
+            liq_shorts_usd=macro.btc_liq_shorts_usd,
+            matched_headlines=match_headlines(symbol, macro.headlines),
+        )
+
+    cd = CoinDerivatives(symbol=symbol)
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_oi = pool.submit(fetch_okx_oi_and_change, symbol)
+        f_ls = pool.submit(fetch_okx_ls_ratio, symbol)
+        f_tk = pool.submit(fetch_okx_taker_buy_pct, symbol)
+        f_fr = pool.submit(fetch_funding_rate_pct, symbol)
+        f_lq = pool.submit(fetch_okx_liquidations, symbol)
+
+        cd.oi_usd, cd.oi_4h_pct = f_oi.result()
+        cd.ls_ratio = f_ls.result()
+        cd.taker_buy_pct = f_tk.result()
+        cd.funding_pct = f_fr.result()
+        cd.liq_longs_usd, cd.liq_shorts_usd = f_lq.result()
+    if macro is not None and macro.headlines:
+        cd.matched_headlines = match_headlines(symbol, macro.headlines)
+    return cd
+
+
+def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str]:
+    """Generate concise, honest crowding / squeeze / news flags for a trade alert."""
+    notes: list[str] = []
+    if cd.funding_pct is not None:
+        if direction == "LONG" and cd.funding_pct > 0.05:
+            notes.append(f"High funding ({cd.funding_pct:+.3f}%) — longs crowded")
+        elif direction == "SHORT" and cd.funding_pct < -0.05:
+            notes.append(f"Neg funding ({cd.funding_pct:+.3f}%) — shorts crowded")
+
+    if cd.ls_ratio is not None:
+        if direction == "LONG" and cd.ls_ratio >= 2.5:
+            notes.append(f"Retail heavily long (L/S {cd.ls_ratio:.2f}) — watch flush")
+        elif direction == "SHORT" and cd.ls_ratio <= 0.55:
+            notes.append(f"Retail heavily short (L/S {cd.ls_ratio:.2f}) — squeeze risk")
+
+    if cd.oi_4h_pct is not None:
+        if direction == "LONG" and cd.oi_4h_pct <= -1.0:
+            notes.append(f"OI falling ({cd.oi_4h_pct:+.2f}%) — short covering")
+        elif direction == "SHORT" and cd.oi_4h_pct <= -1.0:
+            notes.append(f"OI falling ({cd.oi_4h_pct:+.2f}%) — long flush")
+
+    return notes
+
+
+def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> str:
+    """Compact HTML block summarizing coin derivatives + macro sentiment + headlines."""
+    lines: list[str] = []
+
+    oi_part = f"OI <code>{_fmt_compact_usd(cd.oi_usd)}</code>"
+    if cd.oi_4h_pct is not None:
+        oi_part += f" (4h <code>{cd.oi_4h_pct:+.2f}%</code>)"
+    ls_part = f"L/S <code>{cd.ls_ratio:.2f}</code>" if cd.ls_ratio is not None else "L/S <code>N/A</code>"
+    lines.append(f"🧲 {oi_part} · {ls_part}")
+
+    flow_parts: list[str] = []
+    if cd.taker_buy_pct is not None:
+        flow_parts.append(f"Taker Buy <code>{cd.taker_buy_pct:.1f}%</code>")
+    if cd.funding_pct is not None:
+        flow_parts.append(f"Fund <code>{cd.funding_pct:+.3f}%</code>")
+    if flow_parts:
+        lines.append("💸 " + " · ".join(flow_parts))
+
+    if cd.liq_longs_usd is not None and cd.liq_shorts_usd is not None and (cd.liq_longs_usd + cd.liq_shorts_usd) > 0:
+        lines.append(
+            f"💥 Recent Liqs: Long <code>{_fmt_compact_usd(cd.liq_longs_usd)}</code> · "
+            f"Short <code>{_fmt_compact_usd(cd.liq_shorts_usd)}</code>"
+        )
+
+    if macro is not None:
+        m_parts: list[str] = []
+        if macro.fear_greed_value is not None:
+            m_parts.append(f"F&amp;G <code>{macro.fear_greed_value}</code> ({macro.fear_greed_label})")
+        if macro.btc_dominance_pct is not None:
+            m_parts.append(f"BTC.D <code>{macro.btc_dominance_pct:.1f}%</code>")
+        if macro.cme_btc_oi_usd is not None:
+            m_parts.append(f"CME OI <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
+        if m_parts:
+            lines.append("🌍 " + " · ".join(m_parts))
+
+    if cd.matched_headlines:
+        safe_title = (
+            cd.matched_headlines[0]
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+        )
+        lines.append(f"📰 <i>{safe_title}</i>")
+
+    return "\n".join(lines)
+
+
+def format_macro_heartbeat(
+    macro: MacroIntel,
+    btc_price: float | None,
+    btc_24h_pct: float | None,
+    btc_4h_bias: str,
+    btc_1h_bias: str,
+    scanned_pairs: int,
+    elapsed_s: float,
+    min_score: int,
+    ist_now: str,
+) -> str:
+    """Clean Market Pulse card sent on manual heartbeat when 0 Grade A setups trigger."""
+    fg_str = "N/A"
+    if macro.fear_greed_value is not None:
+        delta = ""
+        if macro.fear_greed_prev is not None:
+            d = macro.fear_greed_value - macro.fear_greed_prev
+            delta = f" (prev {macro.fear_greed_prev}, {d:+d})"
+        fg_str = f"<b>{macro.fear_greed_value}/100</b> — {macro.fear_greed_label}{delta}"
+
+    btc_px_str = f"<code>${btc_price:,.2f}</code>" if btc_price is not None else "N/A"
+    btc_chg_str = f" ({btc_24h_pct:+.2f}% 24h)" if btc_24h_pct is not None else ""
+    dom_str = f"<code>{macro.btc_dominance_pct:.1f}%</code>" if macro.btc_dominance_pct is not None else "N/A"
+    mcap_str = f"<code>{macro.mcap_24h_pct:+.2f}%</code>" if macro.mcap_24h_pct is not None else "N/A"
+    oi_str = f"<code>{_fmt_compact_usd(macro.btc_oi_usd)}</code>"
+    if macro.btc_oi_4h_pct is not None:
+        oi_str += f" (4h <code>{macro.btc_oi_4h_pct:+.2f}%</code>)"
+    ls_str = f"<code>{macro.btc_ls_ratio:.2f}</code>" if macro.btc_ls_ratio is not None else "N/A"
+    tk_str = f"<code>{macro.btc_taker_buy_pct:.1f}%</code>" if macro.btc_taker_buy_pct is not None else "N/A"
+    fr_str = f"<code>{macro.btc_funding_pct:+.3f}%</code>" if macro.btc_funding_pct is not None else "N/A"
+
+    lines = [
+        f"🧭 <b>MARKET PULSE · No Grade A Setup Yet</b>",
+        f"━━━━━━━━━━━━━━━━━━━━",
+        f"₿ <b>BTC:</b> {btc_px_str}{btc_chg_str}",
+        f"📈 Trend: 4H <b>{btc_4h_bias}</b> · 1H <b>{btc_1h_bias}</b>",
+        f"😱 Fear &amp; Greed: {fg_str}",
+        f"🌐 BTC.D: {dom_str} · Total MCap 24h: {mcap_str}",
+        f"━━━━━━━━━━━━━━━━━━━━",
+        f"🧲 BTC OI (OKX): {oi_str}",
+        f"⚖️ L/S Ratio: {ls_str} · Taker Buy: {tk_str}",
+        f"💸 Funding: {fr_str}",
+    ]
+    if macro.btc_liq_longs_usd is not None and macro.btc_liq_shorts_usd is not None:
+        lines.append(
+            f"💥 Recent Liqs: L <code>{_fmt_compact_usd(macro.btc_liq_longs_usd)}</code> · "
+            f"S <code>{_fmt_compact_usd(macro.btc_liq_shorts_usd)}</code>"
+        )
+    if macro.cme_btc_oi_usd is not None:
+        lines.append(f"🏛 CME BTC OI (CoinGlass): <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
+
+    if macro.headlines:
+        rel = match_headlines("BTCUSDT", macro.headlines, limit=1)
+        chosen = rel[0] if rel else macro.headlines[0]["title"][:95]
+        safe_h = chosen.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        lines.append(f"\n📰 <i>{safe_h}</i>")
+
+    lines.append(f"\n<i>Scanned {scanned_pairs} pairs (30m/1h) in {elapsed_s:.1f}s · Min Score {min_score}/100</i>")
+    lines.append(f"🕒 {ist_now}")
+    return "\n".join(lines)

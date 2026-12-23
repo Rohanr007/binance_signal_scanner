@@ -47,6 +47,15 @@ from config import (
 from data_fetcher import fetch_futures_klines
 from indicators import adx, atr, donchian_channel, ema, rsi, sma
 from logger_setup import setup_logger
+from market_intel import (
+    CoinDerivatives,
+    MacroIntel,
+    analyze_derivative_warnings,
+    fetch_coin_derivatives,
+    fetch_macro_intel,
+    format_derivatives_block,
+    format_macro_heartbeat,
+)
 
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
@@ -160,6 +169,8 @@ class TradeSignal:
     approx_liq_price: float
     validity_mins: int
     notes: list[str]
+    btc_1h_bias: str = "NEUTRAL"
+    derivatives_block: str = ""
 
 
 def _macd_histogram(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.Series:
@@ -525,13 +536,13 @@ def format_signal_card(s: TradeSignal) -> str:
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
     spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
-    fund_str = (
-        f"{s.funding_rate_pct:+.3f}%"
-        if s.funding_rate_pct is not None
-        else "N/A"
-    )
     ist_str = _format_ist(s.bar_ts)
     warn_block = ("\n⚠️ " + " · ".join(s.notes)) if s.notes else ""
+    if s.derivatives_block:
+        intel_section = s.derivatives_block
+    else:
+        fund_str = f"{s.funding_rate_pct:+.3f}%" if s.funding_rate_pct is not None else "N/A"
+        intel_section = f"💸 Fund <code>{fund_str}</code>"
 
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
@@ -549,8 +560,9 @@ def format_signal_card(s: TradeSignal) -> str:
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💼 <b>Sizing:</b> ~{s.suggested_wallet_margin_pct:.0f}% wallet margin ({TARGET_WALLET_RISK_PCT:.1f}% risk)\n"
         f"⚡️ Est. Liq ({s.leverage}x): <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
-        f"📊 4H: <b>{s.htf_bias}</b> · BTC: <b>{s.btc_bias}</b> · ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code>\n"
-        f"📈 Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code> · Fund <code>{fund_str}</code>"
+        f"📊 4H: <b>{s.htf_bias}</b> · BTC 4H/1H: <b>{s.btc_bias}/{s.btc_1h_bias}</b>\n"
+        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>\n"
+        f"{intel_section}"
         f"{warn_block}\n\n"
         f"✅ <b>Plan:</b> Book 50% @ TP1 → move SL to Entry\n"
         f"⏳ Valid ~{s.validity_mins}m · Skip if &gt;0.4% past entry\n"
@@ -665,7 +677,18 @@ def scan_market_once(
             if df is not None and not df.empty:
                 data_cache[pair] = df
 
-    btc_bias = compute_ema_bias(data_cache.get(("BTCUSDT", "4h")))
+    btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
+    btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
+    btc_bias = compute_ema_bias(btc_4h_df)
+    btc_1h_bias = compute_ema_bias(btc_1h_df)
+    btc_price: float | None = None
+    btc_24h_pct: float | None = None
+    if btc_1h_df is not None and len(btc_1h_df) >= 25:
+        btc_price = float(btc_1h_df["close"].iloc[-1])
+        prev_24h = float(btc_1h_df["close"].iloc[-25])
+        if prev_24h > 0:
+            btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
+
     candidates: list[TradeSignal] = []
 
     for sym in symbols:
@@ -689,6 +712,7 @@ def scan_market_once(
             if _is_on_cooldown(state, key, sig.bar_ts, sig.direction, tf, now_ts):
                 logger.info("Cooldown/duplicate skipped: %s (%s)", key, sig.bar_ts)
                 continue
+            sig.btc_1h_bias = _bias_label(btc_1h_bias)
             candidates.append(sig)
 
     # Sort best Grade A+ / highest confluence score first, cap at MAX_ALERTS_PER_SCAN
@@ -704,15 +728,16 @@ def scan_market_once(
         if len(selected) >= MAX_ALERTS_PER_SCAN:
             break
 
-    # Fetch live perpetual funding rate ONLY for winning signals (keeps RTT minimal!)
+    # Fetch live Macro / Derivatives / News intel ONLY when alerting or sending manual heartbeat
+    macro: MacroIntel | None = None
+    if selected or send_heartbeat:
+        macro = fetch_macro_intel()
+
     for sig in selected:
-        fr = fetch_funding_rate_pct(sig.symbol)
-        sig.funding_rate_pct = fr
-        if fr is not None:
-            if sig.direction == "LONG" and fr > 0.05:
-                sig.notes.append(f"High funding ({fr:+.3f}%) — longs crowded")
-            elif sig.direction == "SHORT" and fr < -0.05:
-                sig.notes.append(f"Negative funding ({fr:+.3f}%) — shorts crowded")
+        cd = fetch_coin_derivatives(sig.symbol, macro=macro)
+        sig.funding_rate_pct = cd.funding_pct
+        sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
+        sig.derivatives_block = format_derivatives_block(cd, macro)
 
         card = format_signal_card(sig)
         logger.info(
@@ -732,17 +757,23 @@ def scan_market_once(
     save_state(state, state_path)
     elapsed = time.monotonic() - t0
     logger.info(
-        "Scan done in %.2fs | %d fetched | %d candidates | %d sent | BTC 4h=%s",
-        elapsed, len(data_cache), len(candidates), len(selected), _bias_label(btc_bias),
+        "Scan done in %.2fs | %d fetched | %d candidates | %d sent | BTC 4h=%s 1h=%s",
+        elapsed, len(data_cache), len(candidates), len(selected),
+        _bias_label(btc_bias), _bias_label(btc_1h_bias),
     )
 
     if send_heartbeat and not selected:
         ist_now = datetime.now(IST).strftime("%H:%M IST · %d %b")
-        msg = (
-            f"✅ <b>Bot Active · No Grade A Setup Right Now</b>\n"
-            f"Scanned {len(symbols)} pairs (30m / 1h · 4H confirmed) in {elapsed:.1f}s\n"
-            f"BTC 4H bias: <b>{_bias_label(btc_bias)}</b> · Min Score: <b>{MIN_PULLBACK_SCORE}/100</b>\n"
-            f"🕒 {ist_now}"
+        msg = format_macro_heartbeat(
+            macro=macro or MacroIntel(),
+            btc_price=btc_price,
+            btc_24h_pct=btc_24h_pct,
+            btc_4h_bias=_bias_label(btc_bias),
+            btc_1h_bias=_bias_label(btc_1h_bias),
+            scanned_pairs=len(symbols),
+            elapsed_s=elapsed,
+            min_score=MIN_PULLBACK_SCORE,
+            ist_now=ist_now,
         )
         print("\n" + msg + "\n")
         if send_telegram:
