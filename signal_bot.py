@@ -604,6 +604,26 @@ def evaluate_symbol_timeframe(
     )
 
 
+def _build_dynamic_plan(s: TradeSignal) -> str:
+    """Return a concise, context-aware execution tip tailored to this specific setup."""
+    joined_notes = " ".join(s.notes).lower()
+    if "crowded" in joined_notes:
+        return "Crowded side — scale lightly, book 60% @ TP1 & tighten SL"
+    if "short covering" in joined_notes or "long flush" in joined_notes:
+        return "Squeeze flow — lock 60% @ TP1, avoid holding past TP2"
+    if s.sweep_detected:
+        return "Liquidity sweep — limit near mid-zone, SL → entry @ TP1"
+    if s.grade in ("C", "C+") or s.ml_prob < 0.43:
+        return "Lower conviction — scalp 70% @ TP1, exit if momentum stalls"
+    if s.vol_ratio < 0.8:
+        return "Light volume — wait for limit fill, take 60% @ TP1"
+    if s.grade == "A+" and s.ml_prob >= 0.55 and s.adx >= 25:
+        return "Strong A+ trend — book 40% @ TP1, trail runner to TP3"
+    if s.ml_prob >= 0.52:
+        return "High-prob setup — book 50% @ TP1, let rest target TP2/TP3"
+    return "Limit inside zone — book 50% @ TP1, trail rest to TP2"
+
+
 def format_signal_card(s: TradeSignal) -> str:
     """Render a clean, scannable, tap-to-copy iPhone Telegram trade card."""
     dec = _price_decimals(s.entry)
@@ -627,6 +647,7 @@ def format_signal_card(s: TradeSignal) -> str:
 
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
     ml_line = f"🤖 <b>AI/ML:</b> <code>{s.ml_prob * 100:.1f}%</code> win · E[R] <code>{s.expected_r:+.2f}R</code>{sweep_tag}\n"
+    plan_line = _build_dynamic_plan(s)
 
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
@@ -637,7 +658,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"   Now: <code>{_fmt_price(s.entry, dec)}</code>\n\n"
         f"🛑 <b>STOP LOSS</b>\n"
         f"   <code>{_fmt_price(s.stop_loss, dec)}</code>   (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
-        f"🎯 <b>TARGETS</b> <i>(net of ~0.08% fees)</i>\n"
+        f"🎯 <b>TARGETS</b>\n"
         f"   TP1 (1.5R)  <code>{_fmt_price(s.tp1, dec)}</code>  (+{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
         f"   TP2 (2.5R)  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
         f"   TP3 (3.5R)  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
@@ -649,7 +670,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>\n"
         f"{intel_section}"
         f"{warn_block}\n\n"
-        f"✅ <b>Plan:</b> Book 50% @ TP1 → move SL to Entry\n"
+        f"💡 {plan_line}\n"
         f"⏳ Valid ~{s.validity_mins}m · Skip if &gt;0.4% past entry\n"
         f"🕒 {ist_str}"
     )
