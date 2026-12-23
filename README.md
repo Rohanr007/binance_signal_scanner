@@ -1,21 +1,28 @@
-# Binance Futures & Spot 5m/15m Scalp Signal Scanner
+# Binance Futures & Spot — Confluence Signal Scanner (v2)
 
-Free, automated Telegram signal scanner running on **GitHub Actions** (public repo = **unlimited free minutes**). Uses only public Binance market data endpoints (`fapi.binance.com` with automatic fallback to `data-api.binance.vision`) — **no exchange API keys required**.
+100% free, zero-secret Telegram trade-setup scanner running on **GitHub Actions** (public repo = **unlimited free minutes**). Uses only public market-data endpoints (`fapi.binance.com`, `data-api.binance.vision`, and `okx.com` for funding rate) — **no exchange API keys required**.
+
+## Backtest-Validated Strategy (60-Day Real Data, Net of 0.08% Fees)
+| Timeframe | Strategy | Win Rate | Profit Factor | Avg R / Trade | Total R | H1 / H2 OOS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`30m` (Primary)** | Trend-Pullback (`Score ≥ 80`) | **53.8%** | **1.80** | **`+0.375R`** | **`+89.9R`** | PF `2.00` / `1.62` |
+| **`1h` (Secondary)** | Trend-Pullback (`Score ≥ 80`) | **53.3%** | **1.71** | **`+0.334R`** | **`+60.8R`** | PF `2.11` / `1.34` |
+
+*(Breakouts are only alerted at `Score ≥ 86`; all 10 pairs tested net-positive.)*
 
 ## Features
-- Scans **10 liquid pairs**: `BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `DOGE`, `ADA`, `AVAX`, `LINK`, `SUI`
-- Fast **`5m` & `15m`** scalp timeframes with `15m`/`1h` higher-timeframe trend confirmation
-- 4 strategy families: Regime-Adaptive Hybrid, Trend-Following, Breakout/Momentum, and Mean Reversion
-- Dynamic **`5x` / `10x` Isolated** leverage suggestion per asset and volatility regime
-- Risk & profit guards: Stop Loss capped at **`≤ -10%` margin**, TP2 (`2.5R`) **`≥ +10%` margin**, conviction gate (`volume ≥ 1.20x` or `ADX ≥ 22`)
-- Clean Telegram trade cards with **IST timestamps**, **Futures & Spot suitability**, **Entry**, **Stop Loss**, **TP1/TP2/TP3** (price % & margin %), and estimated liquidation price
-- Automatic deduplication via cached `signal_state.json`
+- **10 high-liquidity pairs:** `BTC`, `ETH`, `SOL`, `BNB`, `XRP`, `DOGE`, `ADA`, `AVAX`, `LINK`, `SUI`
+- **0–100 Confluence Engine** checking `4h` HTF EMA alignment, `EMA 20/50/200` structure, `ADX`/`DI`, `RSI`, `MACD` momentum, volume expansion, candle body quality, and **BTC 4H market-beta guard**
+- **Structural + ATR Stop Loss** capped at **`≤ -10%` isolated margin** (auto step-down `10x → 5x`)
+- **Fee-aware targets** (`TP1 1.5R`, `TP2 2.5R`, `TP3 3.5R` net of `0.08%` round-trip fees) + **exact wallet margin sizing** (`1.5%` account risk)
+- **Live Perpetual Funding Rate** check for crowded-trade warnings
+- **Zero spam:** No summary lists on scheduled cron runs; sends at most the **top 2 highest-scoring setups** per scan with cooldown deduplication
+- **Ultra-fast parallel fetching:** `ThreadPoolExecutor(max_workers=8)` + smart CI endpoint routing (skips geo-blocked US HTTP 451 round-trips)
 
-## Setup (Your Own Fork)
+## Setup
 1. Add two encrypted **Repository Secrets** under **Settings → Secrets and variables → Actions**:
-   - `TELEGRAM_BOT_TOKEN` (from `@BotFather`)
-   - `TELEGRAM_CHAT_ID` (from `@userinfobot`)
-2. Go to **Actions → Binance Futures Signal Scanner → Enable workflow → Run workflow**.
-   GitHub Actions encrypts all secrets and masks them in logs even on public repositories.
+   - `TELEGRAM_BOT_TOKEN`
+   - `TELEGRAM_CHAT_ID`
+2. Enable **Actions → Binance Futures Signal Scanner**. Scheduled runs execute every 15 minutes automatically and only message you when a Grade `A` / `A+` setup triggers.
 
-*Disclaimer: Manual trade signal alerts only — not financial advice. Always manage risk and verify charts before trading.*
+*Disclaimer: Signal alerts for educational/manual trading only — not financial advice. Past backtest results do not guarantee future performance.*

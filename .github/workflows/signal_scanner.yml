@@ -2,12 +2,12 @@ name: Binance Futures Signal Scanner
 
 on:
   schedule:
-    # Runs automatically every 15 minutes (free on GitHub Actions)
+    # Runs automatically every 15 minutes (free & unlimited on public repo)
     - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
-      send_summary:
-        description: "Send full market regime summary even if 0 new setups"
+      heartbeat:
+        description: "Send short 'Bot Active' ping if 0 Grade A setups found"
         required: false
         default: true
         type: boolean
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -34,21 +34,21 @@ jobs:
       - name: Install lightweight dependencies
         run: pip install "numpy>=1.26.0,<3.0.0" "pandas>=2.1.0,<3.0.0" "requests>=2.31.0,<3.0.0" "python-dotenv>=1.0.0"
 
-      - name: Restore signal deduplication state
+      - name: Restore signal cooldown state
         uses: actions/cache@v4
         with:
           path: signal_state.json
-          key: signal-state-${{ github.run_id }}
+          key: signal-state-v2-${{ github.run_id }}
           restore-keys: |
-            signal-state-
+            signal-state-v2-
 
-      - name: Run multi-timeframe signal scanner
+      - name: Run Confluence Signal Engine (v2)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          if [ "${{ github.event.inputs.send_summary }}" = "true" ]; then
-            python3 signal_bot.py --summary
+          if [ "${{ github.event.inputs.heartbeat }}" = "true" ]; then
+            python3 signal_bot.py --heartbeat
           else
             python3 signal_bot.py
           fi

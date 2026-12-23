@@ -90,11 +90,17 @@ def fetch_futures_klines(
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms = end_ms - int(days * 86_400_000)
 
+    import os
+
     primary_url = f"{base_url.rstrip('/')}/fapi/v1/klines"
-    fallback_urls = [
-        primary_url,
-        "https://data-api.binance.vision/api/v3/klines",
-    ]
+    vision_url = "https://data-api.binance.vision/api/v3/klines"
+    if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and "fapi.binance.com" in primary_url:
+        # US GitHub Actions runners are geo-blocked (HTTP 451) by fapi.binance.com;
+        # start directly on Binance's fast public market-data host to save RTT.
+        fallback_urls = [vision_url, primary_url]
+    else:
+        fallback_urls = [primary_url, vision_url]
+
     # Preserve order while deduplicating
     endpoints = list(dict.fromkeys(fallback_urls))
     endpoint_idx = 0
