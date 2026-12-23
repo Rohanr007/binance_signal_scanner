@@ -1,0 +1,26 @@
+# Secrets & environment
+.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Logs & cached market data
+logs/
+*.log
+data_cache/
+*.csv
+*.parquet
+signal_state.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store

@@ -1,0 +1,54 @@
+name: Binance Futures Signal Scanner
+
+on:
+  schedule:
+    # Runs automatically every 15 minutes (free on GitHub Actions)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_summary:
+        description: "Send full market regime summary even if 0 new setups"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: signal-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install lightweight dependencies
+        run: pip install "numpy>=1.26.0,<3.0.0" "pandas>=2.1.0,<3.0.0" "requests>=2.31.0,<3.0.0" "python-dotenv>=1.0.0"
+
+      - name: Restore signal deduplication state
+        uses: actions/cache@v4
+        with:
+          path: signal_state.json
+          key: signal-state-${{ github.run_id }}
+          restore-keys: |
+            signal-state-
+
+      - name: Run multi-timeframe signal scanner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.send_summary }}" = "true" ]; then
+            python3 signal_bot.py --summary
+          else
+            python3 signal_bot.py
+          fi
