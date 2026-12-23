@@ -119,11 +119,19 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 
 # Confluence, Risk, Fee & Anti-Spam Parameters
 ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
-MIN_PULLBACK_SCORE: int = 80            # Grade A (backtest-proven sweet spot)
-MIN_BREAKOUT_SCORE: int = 86            # Breakouts require extra conviction
+MIN_PULLBACK_SCORE: int = 70            # Grade B (70-74), B+ (75-79), A (80-89), A+ (90-100)
+MIN_BREAKOUT_SCORE: int = 84            # Breakouts stay strict (A / A+ only)
 GRADE_A_PLUS_SCORE: int = 90
+GRADE_A_SCORE: int = 80
+GRADE_B_PLUS_SCORE: int = 75
+GRADE_RISK_PCT: dict[str, float] = {
+    "A+": 1.5,
+    "A": 1.5,
+    "B+": 1.0,
+    "B": 0.75,
+}
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
-TARGET_WALLET_RISK_PCT: float = 1.5     # Risk 1.5% of total wallet per trade
+TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
 MAX_ALERTS_PER_SCAN: int = 2            # Top-N cap avoids BTC-correlated spam
 COOLDOWN_SECONDS: dict[str, int] = {
     "15m": 45 * 60,
@@ -479,9 +487,19 @@ def evaluate_symbol_timeframe(
     tp2_net_m = max(0.0, tp2_p * leverage - fee_margin_pct)
     tp3_net_m = max(0.0, tp3_p * leverage - fee_margin_pct)
 
-    # Wallet sizing so a full Stop Loss costs ~1.5% of total account
+    bar_ts = str(closed["timestamp"].iloc[i])
+    if score >= GRADE_A_PLUS_SCORE:
+        grade = "A+"
+    elif score >= GRADE_A_SCORE:
+        grade = "A"
+    elif score >= GRADE_B_PLUS_SCORE:
+        grade = "B+"
+    else:
+        grade = "B"
+
+    target_risk = GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
     total_risk_with_fee = margin_risk_pct + fee_margin_pct
-    suggested_wallet_margin_pct = min(35.0, max(5.0, (TARGET_WALLET_RISK_PCT / total_risk_with_fee) * 100.0))
+    suggested_wallet_margin_pct = min(35.0, max(5.0, (target_risk / total_risk_with_fee) * 100.0))
 
     notes: list[str] = []
     if funding_rate_pct is not None:
@@ -489,9 +507,6 @@ def evaluate_symbol_timeframe(
             notes.append(f"High positive funding ({funding_rate_pct:+.3f}%) — longs crowded")
         elif direction == "SHORT" and funding_rate_pct < -0.05:
             notes.append(f"Negative funding ({funding_rate_pct:+.3f}%) — shorts crowded")
-
-    bar_ts = str(closed["timestamp"].iloc[i])
-    grade = "A+" if score >= GRADE_A_PLUS_SCORE else "A"
 
     return TradeSignal(
         symbol=symbol,
@@ -544,9 +559,12 @@ def format_signal_card(s: TradeSignal) -> str:
         fund_str = f"{s.funding_rate_pct:+.3f}%" if s.funding_rate_pct is not None else "N/A"
         intel_section = f"💸 Fund <code>{fund_str}</code>"
 
+    grade_risk = GRADE_RISK_PCT.get(s.grade, TARGET_WALLET_RISK_PCT)
+    grade_note = " · Smaller size" if s.grade in ("B", "B+") else ""
+
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
-        f"{s.setup_type} · Isolated <b>{s.leverage}x</b> · {spot_badge}\n"
+        f"{s.setup_type} · Isolated <b>{s.leverage}x</b> · {spot_badge}{grade_note}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📍 <b>ENTRY ZONE</b>\n"
         f"   <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
@@ -558,7 +576,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"   TP2 (2.5R)  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
         f"   TP3 (3.5R)  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"💼 <b>Sizing:</b> ~{s.suggested_wallet_margin_pct:.0f}% wallet margin ({TARGET_WALLET_RISK_PCT:.1f}% risk)\n"
+        f"💼 <b>Sizing:</b> ~{s.suggested_wallet_margin_pct:.0f}% wallet margin ({grade_risk:.2f}% risk)\n"
         f"⚡️ Est. Liq ({s.leverage}x): <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 4H: <b>{s.htf_bias}</b> · BTC 4H/1H: <b>{s.btc_bias}/{s.btc_1h_bias}</b>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>\n"
