@@ -45,6 +45,38 @@ COIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "AVAXUSDT": ("avalanche", "avax"),
     "LINKUSDT": ("chainlink", "link"),
     "SUIUSDT": ("sui ", "sui's", "sui network", "sui token"),
+    "TRXUSDT": ("tron", "trx"),
+    "DOTUSDT": ("polkadot", "dot "),
+    "LTCUSDT": ("litecoin", "ltc"),
+    "BCHUSDT": ("bitcoin cash", "bch"),
+    "UNIUSDT": ("uniswap", "uni "),
+    "NEARUSDT": ("near protocol", "near "),
+    "APTUSDT": ("aptos", "apt "),
+    "ARBUSDT": ("arbitrum", "arb "),
+    "OPUSDT": ("optimism", "op "),
+    "ATOMUSDT": ("cosmos", "atom "),
+    "AAVEUSDT": ("aave",),
+    "FILUSDT": ("filecoin", "fil "),
+    "INJUSDT": ("injective", "inj "),
+    "TIAUSDT": ("celestia", "tia "),
+    "SEIUSDT": ("sei ", "sei network"),
+    "ETCUSDT": ("ethereum classic", "etc "),
+    "ICPUSDT": ("internet computer", "icp"),
+    "RENDERUSDT": ("render", "rndr"),
+    "FETUSDT": ("fetch.ai", "artificial superintelligence", "fet "),
+    "WIFUSDT": ("dogwifhat", "wif"),
+    "HBARUSDT": ("hedera", "hbar"),
+    "XLMUSDT": ("stellar", "xlm"),
+    "ALGOUSDT": ("algorand", "algo"),
+}
+# Verified OKX USDT-SWAP contract sizes (base coin per contract) for exact liquidation USD math
+OKX_CT_VAL: dict[str, float] = {
+    "BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "BNB": 0.01,
+    "NEAR": 10.0, "DOGE": 1000.0, "TRX": 1000.0, "ADA": 100.0, "SUI": 1.0,
+    "UNI": 1.0, "LTC": 1.0, "LINK": 1.0, "AVAX": 1.0, "AAVE": 0.1,
+    "ARB": 10.0, "INJ": 0.1, "ALGO": 10.0, "FET": 10.0, "HBAR": 100.0,
+    "XLM": 100.0, "BCH": 0.1, "ICP": 0.01, "OP": 1.0, "FIL": 0.1,
+    "RENDER": 1.0, "DOT": 1.0, "TIA": 1.0, "APT": 1.0, "ATOM": 1.0,
 }
 MACRO_KEYWORDS: tuple[str, ...] = (
     "fed", "fomc", "cpi", "inflation", "rate hike", "rate cut",
@@ -269,8 +301,8 @@ def fetch_okx_liquidations(symbol: str, timeout: int = 5) -> tuple[float | None,
                 pos_side = str(d.get("posSide") or "").lower()
                 px = float(d.get("bkPx") or 0.0)
                 sz = float(d.get("sz") or 0.0)
-                # Note: OKX SWAP contract sizes vary (BTC=0.01 BTC, ETH=0.1 ETH, SOL=1 SOL)
-                ct_mult = {"BTC": 0.01, "ETH": 0.1, "BNB": 0.01}.get(ccy, 1.0)
+                # Verified OKX SWAP contract sizes (base coins per contract)
+                ct_mult = OKX_CT_VAL.get(ccy, 1.0)
                 notional = px * sz * ct_mult
                 if pos_side == "long":
                     long_usd += notional

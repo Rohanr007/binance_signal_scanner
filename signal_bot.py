@@ -62,18 +62,14 @@ logger = logging.getLogger("binance_futures_bot.signal_bot")
 STATE_FILE = BASE_DIR / "signal_state.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# 10 high-liquidity Binance USDⓈ-M Futures pairs (all 10 tested net-positive in OOS backtest)
+# 30 verified high-liquidity pairs active across Binance Spot, Binance USDⓈ-M Futures, and OKX SWAP
 SIGNAL_SYMBOLS: list[str] = [
-    "BTCUSDT",
-    "ETHUSDT",
-    "SOLUSDT",
-    "BNBUSDT",
-    "XRPUSDT",
-    "DOGEUSDT",
-    "ADAUSDT",
-    "AVAXUSDT",
-    "LINKUSDT",
-    "SUIUSDT",
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
+    "NEARUSDT", "DOGEUSDT", "TRXUSDT", "ADAUSDT", "SUIUSDT",
+    "UNIUSDT", "LTCUSDT", "LINKUSDT", "AVAXUSDT", "AAVEUSDT",
+    "ARBUSDT", "INJUSDT", "ALGOUSDT", "FETUSDT", "HBARUSDT",
+    "XLMUSDT", "BCHUSDT", "ICPUSDT", "OPUSDT", "FILUSDT",
+    "RENDERUSDT", "DOTUSDT", "TIAUSDT", "APTUSDT", "ATOMUSDT",
 ]
 
 # Empirically best timeframes (no 5m noise, no 4h slowness; 4h used as HTF confirmation)
@@ -97,18 +93,11 @@ VALIDITY_MINUTES: dict[str, int] = {
     "4h": 360,
 }
 
-# Base isolated leverage preference per asset (5x or 10x)
+# Base isolated leverage preference per asset (10x only on deepest blue-chips; 5x default elsewhere)
 ASSET_BASE_LEVERAGE: dict[str, int] = {
     "BTCUSDT": 10,
     "ETHUSDT": 10,
     "BNBUSDT": 10,
-    "SOLUSDT": 5,
-    "XRPUSDT": 5,
-    "DOGEUSDT": 5,
-    "ADAUSDT": 5,
-    "AVAXUSDT": 5,
-    "LINKUSDT": 5,
-    "SUIUSDT": 5,
 }
 HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
     "15m": 0.9,
@@ -119,20 +108,24 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 
 # Confluence, Risk, Fee & Anti-Spam Parameters
 ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
-MIN_PULLBACK_SCORE: int = 70            # Grade B (70-74), B+ (75-79), A (80-89), A+ (90-100)
-MIN_BREAKOUT_SCORE: int = 84            # Breakouts stay strict (A / A+ only)
+MIN_PULLBACK_SCORE: int = 60            # Grades: C(60-64), C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100)
+MIN_BREAKOUT_SCORE: int = 80            # Breakouts stay strict (A / A+ only)
 GRADE_A_PLUS_SCORE: int = 90
 GRADE_A_SCORE: int = 80
 GRADE_B_PLUS_SCORE: int = 75
+GRADE_B_SCORE: int = 70
+GRADE_C_PLUS_SCORE: int = 65
 GRADE_RISK_PCT: dict[str, float] = {
     "A+": 1.5,
     "A": 1.5,
     "B+": 1.0,
     "B": 0.75,
+    "C+": 0.5,
+    "C": 0.35,
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 2            # Top-N cap avoids BTC-correlated spam
+MAX_ALERTS_PER_SCAN: int = 3            # Top-N cap across 30 pairs avoids BTC-correlated spam
 COOLDOWN_SECONDS: dict[str, int] = {
     "15m": 45 * 60,
     "30m": 90 * 60,
@@ -494,12 +487,16 @@ def evaluate_symbol_timeframe(
         grade = "A"
     elif score >= GRADE_B_PLUS_SCORE:
         grade = "B+"
-    else:
+    elif score >= GRADE_B_SCORE:
         grade = "B"
+    elif score >= GRADE_C_PLUS_SCORE:
+        grade = "C+"
+    else:
+        grade = "C"
 
     target_risk = GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
     total_risk_with_fee = margin_risk_pct + fee_margin_pct
-    suggested_wallet_margin_pct = min(35.0, max(5.0, (target_risk / total_risk_with_fee) * 100.0))
+    suggested_wallet_margin_pct = min(35.0, max(3.0, (target_risk / total_risk_with_fee) * 100.0))
 
     notes: list[str] = []
     if funding_rate_pct is not None:
@@ -560,7 +557,12 @@ def format_signal_card(s: TradeSignal) -> str:
         intel_section = f"💸 Fund <code>{fund_str}</code>"
 
     grade_risk = GRADE_RISK_PCT.get(s.grade, TARGET_WALLET_RISK_PCT)
-    grade_note = " · Smaller size" if s.grade in ("B", "B+") else ""
+    if s.grade in ("C", "C+"):
+        grade_note = " · Micro size (high risk)"
+    elif s.grade in ("B", "B+"):
+        grade_note = " · Smaller size"
+    else:
+        grade_note = ""
 
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
@@ -688,7 +690,7 @@ def scan_market_once(
             logger.warning("Fetch failed %s %s: %s", sym, tf, exc)
             return pair, None
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         futures = [pool.submit(_fetch, p) for p in needed_pairs]
         for fut in as_completed(futures):
             pair, df = fut.result()
