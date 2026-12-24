@@ -146,13 +146,12 @@ MAX_DAILY_ALERTS: int = 0               # 0 = no daily alert cap
 LOW_EDGE_MIN_INTEL_DELTA: float = 0.0   # Low Edge (<45% ML) requires neutral/supportive live intel
 LOW_EDGE_C_PLUS_MIN_INTEL: float = 2.0  # C+ + Low Edge requires stronger live intel confirmation
 TRAP_INTEL_VETO: float = -6.0           # Veto heavily opposed trap setups when ML < 50%
-REPEAT_PRICE_MOVE_PCT: float = 3.0      # Allow same-dir re-alert only if entry moved >=3%
-REPEAT_SCORE_JUMP: int = 15             # Or confluence score jumped >=15 pts
+SAME_DIR_LOCK_SECONDS: int = 48 * 3600  # One ticker in one direction at most once per 48 hours
 COOLDOWN_SECONDS: dict[str, int] = {
-    "15m": 45 * 60,
-    "30m": 90 * 60,
-    "1h": 3 * 3600,
-    "4h": 8 * 3600,
+    "15m": SAME_DIR_LOCK_SECONDS,
+    "30m": SAME_DIR_LOCK_SECONDS,
+    "1h": SAME_DIR_LOCK_SECONDS,
+    "4h": SAME_DIR_LOCK_SECONDS,
 }
 
 
@@ -919,29 +918,11 @@ def _active_override_reason(
     sig: TradeSignal,
     state: dict[str, Any],
 ) -> str | None:
-    """Return invalidation reason if new signal warrants replacing an active pre-TP1 position."""
+    """Return invalidation reason ONLY when trade direction flips (LONG <-> SHORT)."""
+    del state
     prev_dir = str(prev_rec.get("dir", "")).upper()
     if prev_dir and prev_dir != sig.direction:
         return f"Flips {prev_dir}→{sig.direction}"
-
-    # Score jump (>= REPEAT_SCORE_JUMP pts) vs ledger entry (fallback to state cooldown record)
-    prev_score = prev_rec.get("score")
-    if prev_score is None:
-        st_rec = state.get(sig.symbol)
-        if isinstance(st_rec, dict):
-            prev_score = st_rec.get("score")
-    if prev_score is not None:
-        jump = sig.score - int(prev_score)
-        if jump >= REPEAT_SCORE_JUMP:
-            return f"Score jump +{jump} ({int(prev_score)}→{sig.score})"
-
-    # Drastic entry shift (>= REPEAT_PRICE_MOVE_PCT %)
-    prev_entry = prev_rec.get("entry")
-    if prev_entry and float(prev_entry) > 0:
-        move_pct = abs(sig.entry - float(prev_entry)) / float(prev_entry) * 100.0
-        if move_pct >= REPEAT_PRICE_MOVE_PCT:
-            return f"Entry moved {move_pct:.1f}%"
-
     return None
 
 
@@ -995,7 +976,8 @@ def _is_on_cooldown(
     score: int | None = None,
     setup_type: str | None = None,
 ) -> bool:
-    """Prevent repeating the same ticker/direction unless flipped or drastically changed."""
+    """Allow one ticker in one direction at most once per 48 hours; break only on direction flip."""
+    del entry_price, score, setup_type
     entry = state.get(key)
     if not entry:
         return False
@@ -1006,7 +988,7 @@ def _is_on_cooldown(
         return False
 
     prev_dir = entry.get("dir")
-    # Direction flip (LONG <-> SHORT) always breaks cooldown (once ticker is unlocked!)
+    # Direction flip (LONG <-> SHORT) always breaks the 48h lock
     if prev_dir and prev_dir != direction:
         return False
 
@@ -1015,30 +997,8 @@ def _is_on_cooldown(
 
     last_sent = float(entry.get("sent_at", 0))
     elapsed = now_ts - last_sent
-
-    # Check if something drastically different happened
-    prev_entry = entry.get("entry")
-    price_moved_pct = 0.0
-    if entry_price and prev_entry and float(prev_entry) > 0:
-        price_moved_pct = abs(entry_price - float(prev_entry)) / float(prev_entry) * 100.0
-    prev_score = entry.get("score")
-    score_jump = (score - int(prev_score)) if (score is not None and prev_score is not None) else 0
-    setup_changed = bool(setup_type and entry.get("setup") and setup_type != entry.get("setup"))
-
-    if price_moved_pct >= REPEAT_PRICE_MOVE_PCT or score_jump >= REPEAT_SCORE_JUMP:
-        return False
-
-    # Same-day anti-repeat: block same symbol + same direction for the rest of the IST day
-    # unless the setup type genuinely shifted after the base cooldown window.
-    today_key = _ist_date_key(now_ts)
-    if entry.get("date") == today_key and prev_dir == direction:
-        if setup_changed and elapsed >= COOLDOWN_SECONDS.get(timeframe, 3600):
-            return False
-        return True
-
-    if elapsed < COOLDOWN_SECONDS.get(timeframe, 3600):
-        return True
-    return False
+    lock_secs = COOLDOWN_SECONDS.get(timeframe, SAME_DIR_LOCK_SECONDS)
+    return elapsed < lock_secs
 
 
 def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 50) -> list[dict[str, Any]]:
@@ -1495,20 +1455,13 @@ def scan_market_once(
                 0,
                 f"Invalidates prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})",
             )
-            slot_num = max(1, active_risk)
-        else:
-            slot_num = active_risk + 1
-        sig.daily_slot = (
-            f"Live {slot_num}/{MAX_ACTIVE_LIVE_ORDERS}"
-            if MAX_ACTIVE_LIVE_ORDERS > 0
-            else f"{slot_num} active"
-        )
+        sig.daily_slot = ""
 
         card = format_signal_card(sig)
         logger.info(
-            "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f | %s%s]: %s %s %s (%s) lev=%dx",
+            "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f%s]: %s %s %s (%s) lev=%dx",
             sig.grade, sig.score, sig.ml_prob * 100.0, sig.intel_delta, sig.conviction_score,
-            sig.daily_slot, " | REPLACES" if ov is not None else "",
+            " | REPLACES" if ov is not None else "",
             sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
         )
         print("\n" + card + "\n")
@@ -1540,28 +1493,16 @@ def scan_market_once(
     save_state(state, state_path)
     elapsed = time.monotonic() - t0
     avg_rtt = fetch_ms / max(len(data_cache), 1)
-    runners = max(0, total_open - active_risk)
-    live_stat = (
-        f"Live={active_risk}/{MAX_ACTIVE_LIVE_ORDERS}"
-        if MAX_ACTIVE_LIVE_ORDERS > 0
-        else f"Active={active_risk}"
-    )
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent | %s (+%d runners) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
         elapsed, fetch_ms, avg_rtt, len(data_cache), len(stage1_candidates), len(ranked_stage2),
-        sent_count, live_stat, runners, mkt_breadth * 100.0,
+        sent_count, mkt_breadth * 100.0,
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
         f"ENS(w={ml_model.gbdt_weight:.2f})" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:
-        runner_txt = f" · {runners} TP1 runner{'s' if runners != 1 else ''}" if runners > 0 else ""
-        live_label = (
-            f"Live {active_risk}/{MAX_ACTIVE_LIVE_ORDERS}"
-            if MAX_ACTIVE_LIVE_ORDERS > 0
-            else f"{active_risk} active"
-        )
-        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {live_label}{runner_txt}"
+        date_footer = f"{_format_ist('', None)} · {_active_session_label()}"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
