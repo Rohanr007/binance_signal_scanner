@@ -126,6 +126,7 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
 MIN_PULLBACK_SCORE: int = 65            # Grades: C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100) — C removed
 MIN_BREAKOUT_SCORE: int = 80            # Breakouts stay strict (A / A+ only)
+MIN_ML_PROB: float = 0.45               # Block Low Edge (<45%); allow Mid Edge+ (>=45%) only
 GRADE_A_PLUS_SCORE: int = 90
 GRADE_A_SCORE: int = 80
 GRADE_B_PLUS_SCORE: int = 75
@@ -767,13 +768,13 @@ def _format_validity(mins: int) -> str:
 
 
 def _ml_edge_badge(prob: float) -> str:
-    # Calibrated to 3-fold CV + untouched OOS ensemble curve (PF 1.81 @ >=50%, 1.35 @ >=48%)
+    # Calibrated to 3-fold CV + untouched OOS ensemble curve (PF 1.81 @ >=50%, 1.35 @ >=48%, 1.03 @ >=45%)
     if prob >= 0.52:
         return "🔥 High Edge"
     if prob >= 0.49:
         return "✅ Edge"
-    if prob >= 0.45:
-        return "⚖️ Mixed"
+    if prob >= MIN_ML_PROB:
+        return "⚖️ Mid Edge"
     return "⚠️ Low Edge"
 
 
@@ -1207,6 +1208,9 @@ def scan_market_once(
             ):
                 logger.info("Cooldown/repeat skipped: %s %s (%s)", sym, sig.direction, sig.bar_ts)
                 continue
+            if ml_model.loaded and sig.ml_prob < MIN_ML_PROB:
+                logger.info("Low-edge skipped: %s %s %s (ML %.1f%% < %.0f%%)", sym, tf, sig.direction, sig.ml_prob * 100.0, MIN_ML_PROB * 100.0)
+                continue
             sig.btc_1h_bias = _bias_label(btc_1h_bias)
             stage1_candidates.append(sig)
 
@@ -1271,8 +1275,8 @@ def scan_market_once(
         if any("risk headline" in n.lower() for n in sig.notes) and not (sig.grade in ("A", "A+") and sig.ml_prob >= 0.48):
             logger.info("Vetoed %s %s %s: severe risk headline with ML %.1f%%", sig.symbol, sig.timeframe, sig.direction, sig.ml_prob * 100.0)
             continue
-        if sig.grade in ("C+", "B") and sig.ml_prob < 0.42:
-            logger.info("Vetoed %s %s %s: low grade %s with ML %.1f%%", sig.symbol, sig.timeframe, sig.direction, sig.grade, sig.ml_prob * 100.0)
+        if ml_model.loaded and sig.ml_prob < MIN_ML_PROB:
+            logger.info("Vetoed %s %s %s: below Mid Edge (ML %.1f%% < %.0f%%)", sig.symbol, sig.timeframe, sig.direction, sig.ml_prob * 100.0, MIN_ML_PROB * 100.0)
             continue
         ranked_stage2.append((sig, cd))
 
