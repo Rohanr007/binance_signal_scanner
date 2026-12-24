@@ -782,6 +782,53 @@ def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str
     return notes
 
 
+_SEVERE_RISK_RE = re.compile(
+    r"\b(?:hack(?:ed)?|exploit(?:ed)?|delist(?:ed|ing)?|insolvent|bankrupt(?:cy)?|"
+    r"lawsuit|sued|indict(?:ed|ment)?|sec charges?|halted|outage|breach|rug ?pull|"
+    r"bans?|banned)\b",
+    flags=re.IGNORECASE,
+)
+_BEARISH_NEWS_RE = re.compile(
+    r"\b(?:dump(?:ed|s)?|crash(?:ed|es)?|outflows?|token unlock|sell-?off|liquidat(?:ed|ions?))\b",
+    flags=re.IGNORECASE,
+)
+_BULLISH_NEWS_RE = re.compile(
+    r"\b(?:etf approv(?:ed|al)|inflows?|buyback|burns?|mainnet|partnership|listing)\b",
+    flags=re.IGNORECASE,
+)
+_RHETORICAL_NEWS_RE = re.compile(
+    r"^(?:what would happen|could |will |is |would )",
+    flags=re.IGNORECASE,
+)
+
+
+def analyze_headline_warnings(direction: str, headlines: list[str] | None) -> list[str]:
+    """Return at most 1 concise risk or directional-conflict warning from X/news leads."""
+    if not headlines:
+        return []
+    for raw in headlines:
+        # Strip leading X marker & trailing age tag before scanning
+        text = re.sub(r"^𝕏\s*", "", raw).strip()
+        text = re.sub(r"\s*\(\d+[mhd]\s+ago\)\s*$", "", text).strip()
+        if _RHETORICAL_NEWS_RE.search(text):
+            continue
+        m = _SEVERE_RISK_RE.search(text)
+        if m:
+            kw = m.group(0).lower()
+            return [f"Risk headline ('{kw}') — verify before entry"]
+        if direction == "LONG":
+            m_bear = _BEARISH_NEWS_RE.search(text)
+            if m_bear:
+                kw = m_bear.group(0).lower()
+                return [f"Bearish headline ('{kw}') vs LONG — cautious"]
+        elif direction == "SHORT":
+            m_bull = _BULLISH_NEWS_RE.search(text)
+            if m_bull:
+                kw = m_bull.group(0).lower()
+                return [f"Bullish headline ('{kw}') vs SHORT — cautious"]
+    return []
+
+
 def _oi_tag(oi_4h_pct: float | None) -> str:
     if oi_4h_pct is None:
         return ""

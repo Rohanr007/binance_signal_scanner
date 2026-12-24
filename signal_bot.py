@@ -51,6 +51,7 @@ from market_intel import (
     CoinDerivatives,
     MacroIntel,
     analyze_derivative_warnings,
+    analyze_headline_warnings,
     fetch_coin_derivatives,
     fetch_macro_intel,
     format_derivatives_block,
@@ -603,6 +604,10 @@ def evaluate_symbol_timeframe(
 def _build_dynamic_plan(s: TradeSignal) -> str:
     """Return a concise, context-aware execution tip tailored to this specific setup."""
     joined_notes = " ".join(s.notes).lower()
+    if "risk headline" in joined_notes:
+        return "Event risk in news — sit out or cut size in half"
+    if "bearish headline" in joined_notes or "bullish headline" in joined_notes:
+        return "News conflicts w/ setup — wait for confirmation"
     if "crowded" in joined_notes:
         return "Crowded side — scale lightly, book 60% @ TP1 &amp; tighten SL"
     if "short covering" in joined_notes or "long flush" in joined_notes:
@@ -883,6 +888,7 @@ def scan_market_once(
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         sig.funding_rate_pct = cd.funding_pct
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
+        sig.notes.extend(analyze_headline_warnings(sig.direction, cd.matched_headlines))
         sig.derivatives_block = format_derivatives_block(cd, macro)
 
         card = format_signal_card(sig)
