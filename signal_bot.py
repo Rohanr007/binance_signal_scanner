@@ -128,7 +128,7 @@ GRADE_RISK_PCT: dict[str, float] = {
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 3            # Up to 3 top ML-ranked trade calls per scan (max 1 per coin)
+MAX_ALERTS_PER_SCAN: int = 5            # Up to 5 top ML-ranked trade calls per scan (max 1 per coin)
 COOLDOWN_SECONDS: dict[str, int] = {
     "15m": 45 * 60,
     "30m": 90 * 60,
