@@ -1,7 +1,7 @@
 name: Binance Futures Signal Scanner
 
 on:
-  # Triggered on the exact minute (:01 and :31) by Cloudflare Worker `binance-signal-cron`
+  # Triggered on the exact minute (:00 and :30) by Cloudflare Worker `binance-signal-cron`
   workflow_dispatch:
     inputs:
       heartbeat:

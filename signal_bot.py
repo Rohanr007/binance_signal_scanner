@@ -100,7 +100,7 @@ LOOKBACK_DAYS: dict[str, int] = {
     "15m": 4,    # ~384 bars
     "30m": 7,    # ~336 bars
     "1h": 12,    # ~288 bars
-    "4h": 30,    # ~180 bars
+    "4h": 18,    # ~108 bars (>2x EMA50 warmup)
 }
 VALIDITY_MINUTES: dict[str, int] = {
     "15m": 30,
@@ -1296,7 +1296,7 @@ def scan_market_once(
     # Launch macro/TradFi/stablecoin/ETH-BTC fetch CONCURRENTLY with all 90 kline fetches
     # so macro intel finishes in 0ms extra wall-clock time on the critical path.
     macro: MacroIntel | None = None
-    with ThreadPoolExecutor(max_workers=17) as pool:
+    with ThreadPoolExecutor(max_workers=31) as pool:
         macro_future = pool.submit(fetch_macro_intel)
         kline_futures = [pool.submit(_fetch, p) for p in needed_pairs]
         for fut in as_completed(kline_futures):
