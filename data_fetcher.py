@@ -35,13 +35,13 @@ def _normalize_df(rows: list[list]) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=KLINE_COLUMNS)
     if df.empty:
         return df
-    numeric_cols = ["open", "high", "low", "close", "volume", "quote_volume"]
+    numeric_cols = ["open", "high", "low", "close", "volume", "quote_volume", "taker_buy_base"]
     for col in numeric_cols:
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["trades"] = pd.to_numeric(df["trades"], errors="coerce").fillna(0).astype(int)
     df["timestamp"] = pd.to_datetime(df["open_time"].astype("int64"), unit="ms", utc=True)
     df = (
-        df[["timestamp", "open", "high", "low", "close", "volume", "quote_volume", "trades"]]
+        df[["timestamp", "open", "high", "low", "close", "volume", "quote_volume", "trades", "taker_buy_base"]]
         .drop_duplicates(subset=["timestamp"])
         .sort_values("timestamp")
         .reset_index(drop=True)
@@ -105,8 +105,10 @@ def fetch_futures_klines(
         if age_seconds < 3600:
             logger.info("Loading cached klines from %s", cache_path.name)
             df = pd.read_csv(cache_path, parse_dates=["timestamp"])
-            df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-            return df.sort_values("timestamp").reset_index(drop=True)
+            if "taker_buy_base" in df.columns:
+                df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+                return df.sort_values("timestamp").reset_index(drop=True)
+            logger.info("Cached %s missing taker_buy_base; re-fetching fresh orderflow.", cache_path.name)
 
     tf_ms = TIMEFRAME_TO_MS[interval]
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)

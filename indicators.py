@@ -100,3 +100,29 @@ def realized_volatility(series: pd.Series, period: int = 20) -> pd.Series:
     """Rolling standard deviation of log returns."""
     log_ret = np.log(series / series.shift(1))
     return log_ret.rolling(window=period, min_periods=period).std(ddof=0)
+
+
+def rolling_vwap(df: pd.DataFrame, period: int = 24) -> pd.Series:
+    """Rolling Volume-Weighted Average Price (typical price weighted by volume)."""
+    tp = (df["high"] + df["low"] + df["close"]) / 3.0
+    pv = tp * df["volume"]
+    vol_sum = df["volume"].rolling(window=period, min_periods=min(6, period)).sum()
+    return pv.rolling(window=period, min_periods=min(6, period)).sum() / vol_sum.replace(0.0, np.nan)
+
+
+def kaufman_er(series: pd.Series, period: int = 14) -> pd.Series:
+    """Kaufman Efficiency Ratio in [0, 1]: 1 = pure trend, 0 = pure chop."""
+    direction = (series - series.shift(period)).abs()
+    volatility = series.diff().abs().rolling(window=period, min_periods=period).sum()
+    return (direction / volatility.replace(0.0, np.nan)).clip(0.0, 1.0).fillna(0.0)
+
+
+def taker_buy_delta(df: pd.DataFrame) -> pd.Series:
+    """Normalized aggressive orderflow delta in [-1, +1] from Binance taker_buy_base."""
+    if "taker_buy_base" not in df.columns:
+        return pd.Series(0.0, index=df.index, dtype=float)
+    vol = pd.to_numeric(df["volume"], errors="coerce").replace(0.0, np.nan)
+    tb = pd.to_numeric(df["taker_buy_base"], errors="coerce")
+    ratio = (tb / vol).clip(0.0, 1.0)
+    return ((2.0 * ratio) - 1.0).fillna(0.0)
+
