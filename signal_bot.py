@@ -704,6 +704,8 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
     joined_notes = " ".join(s.notes).lower()
     if "risk headline" in joined_notes:
         return "Event risk in news — sit out or cut size in half"
+    if "invalidates prior" in joined_notes:
+        return "Close prior order first, then enter this setup"
     if "bearish headline" in joined_notes or "bullish headline" in joined_notes:
         return "News conflicts w/ setup — wait for confirmation"
     if "crowded" in joined_notes:
@@ -879,16 +881,15 @@ def _bump_daily_count(state: dict[str, Any], today_key: str, count: int) -> None
     state["__daily__"] = {"date": today_key, "count": count}
 
 
-def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
-    """Return (locked_symbols_awaiting_tp1_or_sl, active_risk_count, total_open_count).
+def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int, int]:
+    """Return (active_by_symbol, active_risk_count, total_open_count).
 
-    A symbol stays locked and consumes 1 live portfolio slot while status == 'OPEN'
-    and hit_tp1 is False (i.e. neither SL nor TP1 has been reached yet).
+    active_by_symbol maps UPPER ticker -> latest OPEN ledger record with hit_tp1 == False.
     """
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
-        return set(), 0, 0
-    locked: set[str] = set()
+        return {}, 0, 0
+    active_map: dict[str, dict[str, Any]] = {}
     active_risk = 0
     total_open = 0
     for rec in ledger:
@@ -899,9 +900,84 @@ def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
             if not rec.get("hit_tp1", False):
                 sym = str(rec.get("sym", "")).upper()
                 if sym:
-                    locked.add(sym)
+                    active_map[sym] = rec
                 active_risk += 1
-    return locked, active_risk, total_open
+    return active_map, active_risk, total_open
+
+
+def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
+    """Return (locked_symbols_awaiting_tp1_or_sl, active_risk_count, total_open_count)."""
+    active_map, active_risk, total_open = _get_live_position_map(state)
+    return set(active_map.keys()), active_risk, total_open
+
+
+def _active_override_reason(
+    prev_rec: dict[str, Any],
+    sig: TradeSignal,
+    state: dict[str, Any],
+) -> str | None:
+    """Return invalidation reason if new signal warrants replacing an active pre-TP1 position."""
+    prev_dir = str(prev_rec.get("dir", "")).upper()
+    if prev_dir and prev_dir != sig.direction:
+        return f"Flips {prev_dir}→{sig.direction}"
+
+    # Score jump (>= REPEAT_SCORE_JUMP pts) vs ledger entry (fallback to state cooldown record)
+    prev_score = prev_rec.get("score")
+    if prev_score is None:
+        st_rec = state.get(sig.symbol)
+        if isinstance(st_rec, dict):
+            prev_score = st_rec.get("score")
+    if prev_score is not None:
+        jump = sig.score - int(prev_score)
+        if jump >= REPEAT_SCORE_JUMP:
+            return f"Score jump +{jump} ({int(prev_score)}→{sig.score})"
+
+    # Drastic entry shift (>= REPEAT_PRICE_MOVE_PCT %)
+    prev_entry = prev_rec.get("entry")
+    if prev_entry and float(prev_entry) > 0:
+        move_pct = abs(sig.entry - float(prev_entry)) / float(prev_entry) * 100.0
+        if move_pct >= REPEAT_PRICE_MOVE_PCT:
+            return f"Entry moved {move_pct:.1f}%"
+
+    return None
+
+
+def _invalidate_open_positions(
+    state: dict[str, Any],
+    symbol: str,
+    reason: str,
+    exit_price: float,
+    now_ts: float,
+) -> int:
+    """Mark active pre-TP1 positions for symbol as INVALIDATED with honest mark-to-market R."""
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        return 0
+    sym_u = symbol.upper()
+    count = 0
+    for rec in ledger:
+        if not isinstance(rec, dict):
+            continue
+        if (
+            rec.get("status", "OPEN") == "OPEN"
+            and not rec.get("hit_tp1", False)
+            and str(rec.get("sym", "")).upper() == sym_u
+        ):
+            entry = float(rec.get("entry", 0.0))
+            sl = float(rec.get("sl", 0.0))
+            risk = abs(entry - sl)
+            r_val = 0.0
+            if exit_price > 0 and risk > 0:
+                d = 1.0 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1.0
+                raw_r = d * (exit_price - entry) / risk
+                fee_r = (ROUND_TRIP_FEE_RATE * entry) / risk
+                r_val = round(max(-1.08, raw_r - fee_r), 2)
+            rec["status"] = "INVALIDATED"
+            rec["invalidated_reason"] = reason
+            rec["r"] = r_val
+            rec["resolved_at"] = now_ts
+            count += 1
+    return count
 
 
 def _is_on_cooldown(
@@ -981,7 +1057,7 @@ def _update_live_ledger(
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return ""
-    wins = losses = 0
+    wins = losses = invalidated = 0
     total_r = 0.0
     for rec in ledger:
         if not isinstance(rec, dict):
@@ -1078,11 +1154,15 @@ def _update_live_ledger(
         elif st == "LOSS":
             losses += 1
             total_r += float(rec.get("r", -1.08))
+        elif st == "INVALIDATED":
+            invalidated += 1
+            total_r += float(rec.get("r", 0.0))
 
     state["__ledger__"] = _prune_ledger(ledger)
-    if wins + losses == 0:
+    if wins + losses + invalidated == 0:
         return ""
-    return f"{wins}W/{losses}L ({total_r:+.1f}R)"
+    inv_txt = f"/{invalidated}X" if invalidated > 0 else ""
+    return f"{wins}W/{losses}L{inv_txt} ({total_r:+.1f}R)"
 
 
 def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float) -> None:
@@ -1093,6 +1173,7 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
         "sym": sig.symbol,
         "tf": sig.timeframe,
         "dir": sig.direction,
+        "score": sig.score,
         "entry": round(sig.entry, 6),
         "sl": round(sig.stop_loss, 6),
         "tp1": round(sig.tp1, 6),
@@ -1194,7 +1275,7 @@ def scan_market_once(
 
         fetch_ms = (time.monotonic() - t0) * 1000.0
         live_record = _update_live_ledger(state, data_cache, now_ts)
-        locked_symbols, active_risk, total_open = _get_live_positions(state)
+        active_map, active_risk, total_open = _get_live_position_map(state)
         available_slots = max(0, MAX_ACTIVE_LIVE_ORDERS - active_risk)
         ml_model = MLMetaRanker.load()
 
@@ -1225,13 +1306,11 @@ def scan_market_once(
 
         # --- STAGE 1: Multi-Factor Quant + 31-feature ML Ensemble across all 60 charts ---
         stage1_candidates: list[TradeSignal] = []
+        override_reasons: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         today_key = _ist_date_key(now_ts)
 
         for sym in symbols:
-            # Strict position-aware lock: no new call on same ticker until earlier trade hits TP1 or SL
-            if sym.upper() in locked_symbols:
-                logger.info("Locked (active position awaiting TP1/SL): %s", sym)
-                continue
+            prev_open = active_map.get(sym.upper())
             for tf in timeframes:
                 df = data_cache.get((sym, tf))
                 if df is None:
@@ -1253,7 +1332,14 @@ def scan_market_once(
                 if sig is None:
                     continue
 
-                if _is_on_cooldown(
+                if prev_open is not None:
+                    reason = _active_override_reason(prev_open, sig, state)
+                    if reason is None:
+                        logger.info("Locked (active position awaiting TP1/SL): %s %s %s", sym, tf, sig.direction)
+                        continue
+                    override_reasons[(sig.symbol, sig.timeframe)] = (reason, prev_open)
+                    logger.info("Override candidate (will invalidate prior %s): %s %s — %s", prev_open.get("dir"), sym, tf, reason)
+                elif _is_on_cooldown(
                     state,
                     sym,
                     sig.bar_ts,
@@ -1289,17 +1375,19 @@ def scan_market_once(
         for c in stage1_candidates:
             if c.symbol in seen_s1:
                 continue
+            # When portfolio is full (10/10), still allow overrides that replace an existing slot
+            if available_slots == 0 and (c.symbol, c.timeframe) not in override_reasons:
+                continue
             shortlist.append(c)
             seen_s1.add(c.symbol)
             if len(shortlist) >= 14:
                 break
 
-        if shortlist and available_slots == 0:
+        if not shortlist and stage1_candidates and available_slots == 0:
             logger.info(
-                "Live portfolio full (%d/%d active positions awaiting TP1/SL) — skipping %d candidates",
-                active_risk, MAX_ACTIVE_LIVE_ORDERS, len(shortlist),
+                "Live portfolio full (%d/%d active positions awaiting TP1/SL) — skipping %d new candidates",
+                active_risk, MAX_ACTIVE_LIVE_ORDERS, len(stage1_candidates),
             )
-            shortlist = []
 
         if shortlist or send_heartbeat:
             try:
@@ -1348,19 +1436,41 @@ def scan_market_once(
         ranked_stage2.append((sig, cd))
 
     ranked_stage2.sort(key=lambda pair: (pair[0].conviction_score, pair[0].ml_prob, pair[0].score), reverse=True)
-    scan_limit = min(MAX_ALERTS_PER_SCAN, available_slots)
-    selected = [pair[0] for pair in ranked_stage2[:scan_limit]]
+    selected: list[TradeSignal] = []
+    rem_slots = available_slots
+    for sig, _ in ranked_stage2:
+        if len(selected) >= MAX_ALERTS_PER_SCAN:
+            break
+        is_override = (sig.symbol, sig.timeframe) in override_reasons
+        if not is_override:
+            if rem_slots <= 0:
+                continue
+            rem_slots -= 1
+        selected.append(sig)
 
     sent_count = 0
     for sig in selected:
-        slot_num = active_risk + 1
+        ov = override_reasons.get((sig.symbol, sig.timeframe))
+        if ov is not None:
+            ov_reason, prev_rec = ov
+            prev_dir = str(prev_rec.get("dir", "")).upper()
+            prev_entry = float(prev_rec.get("entry", 0.0))
+            prev_dec = _price_decimals(prev_entry) if prev_entry > 0 else _price_decimals(sig.entry)
+            sig.notes.insert(
+                0,
+                f"Invalidates prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})",
+            )
+            slot_num = max(1, active_risk)
+        else:
+            slot_num = active_risk + 1
         sig.daily_slot = f"Live {slot_num}/{MAX_ACTIVE_LIVE_ORDERS}"
 
         card = format_signal_card(sig)
         logger.info(
-            "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f | %s]: %s %s %s (%s) lev=%dx",
+            "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f | %s%s]: %s %s %s (%s) lev=%dx",
             sig.grade, sig.score, sig.ml_prob * 100.0, sig.intel_delta, sig.conviction_score,
-            sig.daily_slot, sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
+            sig.daily_slot, " | REPLACES" if ov is not None else "",
+            sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
         )
         print("\n" + card + "\n")
 
@@ -1374,16 +1484,12 @@ def scan_market_once(
             "setup": sig.setup_type,
             "tf": sig.timeframe,
         }
-        if send_telegram:
-            if send_telegram_alert(token, chat_id, card):
-                state[sig.symbol] = record
-                _record_ledger_entry(state, sig, now_ts)
-                active_risk += 1
-                total_open += 1
-                daily_count += 1
-                sent_count += 1
-                _bump_daily_count(state, today_key, daily_count)
-        else:
+        sent_ok = send_telegram_alert(token, chat_id, card) if send_telegram else True
+        if sent_ok:
+            if ov is not None:
+                inv_n = _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, now_ts)
+                active_risk = max(0, active_risk - inv_n)
+                total_open = max(0, total_open - inv_n)
             state[sig.symbol] = record
             _record_ledger_entry(state, sig, now_ts)
             active_risk += 1
