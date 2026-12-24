@@ -20,5 +20,3 @@ Trained chronologically on **Days 1–60** (`4,655` samples) and evaluated stric
 - **Grade Tiers (`A+` → `C`) with Tiered Wallet Risk:** `A+`/`A` (`1.50%`), `B+` (`1.00%`), `B` (`0.75%`), `C+` (`0.50%`), `C` (`0.35%`) — up to **3 top-ranked calls/scan** (max 1 per coin)
 - **Low-Latency Architecture:** Thread-local HTTP Keep-Alive connection pooling + `16` parallel workers + compact single-request lookbacks + parallel macro/derivatives fetching (`~1.6s` total fetch for all **90 charts** = `~17ms/chart` effective!)
 - **Live Market Intel:** Fear & Greed Index, `BTC.D`, `OI` & `4h Δ%`, `L/S` ratio, `Taker Buy %`, `Funding %`, exact-multiplier `Liquidations`, breaking RSS headlines, and optional `COINGLASS_API_KEY` hook for CME BTC OI
-
-*Disclaimer: Signal alerts for educational/manual trading only — not financial advice. Past backtest results do not guarantee future performance.*
