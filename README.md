@@ -1,7 +1,7 @@
 # Binance Futures & Spot — AI/ML Confluence Signal Scanner
 
 Telegram trade-setup scanner running on **GitHub Actions**.
-Uses only public market-data endpoints (`fapi.binance.com`, `data-api.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, and RSS news feeds) — **no exchange API keys required**.
+Uses only public market-data endpoints (`fapi.binance.com`, `data-api.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, and RSS news feeds)
 
 ## 90-Day Walk-Forward ML Validation (30 Verified Pairs, Net of 0.08% Fees)
 Trained chronologically on **Days 1–60** (`4,655` samples) and evaluated strictly **out-of-sample on Days 61–90** (`2,294` unseen trades):
