@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -95,6 +96,43 @@ OKX_CT_VAL: dict[str, float] = {
     "XLM": 100.0, "BCH": 0.1, "ICP": 0.01, "OP": 1.0, "FIL": 0.1,
     "RENDER": 1.0, "DOT": 1.0, "TIA": 1.0, "APT": 1.0, "ATOM": 1.0,
 }
+COIN_NEWS_QUERIES: dict[str, str] = {
+    "BTCUSDT": "Bitcoin+BTC+crypto+when:2d",
+    "ETHUSDT": "Ethereum+ETH+crypto+when:2d",
+    "SOLUSDT": "Solana+SOL+crypto+when:2d",
+    "XRPUSDT": "XRP+Ripple+crypto+when:2d",
+    "BNBUSDT": "BNB+Binance+crypto+when:2d",
+    "NEARUSDT": "NEAR+Protocol+crypto+when:3d",
+    "DOGEUSDT": "Dogecoin+DOGE+crypto+when:2d",
+    "TRXUSDT": "TRON+TRX+crypto+when:3d",
+    "ADAUSDT": "Cardano+ADA+crypto+when:2d",
+    "SUIUSDT": "Sui+crypto+token+when:3d",
+    "UNIUSDT": "Uniswap+UNI+crypto+when:3d",
+    "LTCUSDT": "Litecoin+LTC+crypto+when:3d",
+    "LINKUSDT": "Chainlink+LINK+crypto+when:3d",
+    "AVAXUSDT": "Avalanche+AVAX+crypto+when:3d",
+    "AAVEUSDT": "Aave+crypto+DeFi+when:3d",
+    "ARBUSDT": "Arbitrum+ARB+crypto+when:3d",
+    "INJUSDT": "Injective+INJ+crypto+when:3d",
+    "ALGOUSDT": "Algorand+ALGO+crypto+when:3d",
+    "FETUSDT": "Fetch.ai+FET+crypto+when:3d",
+    "HBARUSDT": "Hedera+HBAR+crypto+when:3d",
+    "XLMUSDT": "Stellar+XLM+crypto+when:3d",
+    "BCHUSDT": "Bitcoin+Cash+BCH+crypto+when:3d",
+    "ICPUSDT": "Internet+Computer+ICP+crypto+when:3d",
+    "OPUSDT": "Optimism+OP+crypto+when:3d",
+    "FILUSDT": "Filecoin+FIL+crypto+when:3d",
+    "RENDERUSDT": "Render+RNDR+crypto+when:3d",
+    "DOTUSDT": "Polkadot+DOT+crypto+when:3d",
+    "TIAUSDT": "Celestia+TIA+crypto+when:3d",
+    "APTUSDT": "Aptos+APT+crypto+when:3d",
+    "ATOMUSDT": "Cosmos+ATOM+crypto+when:3d",
+}
+NEWS_NOISE_TERMS: tuple[str, ...] = (
+    "price on ", "prediction market", "robinhood", "polymarket", "kalshi",
+    "best crypto to buy", "sponsored", "press release", "price prediction",
+    "prediction:", "should you buy",
+)
 MACRO_KEYWORDS: tuple[str, ...] = (
     "fed", "fomc", "cpi", "inflation", "rate hike", "rate cut",
     "sec ", "etf", "hack", "exploit", "tariff", "liquidation", "ban",
@@ -392,30 +430,118 @@ def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[di
     return results
 
 
-def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2) -> list[str]:
-    """Match coin-specific or high-impact macro headlines for a given symbol."""
-    coin_kws = COIN_KEYWORDS.get(symbol.upper(), (_base_ccy(symbol).lower(),))
+def _clean_google_headline(raw_title: str) -> str:
+    """Format 'Headline - Source' cleanly as 'Headline (Source)' and trim gently."""
+    title = raw_title.strip()
+    source = ""
+    if " - " in title:
+        parts = title.rsplit(" - ", 1)
+        if 2 <= len(parts[1]) <= 28:
+            title, source = parts[0].strip(), parts[1].strip()
+    if len(title) > 84:
+        title = title[:81].rstrip(" ,;:-") + "…"
+    return f"{title} ({source})" if source else title
+
+
+_AMBIGUOUS_TICKERS: frozenset[str] = frozenset({
+    "NEAR", "OP", "LINK", "ATOM", "DOT", "UNI", "APT", "ARB", "FIL",
+    "TIA", "INJ", "FET", "SEI", "ETC", "SOL", "ADA", "SUI", "RENDER",
+    "ALGO", "TRX", "TON", "ICE", "ONE", "RUN", "OM", "ETH", "GAS",
+})
+
+
+def _headline_matches_coin(symbol: str, raw_title: str) -> bool:
+    """Strictly match a headline to a coin using word boundaries (and uppercase for English-word tickers)."""
+    sym = symbol.upper()
+    ccy = _base_ccy(sym)
+    title_low = raw_title.lower()
+    # Explicit $TICKER mention (e.g. $SOL, $NEAR, $OP) always matches
+    if re.search(rf"\${re.escape(ccy)}\b", raw_title, flags=re.IGNORECASE):
+        return True
+    for kw in COIN_KEYWORDS.get(sym, ()):
+        k = kw.strip().lower()
+        if not k:
+            continue
+        # Short / English-word ticker symbols must appear uppercase (e.g. "NEAR" not "near", "OP" not "op")
+        if k == ccy.lower() and ccy in _AMBIGUOUS_TICKERS:
+            if re.search(rf"\b{re.escape(ccy)}\b", raw_title):
+                return True
+        elif k == "render":
+            if re.search(r"\b(?:RENDER|Render)\b", raw_title):
+                return True
+        elif k in ("sui", "etc", "near", "link", "atom", "dot", "uni", "op", "sei", "fet", "fil"):
+            if re.search(rf"\b{re.escape(k.upper())}\b", raw_title):
+                return True
+        else:
+            if re.search(rf"\b{re.escape(k)}\b", title_low):
+                return True
+    return False
+
+
+def fetch_coin_news(symbol: str, limit: int = 2, timeout: int = 4) -> list[str]:
+    """Fetch fresh, genuinely ticker-specific headlines via Google News RSS (free, no key)."""
+    query = COIN_NEWS_QUERIES.get(symbol.upper()) or f"{_base_ccy(symbol)}+crypto+when:2d"
+    url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
     hits: list[str] = []
-    # Prioritize coin-specific headlines first, then major macro headlines
+    seen: set[str] = set()
+    try:
+        r = _get_session().get(url, headers=HTTP_HEADERS, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        root = ET.fromstring(r.content)
+        for item in root.findall("./channel/item")[:10]:
+            raw = (item.findtext("title") or "").strip()
+            if not raw:
+                continue
+            low = raw.lower()
+            if any(noise in low for noise in NEWS_NOISE_TERMS):
+                continue
+            if not _headline_matches_coin(symbol, raw):
+                continue
+            cleaned = _clean_google_headline(raw)
+            norm = cleaned.lower()[:45]
+            if norm in seen:
+                continue
+            seen.add(norm)
+            hits.append(cleaned)
+            if len(hits) >= limit:
+                break
+    except Exception as exc:
+        logger.debug("Google News RSS failed for %s: %s", symbol, exc)
+    return hits
+
+
+def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2, allow_macro_fallback: bool = False) -> list[str]:
+    """Match strictly coin-specific headlines (macro fallback opt-in only for BTC/Market Pulse)."""
+    hits: list[str] = []
     for h in headlines:
-        t_low = h["title"].lower()
-        if any(kw in t_low for kw in coin_kws):
-            hits.append(h["title"][:95])
+        raw = h["title"]
+        t_low = raw.lower()
+        if any(noise in t_low for noise in NEWS_NOISE_TERMS):
+            continue
+        if _headline_matches_coin(symbol, raw):
+            hits.append(_clean_google_headline(raw))
             if len(hits) >= limit:
                 return hits
-    for h in headlines:
-        t_low = h["title"].lower()
-        if any(kw in t_low for kw in MACRO_KEYWORDS) and h["title"][:95] not in hits:
-            hits.append(h["title"][:95])
-            if len(hits) >= limit:
-                return hits
+    if allow_macro_fallback:
+        for h in headlines:
+            raw = h["title"]
+            t_low = raw.lower()
+            if any(noise in t_low for noise in NEWS_NOISE_TERMS):
+                continue
+            if any(re.search(rf"\b{re.escape(kw.strip())}\b", t_low) for kw in MACRO_KEYWORDS):
+                cleaned = _clean_google_headline(raw)
+                if cleaned not in hits:
+                    hits.append(cleaned)
+                    if len(hits) >= limit:
+                        return hits
     return hits
 
 
 def fetch_macro_intel() -> MacroIntel:
     """Fetch global sentiment, BTC dominance, BTC derivatives, optional CME OI, and headlines."""
     intel = MacroIntel()
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=9) as pool:
         f_fg = pool.submit(fetch_fear_greed)
         f_gl = pool.submit(fetch_global_market)
         f_oi = pool.submit(fetch_okx_oi_and_change, "BTCUSDT")
@@ -439,8 +565,9 @@ def fetch_macro_intel() -> MacroIntel:
 
 
 def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> CoinDerivatives:
-    """Fetch coin-level OI, L/S ratio, taker flow, funding, liquidations, and news hits."""
+    """Fetch coin-level OI, L/S ratio, taker flow, funding, liquidations, and ticker-specific news."""
     if symbol == "BTCUSDT" and macro is not None:
+        btc_news = fetch_coin_news("BTCUSDT", limit=1) or match_headlines("BTCUSDT", macro.headlines, limit=1)
         return CoinDerivatives(
             symbol=symbol,
             oi_usd=macro.btc_oi_usd,
@@ -450,24 +577,28 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
             funding_pct=macro.btc_funding_pct,
             liq_longs_usd=macro.btc_liq_longs_usd,
             liq_shorts_usd=macro.btc_liq_shorts_usd,
-            matched_headlines=match_headlines(symbol, macro.headlines),
+            matched_headlines=btc_news,
         )
 
     cd = CoinDerivatives(symbol=symbol)
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_oi = pool.submit(fetch_okx_oi_and_change, symbol)
         f_ls = pool.submit(fetch_okx_ls_ratio, symbol)
         f_tk = pool.submit(fetch_okx_taker_buy_pct, symbol)
         f_fr = pool.submit(fetch_funding_rate_pct, symbol)
         f_lq = pool.submit(fetch_okx_liquidations, symbol)
+        f_nw = pool.submit(fetch_coin_news, symbol, 1)
 
         cd.oi_usd, cd.oi_4h_pct = f_oi.result()
         cd.ls_ratio = f_ls.result()
         cd.taker_buy_pct = f_tk.result()
         cd.funding_pct = f_fr.result()
         cd.liq_longs_usd, cd.liq_shorts_usd = f_lq.result()
-    if macro is not None and macro.headlines:
-        cd.matched_headlines = match_headlines(symbol, macro.headlines)
+        coin_news = f_nw.result()
+
+    if not coin_news and macro is not None and macro.headlines:
+        coin_news = match_headlines(symbol, macro.headlines, limit=1, allow_macro_fallback=False)
+    cd.matched_headlines = coin_news
     return cd
 
 
@@ -495,13 +626,25 @@ def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str
     return notes
 
 
+def _oi_tag(oi_4h_pct: float | None) -> str:
+    if oi_4h_pct is None:
+        return ""
+    if oi_4h_pct >= 0.6:
+        return f" (<code>{oi_4h_pct:+.1f}%</code> · Build)"
+    if oi_4h_pct <= -0.6:
+        return f" (<code>{oi_4h_pct:+.1f}%</code> · Unwind)"
+    return f" (<code>{oi_4h_pct:+.1f}%</code> · Flat)"
+
+
+def _html_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> str:
-    """Compact HTML block summarizing coin derivatives + macro sentiment + headlines."""
+    """Crisp, iPhone-width HTML block with dynamic OI read, flow, liquidations & ticker news."""
     lines: list[str] = []
 
-    oi_part = f"OI <code>{_fmt_compact_usd(cd.oi_usd)}</code>"
-    if cd.oi_4h_pct is not None:
-        oi_part += f" (4h <code>{cd.oi_4h_pct:+.2f}%</code>)"
+    oi_part = f"OI <code>{_fmt_compact_usd(cd.oi_usd)}</code>{_oi_tag(cd.oi_4h_pct)}"
     ls_part = f"L/S <code>{cd.ls_ratio:.2f}</code>" if cd.ls_ratio is not None else "L/S <code>N/A</code>"
     lines.append(f"🧲 {oi_part} · {ls_part}")
 
@@ -515,8 +658,8 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
 
     if cd.liq_longs_usd is not None and cd.liq_shorts_usd is not None and (cd.liq_longs_usd + cd.liq_shorts_usd) > 0:
         lines.append(
-            f"💥 Recent Liqs: Long <code>{_fmt_compact_usd(cd.liq_longs_usd)}</code> · "
-            f"Short <code>{_fmt_compact_usd(cd.liq_shorts_usd)}</code>"
+            f"💥 Liqs: L <code>{_fmt_compact_usd(cd.liq_longs_usd)}</code> · "
+            f"S <code>{_fmt_compact_usd(cd.liq_shorts_usd)}</code>"
         )
 
     if macro is not None:
@@ -526,18 +669,12 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
         if macro.btc_dominance_pct is not None:
             m_parts.append(f"BTC.D <code>{macro.btc_dominance_pct:.1f}%</code>")
         if macro.cme_btc_oi_usd is not None:
-            m_parts.append(f"CME OI <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
+            m_parts.append(f"CME <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
         if m_parts:
             lines.append("🌍 " + " · ".join(m_parts))
 
     if cd.matched_headlines:
-        safe_title = (
-            cd.matched_headlines[0]
-            .replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-        )
-        lines.append(f"📰 <i>{safe_title}</i>")
+        lines.append(f"📰 <i>{_html_escape(cd.matched_headlines[0])}</i>")
 
     return "\n".join(lines)
 
@@ -553,52 +690,49 @@ def format_macro_heartbeat(
     min_score: int,
     ist_now: str,
 ) -> str:
-    """Clean Market Pulse card sent on manual heartbeat when 0 Grade A setups trigger."""
+    """Clean Market Pulse card sent on manual heartbeat when 0 setups trigger."""
     fg_str = "N/A"
     if macro.fear_greed_value is not None:
         delta = ""
         if macro.fear_greed_prev is not None:
             d = macro.fear_greed_value - macro.fear_greed_prev
-            delta = f" (prev {macro.fear_greed_prev}, {d:+d})"
-        fg_str = f"<b>{macro.fear_greed_value}/100</b> — {macro.fear_greed_label}{delta}"
+            delta = f" ({d:+d})"
+        fg_str = f"<b>{macro.fear_greed_value}</b> — {macro.fear_greed_label}{delta}"
 
     btc_px_str = f"<code>${btc_price:,.2f}</code>" if btc_price is not None else "N/A"
-    btc_chg_str = f" ({btc_24h_pct:+.2f}% 24h)" if btc_24h_pct is not None else ""
+    btc_chg_str = f" ({btc_24h_pct:+.2f}%)" if btc_24h_pct is not None else ""
     dom_str = f"<code>{macro.btc_dominance_pct:.1f}%</code>" if macro.btc_dominance_pct is not None else "N/A"
     mcap_str = f"<code>{macro.mcap_24h_pct:+.2f}%</code>" if macro.mcap_24h_pct is not None else "N/A"
-    oi_str = f"<code>{_fmt_compact_usd(macro.btc_oi_usd)}</code>"
-    if macro.btc_oi_4h_pct is not None:
-        oi_str += f" (4h <code>{macro.btc_oi_4h_pct:+.2f}%</code>)"
+    oi_str = f"<code>{_fmt_compact_usd(macro.btc_oi_usd)}</code>{_oi_tag(macro.btc_oi_4h_pct)}"
     ls_str = f"<code>{macro.btc_ls_ratio:.2f}</code>" if macro.btc_ls_ratio is not None else "N/A"
     tk_str = f"<code>{macro.btc_taker_buy_pct:.1f}%</code>" if macro.btc_taker_buy_pct is not None else "N/A"
     fr_str = f"<code>{macro.btc_funding_pct:+.3f}%</code>" if macro.btc_funding_pct is not None else "N/A"
 
     lines = [
-        f"🧭 <b>MARKET PULSE · No Grade A Setup Yet</b>",
-        f"━━━━━━━━━━━━━━━━━━━━",
-        f"₿ <b>BTC:</b> {btc_px_str}{btc_chg_str}",
-        f"📈 Trend: 4H <b>{btc_4h_bias}</b> · 1H <b>{btc_1h_bias}</b>",
-        f"😱 Fear &amp; Greed: {fg_str}",
-        f"🌐 BTC.D: {dom_str} · Total MCap 24h: {mcap_str}",
-        f"━━━━━━━━━━━━━━━━━━━━",
-        f"🧲 BTC OI (OKX): {oi_str}",
-        f"⚖️ L/S Ratio: {ls_str} · Taker Buy: {tk_str}",
-        f"💸 Funding: {fr_str}",
+        "🧭 <b>MARKET PULSE</b> · No Setup Right Now",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"₿ <b>BTC</b> {btc_px_str}{btc_chg_str}",
+        f"📊 4H <b>{btc_4h_bias}</b> · 1H <b>{btc_1h_bias}</b>",
+        f"😱 F&amp;G: {fg_str}",
+        f"🌐 BTC.D {dom_str} · MCap 24h {mcap_str}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🧲 OI {oi_str}",
+        f"⚖️ L/S {ls_str} · Taker Buy {tk_str}",
+        f"💸 Funding {fr_str}",
     ]
     if macro.btc_liq_longs_usd is not None and macro.btc_liq_shorts_usd is not None:
         lines.append(
-            f"💥 Recent Liqs: L <code>{_fmt_compact_usd(macro.btc_liq_longs_usd)}</code> · "
+            f"💥 Liqs: L <code>{_fmt_compact_usd(macro.btc_liq_longs_usd)}</code> · "
             f"S <code>{_fmt_compact_usd(macro.btc_liq_shorts_usd)}</code>"
         )
     if macro.cme_btc_oi_usd is not None:
-        lines.append(f"🏛 CME BTC OI (CoinGlass): <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
+        lines.append(f"🏛 CME OI: <code>{_fmt_compact_usd(macro.cme_btc_oi_usd)}</code>")
 
     if macro.headlines:
-        rel = match_headlines("BTCUSDT", macro.headlines, limit=1)
-        chosen = rel[0] if rel else macro.headlines[0]["title"][:95]
-        safe_h = chosen.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        lines.append(f"\n📰 <i>{safe_h}</i>")
+        rel = match_headlines("BTCUSDT", macro.headlines, limit=1, allow_macro_fallback=True)
+        chosen = rel[0] if rel else _clean_google_headline(macro.headlines[0]["title"])
+        lines.append(f"\n📰 <i>{_html_escape(chosen)}</i>")
 
-    lines.append(f"\n<i>Scanned {scanned_pairs} pairs (30m/1h) in {elapsed_s:.1f}s · Min Score {min_score}/100</i>")
+    lines.append(f"\n<i>{scanned_pairs} pairs · {elapsed_s:.1f}s · Min {min_score}/100</i>")
     lines.append(f"🕒 {ist_now}")
     return "\n".join(lines)

@@ -201,9 +201,9 @@ def _fmt_price(price: float, dec: int) -> str:
 
 
 def _format_ist(bar_ts: str, timeframe: str | None = None) -> str:
-    """Format clean IST alert send timestamp (HH:MM IST · DD Mon)."""
+    """Format clean 12-hour AM/PM Indian local time (no redundant IST label)."""
     del bar_ts, timeframe
-    return datetime.now(IST).strftime("%H:%M IST · %d %b")
+    return datetime.now(IST).strftime("%I:%M %p · %d %b").lstrip("0")
 
 
 def _bias_label(val: int) -> str:
@@ -604,11 +604,13 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
     """Return a concise, context-aware execution tip tailored to this specific setup."""
     joined_notes = " ".join(s.notes).lower()
     if "crowded" in joined_notes:
-        return "Crowded side — scale lightly, book 60% @ TP1 & tighten SL"
+        return "Crowded side — scale lightly, book 60% @ TP1 &amp; tighten SL"
     if "short covering" in joined_notes or "long flush" in joined_notes:
         return "Squeeze flow — lock 60% @ TP1, avoid holding past TP2"
     if s.sweep_detected:
         return "Liquidity sweep — limit near mid-zone, SL → entry @ TP1"
+    if (s.direction == "LONG" and s.htf_bias == "BEAR") or (s.direction == "SHORT" and s.htf_bias == "BULL"):
+        return "Counter-4H setup — book 60% @ TP1 &amp; move SL to entry"
     if s.grade in ("C", "C+") or s.ml_prob < 0.43:
         return "Lower conviction — scalp 70% @ TP1, exit if momentum stalls"
     if s.vol_ratio < 0.8:
@@ -620,12 +622,31 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
     return "Limit inside zone — book 50% @ TP1, trail rest to TP2"
 
 
+def _format_validity(mins: int) -> str:
+    if mins >= 60 and mins % 60 == 0:
+        return f"{mins // 60}h"
+    return f"{mins}m"
+
+
+def _ml_edge_badge(prob: float) -> str:
+    if prob >= 0.55:
+        return "🔥 High Edge"
+    if prob >= 0.50:
+        return "✅ Edge"
+    if prob >= 0.43:
+        return "⚖️ Mixed"
+    return "⚠️ Low Edge"
+
+
 def format_signal_card(s: TradeSignal) -> str:
-    """Render a clean, scannable, tap-to-copy iPhone Telegram trade card."""
+    """Render a crisp, zero-wrap, tap-to-copy iPhone Telegram trade card."""
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
-    spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
-    ist_str = _format_ist(s.bar_ts, s.timeframe)
+    if s.direction == "LONG":
+        spot_badge = "Spot (small)" if s.grade in ("C", "C+") else "Spot ✅"
+    else:
+        spot_badge = "Futures Only"
+    time_str = _format_ist(s.bar_ts, s.timeframe)
     warn_block = ("\n⚠️ " + " · ".join(s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
@@ -635,40 +656,43 @@ def format_signal_card(s: TradeSignal) -> str:
 
     grade_risk = GRADE_RISK_PCT.get(s.grade, TARGET_WALLET_RISK_PCT)
     if s.grade in ("C", "C+"):
-        grade_note = " · Micro size (high risk)"
+        grade_note = " · Micro"
     elif s.grade in ("B", "B+"):
-        grade_note = " · Smaller size"
+        grade_note = " · Reduced"
     else:
         grade_note = ""
 
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
-    ml_line = f"🤖 <b>AI/ML:</b> <code>{s.ml_prob * 100:.1f}%</code> win · E[R] <code>{s.expected_r:+.2f}R</code>{sweep_tag}\n"
+    ml_badge = _ml_edge_badge(s.ml_prob)
+    ml_line = (
+        f"🤖 <b>ML</b> <code>{s.ml_prob * 100:.1f}%</code> "
+        f"(<code>{s.expected_r:+.2f}R</code>) · {ml_badge}{sweep_tag}\n"
+    )
+    skip_pct = max(0.3, min(0.8, round(s.atr_pct * 0.5, 1)))
+    valid_str = _format_validity(s.validity_mins)
     plan_line = _build_dynamic_plan(s)
 
     return (
-        f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}/100]\n"
-        f"{s.setup_type} · Isolated <b>{s.leverage}x</b> · {spot_badge}{grade_note}\n"
+        f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}]\n"
+        f"{s.setup_type} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>ENTRY ZONE</b>\n"
-        f"   <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
-        f"   Now: <code>{_fmt_price(s.entry, dec)}</code>\n\n"
-        f"🛑 <b>STOP LOSS</b>\n"
-        f"   <code>{_fmt_price(s.stop_loss, dec)}</code>   (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
+        f"📍 <b>ENTRY</b>  <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
+        f"    Now: <code>{_fmt_price(s.entry, dec)}</code>\n"
+        f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
-        f"   TP1 (1.5R)  <code>{_fmt_price(s.tp1, dec)}</code>  (+{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"   TP2 (2.5R)  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"   TP3 (3.5R)  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  (+{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
+        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
-        f"💼 <b>Sizing:</b> ~{s.suggested_wallet_margin_pct:.0f}% wallet margin ({grade_risk:.2f}% risk)\n"
-        f"⚡️ Est. Liq ({s.leverage}x): <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
-        f"📊 4H: <b>{s.htf_bias}</b> · BTC 4H/1H: <b>{s.btc_bias}/{s.btc_1h_bias}</b>\n"
-        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>\n"
+        f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({grade_risk:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
+        f"📊 4H <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · ATR <code>{s.atr_pct:.2f}%</code>\n"
+        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code>\n"
         f"{intel_section}"
         f"{warn_block}\n\n"
         f"💡 {plan_line}\n"
-        f"⏳ Valid ~{s.validity_mins}m · Skip if &gt;0.4% past entry\n"
-        f"🕒 {ist_str}"
+        f"⏳ Valid {valid_str} · Skip if &gt;{skip_pct:.1f}% away\n"
+        f"🕒 {time_str}"
     )
 
 
@@ -887,7 +911,7 @@ def scan_market_once(
     )
 
     if send_heartbeat and not selected:
-        ist_now = datetime.now(IST).strftime("%H:%M IST · %d %b")
+        ist_now = datetime.now(IST).strftime("%I:%M %p · %d %b").lstrip("0")
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
