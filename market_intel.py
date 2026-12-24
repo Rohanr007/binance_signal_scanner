@@ -464,16 +464,18 @@ def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[di
     results: list[dict[str, str]] = []
     seen_titles: set[str] = set()
 
-    for source, url in feeds:
+    def _pull(feed: tuple[str, str]) -> list[dict[str, str]]:
+        source, url = feed
+        out: list[dict[str, str]] = []
         try:
             r = _get_session().get(url, headers=HTTP_HEADERS, timeout=timeout)
             if r.status_code != 200:
-                continue
+                return out
             root = ET.fromstring(r.content)
             for item in root.findall("./channel/item")[:15]:
                 title = (item.findtext("title") or "").strip()
                 pub = (item.findtext("pubDate") or "").strip()
-                if not title or title.lower() in seen_titles:
+                if not title:
                     continue
                 if pub:
                     try:
@@ -484,10 +486,19 @@ def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[di
                             continue
                     except Exception:
                         pass
-                seen_titles.add(title.lower())
-                results.append({"source": source, "title": title, "pubDate": pub})
+                out.append({"source": source, "title": title, "pubDate": pub})
         except Exception as exc:
             logger.debug("RSS fetch failed (%s): %s", source, exc)
+        return out
+
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        for batch in pool.map(_pull, feeds):
+            for entry in batch:
+                key = entry["title"].lower()
+                if key in seen_titles:
+                    continue
+                seen_titles.add(key)
+                results.append(entry)
     return results
 
 
@@ -712,69 +723,62 @@ def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2
 
 
 def fetch_okx_top_trader_ratios(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
-    """Fetch OKX top-trader (whale) account & position Long/Short ratios."""
+    """Fetch OKX top-trader (whale) account & position Long/Short ratios in parallel."""
     inst = f"{_base_ccy(symbol)}-USDT-SWAP"
-    s = _get_session()
-    acct_ls: float | None = None
-    pos_ls: float | None = None
-    try:
-        r1 = s.get(
-            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader",
-            params={"instId": inst, "period": "1H", "limit": 1},
-            headers=HTTP_HEADERS,
-            timeout=timeout,
-        )
-        if r1.status_code == 200:
-            rows = r1.json().get("data") or []
-            if rows and len(rows[0]) >= 2:
-                acct_ls = round(float(rows[0][1]), 2)
-    except Exception as exc:
-        logger.debug("OKX top-trader acct L/S failed (%s): %s", symbol, exc)
 
-    try:
-        r2 = s.get(
-            "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader",
-            params={"instId": inst, "period": "1H", "limit": 1},
-            headers=HTTP_HEADERS,
-            timeout=timeout,
-        )
-        if r2.status_code == 200:
-            rows = r2.json().get("data") or []
-            if rows and len(rows[0]) >= 2:
-                pos_ls = round(float(rows[0][1]), 2)
-    except Exception as exc:
-        logger.debug("OKX top-trader pos L/S failed (%s): %s", symbol, exc)
+    def _get_ratio(endpoint: str) -> float | None:
+        try:
+            r = _get_session().get(
+                endpoint,
+                params={"instId": inst, "period": "1H", "limit": 1},
+                headers=HTTP_HEADERS,
+                timeout=timeout,
+            )
+            if r.status_code == 200:
+                rows = r.json().get("data") or []
+                if rows and len(rows[0]) >= 2:
+                    return round(float(rows[0][1]), 2)
+        except Exception as exc:
+            logger.debug("OKX top-trader L/S failed (%s): %s", symbol, exc)
+        return None
 
-    return acct_ls, pos_ls
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_get_ratio, "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader")
+        f2 = pool.submit(_get_ratio, "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader")
+        return f1.result(), f2.result()
 
 
 def fetch_okx_basis_bps(symbol: str, timeout: int = 4) -> float | None:
     """Fetch perpetual mark-price minus spot index-price basis in bps (+ = perp premium)."""
     ccy = _base_ccy(symbol)
-    s = _get_session()
-    try:
-        r_mark = s.get(
+
+    def _get_px(url: str, params: dict[str, str], field_name: str) -> float:
+        try:
+            r = _get_session().get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
+            if r.status_code == 200:
+                d = r.json().get("data") or []
+                if d:
+                    return float(d[0].get(field_name) or 0.0)
+        except Exception as exc:
+            logger.debug("OKX basis leg failed (%s): %s", symbol, exc)
+        return 0.0
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_m = pool.submit(
+            _get_px,
             "https://www.okx.com/api/v5/public/mark-price",
-            params={"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"},
-            headers=HTTP_HEADERS,
-            timeout=timeout,
+            {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"},
+            "markPx",
         )
-        r_idx = s.get(
+        f_i = pool.submit(
+            _get_px,
             "https://www.okx.com/api/v5/market/index-tickers",
-            params={"instId": f"{ccy}-USDT"},
-            headers=HTTP_HEADERS,
-            timeout=timeout,
+            {"instId": f"{ccy}-USDT"},
+            "idxPx",
         )
-        if r_mark.status_code == 200 and r_idx.status_code == 200:
-            dm = r_mark.json().get("data") or []
-            di = r_idx.json().get("data") or []
-            if dm and di:
-                mark_px = float(dm[0].get("markPx") or 0.0)
-                idx_px = float(di[0].get("idxPx") or 0.0)
-                if mark_px > 0 and idx_px > 0:
-                    return round((mark_px - idx_px) / idx_px * 10000.0, 1)
-    except Exception as exc:
-        logger.debug("OKX basis fetch failed (%s): %s", symbol, exc)
+        mark_px, idx_px = f_m.result(), f_i.result()
+    if mark_px > 0 and idx_px > 0:
+        return round((mark_px - idx_px) / idx_px * 10000.0, 1)
     return None
 
 

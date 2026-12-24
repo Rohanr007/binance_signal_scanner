@@ -140,8 +140,9 @@ GRADE_RISK_PCT: dict[str, float] = {
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per scan (best conviction-ranked calls first)
-MAX_DAILY_ALERTS: int = 0               # 0 = unlimited daily calls (anti-repeat keeps spam away)
+MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per scan (highest conviction first)
+MAX_ACTIVE_LIVE_ORDERS: int = 10        # Max concurrent live positions awaiting TP1 or SL
+MAX_DAILY_ALERTS: int = 0               # No arbitrary daily cap (live-order & ticker locks control flow)
 REPEAT_PRICE_MOVE_PCT: float = 3.0      # Allow same-dir re-alert only if entry moved >=3%
 REPEAT_SCORE_JUMP: int = 15             # Or confluence score jumped >=15 pts
 COOLDOWN_SECONDS: dict[str, int] = {
@@ -291,42 +292,6 @@ def recommend_leverage(
     if score >= 85 and adx_val >= 22.0 and atr_pct < atr_cap:
         return 10
     return 5
-
-
-def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
-    """Fetch live perpetual funding rate (%) from Binance Futures or OKX public API."""
-    # Prefer OKX on GitHub Actions US runners to avoid HTTP 451 delay
-    endpoints = (
-        ["okx", "binance"]
-        if os.getenv("GITHUB_ACTIONS", "").lower() == "true"
-        else ["binance", "okx"]
-    )
-    for src in endpoints:
-        try:
-            if src == "binance":
-                r = requests.get(
-                    f"{PUBLIC_FAPI_URL}/fapi/v1/premiumIndex",
-                    params={"symbol": symbol},
-                    timeout=timeout,
-                )
-                if r.status_code == 200:
-                    rate = r.json().get("lastFundingRate")
-                    if rate is not None:
-                        return round(float(rate) * 100.0, 4)
-            else:
-                inst = f"{symbol[:-4]}-USDT-SWAP" if symbol.endswith("USDT") else symbol
-                r = requests.get(
-                    "https://www.okx.com/api/v5/public/funding-rate",
-                    params={"instId": inst},
-                    timeout=timeout,
-                )
-                if r.status_code == 200:
-                    data = r.json().get("data") or []
-                    if data and data[0].get("fundingRate") is not None:
-                        return round(float(data[0]["fundingRate"]) * 100.0, 4)
-        except Exception:
-            continue
-    return None
 
 
 def evaluate_symbol_timeframe(
@@ -787,7 +752,7 @@ def format_signal_card(s: TradeSignal) -> str:
         spot_badge = "Futures Only"
     date_str = _format_ist(s.bar_ts, s.timeframe)
     session_str = _active_session_label()
-    slot_part = f" · Call {s.daily_slot}" if s.daily_slot else ""
+    slot_part = f" · {s.daily_slot}" if s.daily_slot else ""
     footer_line = f"📅 {date_str} · {session_str}{slot_part}"
     warn_block = ("\n⚠️ " + " · ".join(s.notes)) if s.notes else ""
     if s.derivatives_block:
@@ -852,9 +817,30 @@ def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
 
 def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
     if len(state) > 300:
-        keys = list(state.keys())[-300:]
-        state = {k: state[k] for k in keys}
+        meta_keys = {k: v for k, v in state.items() if k.startswith("__")}
+        other_items = [(k, v) for k, v in state.items() if not k.startswith("__")]
+        # Keep most recently sent ticker cooldown records and ALWAYS preserve __ledger__/__daily__
+        other_items.sort(
+            key=lambda kv: float(kv[1].get("sent_at", 0.0)) if isinstance(kv[1], dict) else 0.0
+        )
+        kept = dict(other_items[-(300 - len(meta_keys)):])
+        kept.update(meta_keys)
+        state = kept
     path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+
+
+_TG_SESSION: requests.Session | None = None
+
+
+def _get_tg_session() -> requests.Session:
+    global _TG_SESSION
+    if _TG_SESSION is None:
+        s = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        s.mount("https://", adapter)
+        s.headers.update({"Connection": "keep-alive"})
+        _TG_SESSION = s
+    return _TG_SESSION
 
 
 def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
@@ -863,7 +849,7 @@ def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
-        resp = requests.post(
+        resp = _get_tg_session().post(
             url,
             json={
                 "chat_id": chat_id,
@@ -893,6 +879,31 @@ def _bump_daily_count(state: dict[str, Any], today_key: str, count: int) -> None
     state["__daily__"] = {"date": today_key, "count": count}
 
 
+def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
+    """Return (locked_symbols_awaiting_tp1_or_sl, active_risk_count, total_open_count).
+
+    A symbol stays locked and consumes 1 live portfolio slot while status == 'OPEN'
+    and hit_tp1 is False (i.e. neither SL nor TP1 has been reached yet).
+    """
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        return set(), 0, 0
+    locked: set[str] = set()
+    active_risk = 0
+    total_open = 0
+    for rec in ledger:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status", "OPEN") == "OPEN":
+            total_open += 1
+            if not rec.get("hit_tp1", False):
+                sym = str(rec.get("sym", "")).upper()
+                if sym:
+                    locked.add(sym)
+                active_risk += 1
+    return locked, active_risk, total_open
+
+
 def _is_on_cooldown(
     state: dict[str, Any],
     key: str,
@@ -916,7 +927,7 @@ def _is_on_cooldown(
         return False
 
     prev_dir = entry.get("dir")
-    # Direction flip (LONG <-> SHORT) always breaks cooldown
+    # Direction flip (LONG <-> SHORT) always breaks cooldown (once ticker is unlocked!)
     if prev_dir and prev_dir != direction:
         return False
 
@@ -951,6 +962,16 @@ def _is_on_cooldown(
     return False
 
 
+def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 50) -> list[dict[str, Any]]:
+    """Always keep ALL OPEN positions plus the most recent resolved history (preserving order)."""
+    closed_indices = [i for i, r in enumerate(ledger) if isinstance(r, dict) and r.get("status", "OPEN") != "OPEN"]
+    keep_closed = set(closed_indices[-max_resolved:])
+    return [
+        r for i, r in enumerate(ledger)
+        if isinstance(r, dict) and (r.get("status", "OPEN") == "OPEN" or i in keep_closed)
+    ]
+
+
 def _update_live_ledger(
     state: dict[str, Any],
     data_cache: dict[tuple[str, str], pd.DataFrame],
@@ -974,43 +995,81 @@ def _update_live_ledger(
                 df = data_cache.get((sym, "30m"))
             sent_ts = float(rec.get("sent_at", 0))
             if df is not None and not df.empty:
-                ts_sec = df["timestamp"].astype("int64") / 1e9
-                sub = df.loc[ts_sec >= sent_ts]
+                # Version-proof UTC Timestamp comparison (immune to pandas ns vs ms dtype skew)
+                sent_dt = pd.Timestamp(sent_ts, unit="s", tz="UTC")
+                sub = df.loc[df["timestamp"] >= sent_dt]
                 d = 1 if rec.get("dir") == "LONG" else -1
                 entry = float(rec.get("entry", 0.0))
                 sl = float(rec.get("sl", 0.0))
                 tp1 = float(rec.get("tp1", 0.0))
                 tp2 = float(rec.get("tp2", 0.0))
                 hit_tp1 = bool(rec.get("hit_tp1", False))
+
                 for _, row in sub.iterrows():
                     hi, lo = float(row["high"]), float(row["low"])
                     if d == 1:
                         if lo <= (entry if hit_tp1 else sl):
                             rec["status"] = "WIN1" if hit_tp1 else "LOSS"
                             rec["r"] = 0.67 if hit_tp1 else -1.08
+                            rec["resolved_at"] = now_ts
                             break
                         if not hit_tp1 and hi >= tp1:
                             hit_tp1 = True
                             rec["hit_tp1"] = True
+                            rec["hit_tp1_at"] = now_ts
                         if hi >= tp2:
                             rec["status"] = "WIN2"
                             rec["r"] = 1.92
+                            rec["resolved_at"] = now_ts
                             break
                     else:
                         if hi >= (entry if hit_tp1 else sl):
                             rec["status"] = "WIN1" if hit_tp1 else "LOSS"
                             rec["r"] = 0.67 if hit_tp1 else -1.08
+                            rec["resolved_at"] = now_ts
                             break
                         if not hit_tp1 and lo <= tp1:
                             hit_tp1 = True
                             rec["hit_tp1"] = True
+                            rec["hit_tp1_at"] = now_ts
                         if lo <= tp2:
                             rec["status"] = "WIN2"
                             rec["r"] = 1.92
+                            rec["resolved_at"] = now_ts
                             break
+
+                # Also inspect live forming candle close (no pre-entry wick lookahead)
+                if rec.get("status", "OPEN") == "OPEN" and sub.empty:
+                    live_px = float(df["close"].iloc[-1])
+                    if d == 1:
+                        if live_px <= (entry if hit_tp1 else sl):
+                            rec["status"] = "WIN1" if hit_tp1 else "LOSS"
+                            rec["r"] = 0.67 if hit_tp1 else -1.08
+                            rec["resolved_at"] = now_ts
+                        elif not hit_tp1 and live_px >= tp1:
+                            rec["hit_tp1"] = True
+                            rec["hit_tp1_at"] = now_ts
+                        elif hit_tp1 and live_px >= tp2:
+                            rec["status"] = "WIN2"
+                            rec["r"] = 1.92
+                            rec["resolved_at"] = now_ts
+                    else:
+                        if live_px >= (entry if hit_tp1 else sl):
+                            rec["status"] = "WIN1" if hit_tp1 else "LOSS"
+                            rec["r"] = 0.67 if hit_tp1 else -1.08
+                            rec["resolved_at"] = now_ts
+                        elif not hit_tp1 and live_px <= tp1:
+                            rec["hit_tp1"] = True
+                            rec["hit_tp1_at"] = now_ts
+                        elif hit_tp1 and live_px <= tp2:
+                            rec["status"] = "WIN2"
+                            rec["r"] = 1.92
+                            rec["resolved_at"] = now_ts
+
             if rec.get("status", "OPEN") == "OPEN" and (now_ts - sent_ts) > 48 * 3600:
                 rec["status"] = "EXPIRED"
                 rec["r"] = 0.67 if rec.get("hit_tp1") else 0.0
+                rec["resolved_at"] = now_ts
 
         st = rec.get("status", "OPEN")
         if st in ("WIN1", "WIN2"):
@@ -1020,7 +1079,7 @@ def _update_live_ledger(
             losses += 1
             total_r += float(rec.get("r", -1.08))
 
-    state["__ledger__"] = ledger[-40:]
+    state["__ledger__"] = _prune_ledger(ledger)
     if wins + losses == 0:
         return ""
     return f"{wins}W/{losses}L ({total_r:+.1f}R)"
@@ -1043,7 +1102,7 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
         "hit_tp1": False,
         "r": 0.0,
     })
-    state["__ledger__"] = ledger[-40:]
+    state["__ledger__"] = _prune_ledger(ledger)
 
 
 def _build_ai_thesis(sig: TradeSignal, pros: list[str], cons: list[str]) -> str:
@@ -1122,117 +1181,137 @@ def scan_market_once(
             logger.warning("Fetch failed %s %s: %s", sym, tf, exc)
             return pair, None
 
-    with ThreadPoolExecutor(max_workers=16) as pool:
-        futures = [pool.submit(_fetch, p) for p in needed_pairs]
-        for fut in as_completed(futures):
+    # Launch macro/TradFi/stablecoin/ETH-BTC fetch CONCURRENTLY with all 90 kline fetches
+    # so macro intel finishes in 0ms extra wall-clock time on the critical path.
+    macro: MacroIntel | None = None
+    with ThreadPoolExecutor(max_workers=17) as pool:
+        macro_future = pool.submit(fetch_macro_intel)
+        kline_futures = [pool.submit(_fetch, p) for p in needed_pairs]
+        for fut in as_completed(kline_futures):
             pair, df = fut.result()
             if df is not None and not df.empty:
                 data_cache[pair] = df
 
-    fetch_ms = (time.monotonic() - t0) * 1000.0
-    live_record = _update_live_ledger(state, data_cache, now_ts)
-    ml_model = MLMetaRanker.load()
+        fetch_ms = (time.monotonic() - t0) * 1000.0
+        live_record = _update_live_ledger(state, data_cache, now_ts)
+        locked_symbols, active_risk, total_open = _get_live_positions(state)
+        available_slots = max(0, MAX_ACTIVE_LIVE_ORDERS - active_risk)
+        ml_model = MLMetaRanker.load()
 
-    btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
-    btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
-    btc_bias = compute_ema_bias(btc_4h_df)
-    btc_1h_bias = compute_ema_bias(btc_1h_df)
-    btc_price: float | None = None
-    btc_24h_pct: float | None = None
-    if btc_1h_df is not None and len(btc_1h_df) >= 25:
-        btc_price = float(btc_1h_df["close"].iloc[-1])
-        prev_24h = float(btc_1h_df["close"].iloc[-25])
-        if prev_24h > 0:
-            btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
+        btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
+        btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
+        btc_bias = compute_ema_bias(btc_4h_df)
+        btc_1h_bias = compute_ema_bias(btc_1h_df)
+        btc_price: float | None = None
+        btc_24h_pct: float | None = None
+        if btc_1h_df is not None and len(btc_1h_df) >= 25:
+            btc_price = float(btc_1h_df["close"].iloc[-1])
+            prev_24h = float(btc_1h_df["close"].iloc[-25])
+            if prev_24h > 0:
+                btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
 
-    # Zero-cost cross-sectional market breadth (% of universe bullish on 4H) & BTC returns
-    bull_4h = 0
-    total_4h = 0
-    for sym in symbols:
-        h_df = data_cache.get((sym, "4h"))
-        if h_df is not None and len(h_df) >= 55:
-            b = compute_ema_bias(h_df)
-            total_4h += 1
-            if b > 0:
-                bull_4h += 1
-    mkt_breadth = (bull_4h / total_4h) if total_4h > 0 else 0.5
-    btc_ret_map = {tf: _compute_btc_returns(data_cache.get(("BTCUSDT", tf))) for tf in timeframes}
+        # Zero-cost cross-sectional market breadth (% of universe bullish on 4H) & BTC returns
+        bull_4h = 0
+        total_4h = 0
+        for sym in symbols:
+            h_df = data_cache.get((sym, "4h"))
+            if h_df is not None and len(h_df) >= 55:
+                b = compute_ema_bias(h_df)
+                total_4h += 1
+                if b > 0:
+                    bull_4h += 1
+        mkt_breadth = (bull_4h / total_4h) if total_4h > 0 else 0.5
+        btc_ret_map = {tf: _compute_btc_returns(data_cache.get(("BTCUSDT", tf))) for tf in timeframes}
 
-    # --- STAGE 1: Multi-Factor Quant + 31-feature ML Ensemble across all 60 charts ---
-    stage1_candidates: list[TradeSignal] = []
-    today_key = _ist_date_key(now_ts)
+        # --- STAGE 1: Multi-Factor Quant + 31-feature ML Ensemble across all 60 charts ---
+        stage1_candidates: list[TradeSignal] = []
+        today_key = _ist_date_key(now_ts)
 
-    for sym in symbols:
-        for tf in timeframes:
-            df = data_cache.get((sym, tf))
-            if df is None:
+        for sym in symbols:
+            # Strict position-aware lock: no new call on same ticker until earlier trade hits TP1 or SL
+            if sym.upper() in locked_symbols:
+                logger.info("Locked (active position awaiting TP1/SL): %s", sym)
                 continue
-            htf_name = HTF_MAP.get(tf)
-            htf_bias = compute_ema_bias(data_cache.get((sym, htf_name))) if htf_name else 0
-            br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
-            sig = evaluate_symbol_timeframe(
-                symbol=sym,
-                timeframe=tf,
-                df=df,
-                htf_bias=htf_bias,
-                btc_bias=btc_bias,
-                ml_model=ml_model,
-                mkt_breadth=mkt_breadth,
-                btc_ret_6=br6,
-                btc_ret_24=br24,
+            for tf in timeframes:
+                df = data_cache.get((sym, tf))
+                if df is None:
+                    continue
+                htf_name = HTF_MAP.get(tf)
+                htf_bias = compute_ema_bias(data_cache.get((sym, htf_name))) if htf_name else 0
+                br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
+                sig = evaluate_symbol_timeframe(
+                    symbol=sym,
+                    timeframe=tf,
+                    df=df,
+                    htf_bias=htf_bias,
+                    btc_bias=btc_bias,
+                    ml_model=ml_model,
+                    mkt_breadth=mkt_breadth,
+                    btc_ret_6=br6,
+                    btc_ret_24=br24,
+                )
+                if sig is None:
+                    continue
+
+                if _is_on_cooldown(
+                    state,
+                    sym,
+                    sig.bar_ts,
+                    sig.direction,
+                    tf,
+                    now_ts,
+                    entry_price=sig.entry,
+                    score=sig.score,
+                    setup_type=sig.setup_type,
+                ) or _is_on_cooldown(
+                    state,
+                    f"{sym}:{tf}",
+                    sig.bar_ts,
+                    sig.direction,
+                    tf,
+                    now_ts,
+                    entry_price=sig.entry,
+                    score=sig.score,
+                    setup_type=sig.setup_type,
+                ):
+                    logger.info("Cooldown/repeat skipped: %s %s (%s)", sym, sig.direction, sig.bar_ts)
+                    continue
+                sig.btc_1h_bias = _bias_label(btc_1h_bias)
+                stage1_candidates.append(sig)
+
+        # Deduplicate by symbol (keep strongest TF per coin) and take top 14 into Stage 2 live intel scan
+        stage1_candidates.sort(
+            key=lambda s: ((s.ml_prob * 100.0 * 0.60) + (s.score * 0.40), s.ml_prob, s.score),
+            reverse=True,
+        )
+        shortlist: list[TradeSignal] = []
+        seen_s1: set[str] = set()
+        for c in stage1_candidates:
+            if c.symbol in seen_s1:
+                continue
+            shortlist.append(c)
+            seen_s1.add(c.symbol)
+            if len(shortlist) >= 14:
+                break
+
+        if shortlist and available_slots == 0:
+            logger.info(
+                "Live portfolio full (%d/%d active positions awaiting TP1/SL) — skipping %d candidates",
+                active_risk, MAX_ACTIVE_LIVE_ORDERS, len(shortlist),
             )
-            if sig is None:
-                continue
+            shortlist = []
 
-            if _is_on_cooldown(
-                state,
-                sym,
-                sig.bar_ts,
-                sig.direction,
-                tf,
-                now_ts,
-                entry_price=sig.entry,
-                score=sig.score,
-                setup_type=sig.setup_type,
-            ) or _is_on_cooldown(
-                state,
-                f"{sym}:{tf}",
-                sig.bar_ts,
-                sig.direction,
-                tf,
-                now_ts,
-                entry_price=sig.entry,
-                score=sig.score,
-                setup_type=sig.setup_type,
-            ):
-                logger.info("Cooldown/repeat skipped: %s %s (%s)", sym, sig.direction, sig.bar_ts)
-                continue
-            sig.btc_1h_bias = _bias_label(btc_1h_bias)
-            stage1_candidates.append(sig)
-
-    daily_count = _get_daily_count(state, today_key)
-
-    # Deduplicate by symbol (keep strongest TF per coin) and take top 14 into Stage 2 live intel scan
-    stage1_candidates.sort(
-        key=lambda s: ((s.ml_prob * 100.0 * 0.60) + (s.score * 0.40), s.ml_prob, s.score),
-        reverse=True,
-    )
-    shortlist: list[TradeSignal] = []
-    seen_s1: set[str] = set()
-    for c in stage1_candidates:
-        if c.symbol in seen_s1:
-            continue
-        shortlist.append(c)
-        seen_s1.add(c.symbol)
-        if len(shortlist) >= 14:
-            break
+        if shortlist or send_heartbeat:
+            try:
+                macro = macro_future.result()
+                macro.mkt_breadth_4h_pct = mkt_breadth * 100.0
+            except Exception as exc:
+                logger.warning("Macro intel fetch warning: %s", exc)
+                macro = MacroIntel(mkt_breadth_4h_pct=mkt_breadth * 100.0)
 
     # --- STAGE 2: Real-Time Whale, Orderbook, Basis, Macro & X/News Re-Ranking ---
-    macro: MacroIntel | None = None
+    daily_count = _get_daily_count(state, today_key)
     coin_intel_map: dict[str, CoinDerivatives] = {}
-    if shortlist or send_heartbeat:
-        macro = fetch_macro_intel()
-        macro.mkt_breadth_4h_pct = mkt_breadth * 100.0
     if shortlist:
         with ThreadPoolExecutor(max_workers=min(len(shortlist), 8)) as pool:
             f_map = {
@@ -1269,13 +1348,13 @@ def scan_market_once(
         ranked_stage2.append((sig, cd))
 
     ranked_stage2.sort(key=lambda pair: (pair[0].conviction_score, pair[0].ml_prob, pair[0].score), reverse=True)
-    scan_limit = MAX_ALERTS_PER_SCAN if MAX_DAILY_ALERTS <= 0 else min(MAX_ALERTS_PER_SCAN, max(0, MAX_DAILY_ALERTS - daily_count))
+    scan_limit = min(MAX_ALERTS_PER_SCAN, available_slots)
     selected = [pair[0] for pair in ranked_stage2[:scan_limit]]
 
     sent_count = 0
     for sig in selected:
-        next_slot = daily_count + 1
-        sig.daily_slot = f"#{next_slot}" if MAX_DAILY_ALERTS <= 0 else f"{next_slot}/{MAX_DAILY_ALERTS}"
+        slot_num = active_risk + 1
+        sig.daily_slot = f"Live {slot_num}/{MAX_ACTIVE_LIVE_ORDERS}"
 
         card = format_signal_card(sig)
         logger.info(
@@ -1299,12 +1378,16 @@ def scan_market_once(
             if send_telegram_alert(token, chat_id, card):
                 state[sig.symbol] = record
                 _record_ledger_entry(state, sig, now_ts)
+                active_risk += 1
+                total_open += 1
                 daily_count += 1
                 sent_count += 1
                 _bump_daily_count(state, today_key, daily_count)
         else:
             state[sig.symbol] = record
             _record_ledger_entry(state, sig, now_ts)
+            active_risk += 1
+            total_open += 1
             daily_count += 1
             sent_count += 1
             _bump_daily_count(state, today_key, daily_count)
@@ -1312,16 +1395,18 @@ def scan_market_once(
     save_state(state, state_path)
     elapsed = time.monotonic() - t0
     avg_rtt = fetch_ms / max(len(data_cache), 1)
+    runners = max(0, total_open - active_risk)
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent (%d today) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent | Live=%d/%d (+%d runners) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
         elapsed, fetch_ms, avg_rtt, len(data_cache), len(stage1_candidates), len(ranked_stage2),
-        sent_count, daily_count, mkt_breadth * 100.0,
+        sent_count, active_risk, MAX_ACTIVE_LIVE_ORDERS, runners, mkt_breadth * 100.0,
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
         f"ENS(w={ml_model.gbdt_weight:.2f})" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:
-        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {daily_count} sent today"
+        runner_txt = f" · {runners} TP1 runner{'s' if runners != 1 else ''}" if runners > 0 else ""
+        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · Live {active_risk}/{MAX_ACTIVE_LIVE_ORDERS}{runner_txt}"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
