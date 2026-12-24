@@ -544,6 +544,12 @@ def _headline_matches_coin(symbol: str, raw_title: str) -> bool:
         elif k == "ripple":
             if re.search(r"\b(?:Ripple|RIPPLE)\b", raw_title):
                 return True
+        elif k == "optimism":
+            if re.search(r"\b(?:Optimism|OPTIMISM)\b", raw_title):
+                return True
+        elif k == "stellar":
+            if re.search(r"\b(?:Stellar|STELLAR)\b", raw_title):
+                return True
         elif k in ("sui", "etc", "near", "link", "atom", "dot", "uni", "op", "sei", "fet", "fil"):
             if re.search(rf"\b{re.escape(k.upper())}\b", raw_title):
                 return True
@@ -553,10 +559,11 @@ def _headline_matches_coin(symbol: str, raw_title: str) -> bool:
     return False
 
 
-def fetch_coin_news(symbol: str, limit: int = 2, timeout: int = 4) -> list[str]:
+def fetch_coin_news(symbol: str, limit: int = 2, max_age_hours: int = 72, timeout: int = 4) -> list[str]:
     """Fetch fresh, genuinely ticker-specific headlines via Google News RSS (free, no key)."""
-    query = COIN_NEWS_QUERIES.get(symbol.upper()) or f"{_base_ccy(symbol)}+crypto+when:2d"
+    query = COIN_NEWS_QUERIES.get(symbol.upper()) or quote_plus(f"{_base_ccy(symbol)} crypto when:2d")
     url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
     hits: list[str] = []
     seen: set[str] = set()
     try:
@@ -568,6 +575,16 @@ def fetch_coin_news(symbol: str, limit: int = 2, timeout: int = 4) -> list[str]:
             raw = (item.findtext("title") or "").strip()
             if not raw:
                 continue
+            pub = (item.findtext("pubDate") or "").strip()
+            if pub:
+                try:
+                    dt = parsedate_to_datetime(pub)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    if dt < cutoff:
+                        continue
+                except Exception:
+                    pass
             low = raw.lower()
             if any(noise in low for noise in NEWS_NOISE_TERMS):
                 continue
@@ -722,64 +739,63 @@ def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2
     return hits
 
 
+def _fetch_okx_ratio(symbol: str, endpoint: str, timeout: int = 4) -> float | None:
+    inst = f"{_base_ccy(symbol)}-USDT-SWAP"
+    try:
+        r = _get_session().get(
+            endpoint,
+            params={"instId": inst, "period": "1H", "limit": 1},
+            headers=HTTP_HEADERS,
+            timeout=timeout,
+        )
+        if r.status_code == 200:
+            rows = r.json().get("data") or []
+            if rows and len(rows[0]) >= 2:
+                return round(float(rows[0][1]), 2)
+    except Exception as exc:
+        logger.debug("OKX top-trader L/S failed (%s): %s", symbol, exc)
+    return None
+
+
+def _fetch_okx_px(symbol: str, url: str, params: dict[str, str], field_name: str, timeout: int = 4) -> float:
+    try:
+        r = _get_session().get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
+        if r.status_code == 200:
+            d = r.json().get("data") or []
+            if d:
+                return float(d[0].get(field_name) or 0.0)
+    except Exception as exc:
+        logger.debug("OKX basis leg failed (%s): %s", symbol, exc)
+    return 0.0
+
+
+def _basis_bps_from_px(mark_px: float, idx_px: float) -> float | None:
+    if mark_px > 0 and idx_px > 0:
+        return round((mark_px - idx_px) / idx_px * 10000.0, 1)
+    return None
+
+
+_OKX_TOP_ACCT_URL = "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader"
+_OKX_TOP_POS_URL = "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader"
+_OKX_MARK_URL = "https://www.okx.com/api/v5/public/mark-price"
+_OKX_INDEX_URL = "https://www.okx.com/api/v5/market/index-tickers"
+
+
 def fetch_okx_top_trader_ratios(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
     """Fetch OKX top-trader (whale) account & position Long/Short ratios in parallel."""
-    inst = f"{_base_ccy(symbol)}-USDT-SWAP"
-
-    def _get_ratio(endpoint: str) -> float | None:
-        try:
-            r = _get_session().get(
-                endpoint,
-                params={"instId": inst, "period": "1H", "limit": 1},
-                headers=HTTP_HEADERS,
-                timeout=timeout,
-            )
-            if r.status_code == 200:
-                rows = r.json().get("data") or []
-                if rows and len(rows[0]) >= 2:
-                    return round(float(rows[0][1]), 2)
-        except Exception as exc:
-            logger.debug("OKX top-trader L/S failed (%s): %s", symbol, exc)
-        return None
-
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(_get_ratio, "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio-contract-top-trader")
-        f2 = pool.submit(_get_ratio, "https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader")
+        f1 = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_ACCT_URL, timeout)
+        f2 = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_POS_URL, timeout)
         return f1.result(), f2.result()
 
 
 def fetch_okx_basis_bps(symbol: str, timeout: int = 4) -> float | None:
     """Fetch perpetual mark-price minus spot index-price basis in bps (+ = perp premium)."""
     ccy = _base_ccy(symbol)
-
-    def _get_px(url: str, params: dict[str, str], field_name: str) -> float:
-        try:
-            r = _get_session().get(url, params=params, headers=HTTP_HEADERS, timeout=timeout)
-            if r.status_code == 200:
-                d = r.json().get("data") or []
-                if d:
-                    return float(d[0].get(field_name) or 0.0)
-        except Exception as exc:
-            logger.debug("OKX basis leg failed (%s): %s", symbol, exc)
-        return 0.0
-
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_m = pool.submit(
-            _get_px,
-            "https://www.okx.com/api/v5/public/mark-price",
-            {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"},
-            "markPx",
-        )
-        f_i = pool.submit(
-            _get_px,
-            "https://www.okx.com/api/v5/market/index-tickers",
-            {"instId": f"{ccy}-USDT"},
-            "idxPx",
-        )
-        mark_px, idx_px = f_m.result(), f_i.result()
-    if mark_px > 0 and idx_px > 0:
-        return round((mark_px - idx_px) / idx_px * 10000.0, 1)
-    return None
+        f_m = pool.submit(_fetch_okx_px, symbol, _OKX_MARK_URL, {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"}, "markPx", timeout)
+        f_i = pool.submit(_fetch_okx_px, symbol, _OKX_INDEX_URL, {"instId": f"{ccy}-USDT"}, "idxPx", timeout)
+        return _basis_bps_from_px(f_m.result(), f_i.result())
 
 
 def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
@@ -924,15 +940,17 @@ def fetch_ethbtc_regime(timeout: int = 4) -> tuple[str | None, float | None]:
 def fetch_macro_intel() -> MacroIntel:
     """Fetch global sentiment, TradFi macro (DXY/VIX/SPX), stablecoin liquidity, ETH/BTC, BTC whale/book data & headlines."""
     intel = MacroIntel()
-    with ThreadPoolExecutor(max_workers=14) as pool:
+    with ThreadPoolExecutor(max_workers=19) as pool:
         f_fg = pool.submit(fetch_fear_greed)
         f_gl = pool.submit(fetch_global_market)
         f_oi = pool.submit(fetch_okx_oi_and_change, "BTCUSDT")
         f_ls = pool.submit(fetch_okx_ls_ratio, "BTCUSDT")
-        f_tt = pool.submit(fetch_okx_top_trader_ratios, "BTCUSDT")
+        f_ta = pool.submit(_fetch_okx_ratio, "BTCUSDT", _OKX_TOP_ACCT_URL)
+        f_tp = pool.submit(_fetch_okx_ratio, "BTCUSDT", _OKX_TOP_POS_URL)
         f_tk = pool.submit(fetch_okx_taker_buy_pct, "BTCUSDT")
         f_fr = pool.submit(fetch_funding_rate_pct, "BTCUSDT")
-        f_bs = pool.submit(fetch_okx_basis_bps, "BTCUSDT")
+        f_bm = pool.submit(_fetch_okx_px, "BTCUSDT", _OKX_MARK_URL, {"instType": "SWAP", "instId": "BTC-USDT-SWAP"}, "markPx")
+        f_bi = pool.submit(_fetch_okx_px, "BTCUSDT", _OKX_INDEX_URL, {"instId": "BTC-USDT"}, "idxPx")
         f_ob = pool.submit(fetch_orderbook_imbalance, "BTCUSDT")
         f_lq = pool.submit(fetch_okx_liquidations, "BTCUSDT")
         f_cm = pool.submit(fetch_coinglass_cme_btc_oi)
@@ -947,10 +965,10 @@ def fetch_macro_intel() -> MacroIntel:
         intel.btc_dominance_pct, intel.mcap_24h_pct = f_gl.result()
         intel.btc_oi_usd, intel.btc_oi_4h_pct = f_oi.result()
         intel.btc_ls_ratio = f_ls.result()
-        intel.btc_top_acct_ls, intel.btc_top_pos_ls = f_tt.result()
+        intel.btc_top_acct_ls, intel.btc_top_pos_ls = f_ta.result(), f_tp.result()
         intel.btc_taker_buy_pct = f_tk.result()
         intel.btc_funding_pct = f_fr.result()
-        intel.btc_basis_bps = f_bs.result()
+        intel.btc_basis_bps = _basis_bps_from_px(f_bm.result(), f_bi.result())
         intel.btc_book_imbalance, intel.btc_spread_bps = f_ob.result()
         intel.btc_liq_longs_usd, intel.btc_liq_shorts_usd = f_lq.result()
         intel.cme_btc_oi_usd = f_cm.result()
@@ -987,14 +1005,17 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
             matched_headlines=btc_news,
         )
 
+    ccy = _base_ccy(symbol)
     cd = CoinDerivatives(symbol=symbol)
-    with ThreadPoolExecutor(max_workers=10) as pool:
+    with ThreadPoolExecutor(max_workers=12) as pool:
         f_oi = pool.submit(fetch_okx_oi_and_change, symbol)
         f_ls = pool.submit(fetch_okx_ls_ratio, symbol)
-        f_tt = pool.submit(fetch_okx_top_trader_ratios, symbol)
+        f_ta = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_ACCT_URL)
+        f_tp = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_POS_URL)
         f_tk = pool.submit(fetch_okx_taker_buy_pct, symbol)
         f_fr = pool.submit(fetch_funding_rate_pct, symbol)
-        f_bs = pool.submit(fetch_okx_basis_bps, symbol)
+        f_bm = pool.submit(_fetch_okx_px, symbol, _OKX_MARK_URL, {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"}, "markPx")
+        f_bi = pool.submit(_fetch_okx_px, symbol, _OKX_INDEX_URL, {"instId": f"{ccy}-USDT"}, "idxPx")
         f_ob = pool.submit(fetch_orderbook_imbalance, symbol)
         f_lq = pool.submit(fetch_okx_liquidations, symbol)
         f_x = pool.submit(fetch_coin_x_news, symbol, 1)
@@ -1002,10 +1023,10 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
 
         cd.oi_usd, cd.oi_4h_pct = f_oi.result()
         cd.ls_ratio = f_ls.result()
-        cd.top_acct_ls, cd.top_pos_ls = f_tt.result()
+        cd.top_acct_ls, cd.top_pos_ls = f_ta.result(), f_tp.result()
         cd.taker_buy_pct = f_tk.result()
         cd.funding_pct = f_fr.result()
-        cd.basis_bps = f_bs.result()
+        cd.basis_bps = _basis_bps_from_px(f_bm.result(), f_bi.result())
         cd.book_imbalance, cd.spread_bps = f_ob.result()
         cd.liq_longs_usd, cd.liq_shorts_usd = f_lq.result()
         coin_news = f_x.result() or f_nw.result()
@@ -1216,6 +1237,13 @@ def _html_escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _fmt_signed_pct(val: float, decimals: int = 1) -> str:
+    """Format signed percent while preventing ugly '-0.0%' / '-0.00%' output."""
+    threshold = 0.5 * (10 ** (-decimals))
+    clean = 0.0 if abs(val) < threshold else val
+    return f"{clean:+.{decimals}f}%"
+
+
 def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> str:
     """Crisp, iPhone-width HTML block with whale/retail L/S, book depth, basis, macro & ticker X/news."""
     lines: list[str] = []
@@ -1255,7 +1283,7 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
         if macro.btc_dominance_pct is not None:
             m_parts.append(f"BTC.D <code>{macro.btc_dominance_pct:.1f}%</code>")
         if macro.dxy_chg_pct is not None:
-            m_parts.append(f"DXY <code>{macro.dxy_chg_pct:+.1f}%</code>")
+            m_parts.append(f"DXY <code>{_fmt_signed_pct(macro.dxy_chg_pct, 1)}</code>")
         if macro.vix_level is not None:
             m_parts.append(f"VIX <code>{macro.vix_level:.1f}</code>")
         if macro.cme_btc_oi_usd is not None:
@@ -1292,12 +1320,13 @@ def format_macro_heartbeat(
         if macro.fear_greed_prev is not None:
             d = macro.fear_greed_value - macro.fear_greed_prev
             delta = f" ({d:+d})"
-        fg_str = f"<b>{macro.fear_greed_value}</b> — {macro.fear_greed_label}{delta}"
+        fg_label = _html_escape(macro.fear_greed_label or "")
+        fg_str = f"<b>{macro.fear_greed_value}</b> — {fg_label}{delta}"
 
     btc_px_str = f"<code>${btc_price:,.2f}</code>" if btc_price is not None else "N/A"
-    btc_chg_str = f" ({btc_24h_pct:+.2f}%)" if btc_24h_pct is not None else ""
+    btc_chg_str = f" ({_fmt_signed_pct(btc_24h_pct, 2)})" if btc_24h_pct is not None else ""
     dom_str = f"<code>{macro.btc_dominance_pct:.1f}%</code>" if macro.btc_dominance_pct is not None else "N/A"
-    mcap_str = f"<code>{macro.mcap_24h_pct:+.2f}%</code>" if macro.mcap_24h_pct is not None else "N/A"
+    mcap_str = f"<code>{_fmt_signed_pct(macro.mcap_24h_pct, 2)}</code>" if macro.mcap_24h_pct is not None else "N/A"
     oi_str = f"<code>{_fmt_compact_usd(macro.btc_oi_usd)}</code>{_oi_tag(macro.btc_oi_4h_pct)}"
     ls_str = f"<code>{macro.btc_ls_ratio:.2f}</code>" if macro.btc_ls_ratio is not None else "N/A"
     tk_str = f"<code>{macro.btc_taker_buy_pct:.1f}%</code>" if macro.btc_taker_buy_pct is not None else "N/A"
@@ -1314,17 +1343,17 @@ def format_macro_heartbeat(
     ]
     macro_mkt: list[str] = []
     if macro.dxy_chg_pct is not None:
-        macro_mkt.append(f"DXY <code>{macro.dxy_chg_pct:+.2f}%</code>")
+        macro_mkt.append(f"DXY <code>{_fmt_signed_pct(macro.dxy_chg_pct, 2)}</code>")
     if macro.vix_level is not None:
         macro_mkt.append(f"VIX <code>{macro.vix_level:.1f}</code>")
     if macro.spx_chg_pct is not None:
-        macro_mkt.append(f"SPX <code>{macro.spx_chg_pct:+.2f}%</code>")
+        macro_mkt.append(f"SPX <code>{_fmt_signed_pct(macro.spx_chg_pct, 2)}</code>")
     if macro.ethbtc_bias is not None:
         macro_mkt.append(f"ETH/BTC <b>{macro.ethbtc_bias}</b>")
     if macro_mkt:
         lines.append("🏛 " + " · ".join(macro_mkt))
     if macro.stables_usd is not None and macro.stables_7d_pct is not None:
-        lines.append(f"💵 Stables <code>{_fmt_compact_usd(macro.stables_usd)}</code> (7d <code>{macro.stables_7d_pct:+.2f}%</code>)")
+        lines.append(f"💵 Stables <code>{_fmt_compact_usd(macro.stables_usd)}</code> (7d <code>{_fmt_signed_pct(macro.stables_7d_pct, 2)}</code>)")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"🧲 OI {oi_str}")

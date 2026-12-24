@@ -22,12 +22,12 @@ def _wilder_rma(series: pd.Series, period: int) -> pd.Series:
 
 
 def true_range(df: pd.DataFrame) -> pd.Series:
-    """True Range series."""
+    """True Range series (vectorized np.fmax matches pandas skipna max semantics)."""
     prev_close = df["close"].shift(1)
     tr1 = df["high"] - df["low"]
     tr2 = (df["high"] - prev_close).abs()
     tr3 = (df["low"] - prev_close).abs()
-    return pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+    return pd.Series(np.fmax(np.fmax(tr1.to_numpy(float), tr2.to_numpy(float)), tr3.to_numpy(float)), index=df.index)
 
 
 def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:

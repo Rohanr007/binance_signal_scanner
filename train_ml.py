@@ -35,7 +35,15 @@ from indicators import (
     taker_buy_delta,
 )
 from logger_setup import setup_logger
-from ml_ranker import FEATURE_NAMES, WEIGHTS_PATH, MLMetaRanker, PureNumpyGBDT, extract_feature_vector
+from ml_ranker import (
+    FEATURE_NAMES,
+    WEIGHTS_PATH,
+    MLMetaRanker,
+    PureNumpyGBDT,
+    _eval_tree_batch,
+    _sigmoid,
+    extract_feature_vector,
+)
 
 logger = logging.getLogger("binance_futures_bot.train_ml")
 
@@ -50,6 +58,14 @@ TRAIN_SYMBOLS: list[str] = [
 TIMEFRAMES: list[str] = ["30m", "1h"]
 LOOKBACK_DAYS: int = 90
 FEE_RT: float = 0.0008  # 0.08% round-trip taker fee
+
+
+def _timestamps_to_ns(ts_series: pd.Series) -> np.ndarray:
+    """Convert UTC timestamp Series safely to int64 nanoseconds across pandas ms/ns dtypes."""
+    dt = pd.to_datetime(ts_series, utc=True)
+    if hasattr(dt.dt, "as_unit"):
+        return dt.dt.as_unit("ns").astype("int64").to_numpy()
+    return dt.astype("int64").to_numpy()
 
 
 def _macd_hist(series: pd.Series) -> pd.Series:
@@ -69,13 +85,10 @@ def _align_bias(df: pd.DataFrame, ref_df: pd.DataFrame | None) -> np.ndarray:
     he20, he50 = ema(h["close"], 20), ema(h["close"], 50)
     h["bias"] = np.where(he20 > he50, 1, np.where(he20 < he50, -1, 0))
     h["bias"] = h["bias"].shift(1).fillna(0)
-    m = pd.merge_asof(
-        df[["timestamp"]].sort_values("timestamp"),
-        h[["timestamp", "bias"]],
-        on="timestamp",
-        direction="backward",
-    )
-    return m["bias"].reindex(df.index).fillna(0).to_numpy(dtype=np.int8)
+    h["_ts"] = _timestamps_to_ns(h["timestamp"])
+    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(len(df))}).sort_values("_ts")
+    m = pd.merge_asof(left, h[["_ts", "bias"]], on="_ts", direction="backward")
+    return m.sort_values("_pos")["bias"].fillna(0).to_numpy(dtype=np.int8)
 
 
 def _build_breadth_series(data: dict[tuple[str, str], pd.DataFrame]) -> pd.DataFrame | None:
@@ -100,14 +113,11 @@ def _build_breadth_series(data: dict[tuple[str, str], pd.DataFrame]) -> pd.DataF
 def _align_series(df: pd.DataFrame, ref_df: pd.DataFrame | None, col: str, default: float = 0.0) -> np.ndarray:
     if ref_df is None or ref_df.empty:
         return np.full(len(df), default, dtype=np.float64)
-    r = ref_df[["timestamp", col]].dropna().sort_values("timestamp")
-    m = pd.merge_asof(
-        df[["timestamp"]].sort_values("timestamp"),
-        r,
-        on="timestamp",
-        direction="backward",
-    )
-    return m[col].reindex(df.index).fillna(default).to_numpy(dtype=np.float64)
+    r = ref_df[["timestamp", col]].dropna().sort_values("timestamp").copy()
+    r["_ts"] = _timestamps_to_ns(r["timestamp"])
+    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(len(df))}).sort_values("_ts")
+    m = pd.merge_asof(left, r[["_ts", col]], on="_ts", direction="backward")
+    return m.sort_values("_pos")[col].fillna(default).to_numpy(dtype=np.float64)
 
 
 def _build_btc_returns(btc_df: pd.DataFrame | None) -> pd.DataFrame | None:
@@ -170,7 +180,7 @@ def _build_samples_for_pair(
     vwap_a, er_a = vwap_s.to_numpy(float), er_s.to_numpy(float)
     td1_a, td5_a = td_s.to_numpy(float), td5_s.to_numpy(float)
     r6_a, r24_a = r6_s.fillna(0.0).to_numpy(float), r24_s.fillna(0.0).to_numpy(float)
-    ts_ns = df["timestamp"].astype("int64").to_numpy()
+    ts_ns = _timestamps_to_ns(df["timestamp"])
     hours = df["timestamp"].dt.hour.to_numpy()
 
     X_list, y_list, r_list, t_list, dir_list, setup_list = [], [], [], [], [], []
@@ -422,7 +432,6 @@ def train_and_validate(days: int = LOOKBACK_DAYS, save_path: Path = WEIGHTS_PATH
             z = np.full(len(xv), gb.base_logit, dtype=np.float64)
             curve = []
             for tree in gb.trees:
-                from ml_ranker import _eval_tree_batch, _sigmoid
                 z += gb.lr * _eval_tree_batch(tree, xv)
                 curve.append(_logloss(yv, np.clip(_sigmoid(z), 0.05, 0.95)))
             fold_curves.append(curve)

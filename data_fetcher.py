@@ -50,6 +50,8 @@ def _normalize_df(rows: list[list]) -> pd.DataFrame:
 
 
 _THREAD_LOCAL = __import__("threading").local()
+_BLOCKED_LOCK = __import__("threading").Lock()
+_BLOCKED_HOSTS: set[str] = set()
 
 
 def _get_pooled_session() -> requests.Session:
@@ -125,8 +127,11 @@ def fetch_futures_klines(
     else:
         fallback_urls = [primary_url, vision_url]
 
-    # Preserve order while deduplicating
-    endpoints = list(dict.fromkeys(fallback_urls))
+    # Preserve order while deduplicating; skip any host already tripped by 451/403/418 this run
+    deduped = list(dict.fromkeys(fallback_urls))
+    with _BLOCKED_LOCK:
+        active = [u for u in deduped if u not in _BLOCKED_HOSTS]
+    endpoints = active or deduped
     endpoint_idx = 0
     url = endpoints[endpoint_idx]
 
@@ -151,17 +156,21 @@ def fetch_futures_klines(
             try:
                 resp = session.get(url, params=params, timeout=timeout)
                 if resp.status_code in (451, 403, 418):
+                    with _BLOCKED_LOCK:
+                        first_trip = url not in _BLOCKED_HOSTS
+                        _BLOCKED_HOSTS.add(url)
                     if endpoint_idx + 1 < len(endpoints):
                         endpoint_idx += 1
                         new_url = endpoints[endpoint_idx]
-                        logger.warning(
-                            "HTTP %d from %s (%s %s); switching immediately to fallback %s",
-                            resp.status_code,
-                            url,
-                            symbol,
-                            interval,
-                            new_url,
-                        )
+                        if first_trip:
+                            logger.warning(
+                                "HTTP %d from %s (%s %s); tripping host breaker -> %s",
+                                resp.status_code,
+                                url,
+                                symbol,
+                                interval,
+                                new_url,
+                            )
                         url = new_url
                         switched_endpoint = True
                         break

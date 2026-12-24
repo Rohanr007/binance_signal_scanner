@@ -315,7 +315,7 @@ def evaluate_symbol_timeframe(
     if len(df) < 210:
         return None
 
-    closed = df.iloc[:-1].copy().reset_index(drop=True)
+    closed = df.iloc[:-1]
     live_price = float(df["close"].iloc[-1])
 
     close = closed["close"]
@@ -759,7 +759,7 @@ def format_signal_card(s: TradeSignal) -> str:
     session_str = _active_session_label()
     slot_part = f" · {s.daily_slot}" if s.daily_slot else ""
     footer_line = f"📅 {date_str} · {session_str}{slot_part}"
-    warn_block = ("\n⚠️ " + " · ".join(s.notes)) if s.notes else ""
+    warn_block = ("\n⚠️ " + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
     else:
@@ -828,7 +828,7 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
         other_items.sort(
             key=lambda kv: float(kv[1].get("sent_at", 0.0)) if isinstance(kv[1], dict) else 0.0
         )
-        kept = dict(other_items[-(300 - len(meta_keys)):])
+        kept = dict(other_items[-max(1, 300 - len(meta_keys)):])
         kept.update(meta_keys)
         state = kept
     path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
@@ -1146,8 +1146,12 @@ def _update_live_ledger(
                             rec["resolved_at"] = now_ts
 
             if rec.get("status", "OPEN") == "OPEN" and (now_ts - sent_ts) > 48 * 3600:
-                rec["status"] = "EXPIRED"
-                rec["r"] = 0.67 if rec.get("hit_tp1") else 0.0
+                if rec.get("hit_tp1"):
+                    rec["status"] = "WIN1"
+                    rec["r"] = 0.67
+                else:
+                    rec["status"] = "EXPIRED"
+                    rec["r"] = 0.0
                 rec["resolved_at"] = now_ts
 
         st = rec.get("status", "OPEN")
