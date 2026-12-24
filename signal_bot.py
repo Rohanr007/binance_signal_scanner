@@ -140,9 +140,12 @@ GRADE_RISK_PCT: dict[str, float] = {
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per scan (highest conviction first)
-MAX_ACTIVE_LIVE_ORDERS: int = 10        # Max concurrent live positions awaiting TP1 or SL
-MAX_DAILY_ALERTS: int = 0               # No arbitrary daily cap (live-order & ticker locks control flow)
+MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per 30m scan (highest conviction first)
+MAX_ACTIVE_LIVE_ORDERS: int = 0         # 0 = no live-order cap (quality gates & ticker locks control flow)
+MAX_DAILY_ALERTS: int = 0               # 0 = no daily alert cap
+LOW_EDGE_MIN_INTEL_DELTA: float = 0.0   # Low Edge (<45% ML) requires neutral/supportive live intel
+LOW_EDGE_C_PLUS_MIN_INTEL: float = 2.0  # C+ + Low Edge requires stronger live intel confirmation
+TRAP_INTEL_VETO: float = -6.0           # Veto heavily opposed trap setups when ML < 50%
 REPEAT_PRICE_MOVE_PCT: float = 3.0      # Allow same-dir re-alert only if entry moved >=3%
 REPEAT_SCORE_JUMP: int = 15             # Or confluence score jumped >=15 pts
 COOLDOWN_SECONDS: dict[str, int] = {
@@ -1222,6 +1225,30 @@ def _compute_btc_returns(btc_df: pd.DataFrame | None) -> tuple[float, float]:
     return r6, r24
 
 
+def _passes_stage2_quality_gate(sig: TradeSignal) -> tuple[bool, str]:
+    """Filter low-quality noise while allowing Low Edge (<45% ML) when intel checks out."""
+    notes_lower = " ".join(sig.notes).lower()
+
+    # 1. Severe event-risk headline protection (hack/exploit/stolen/delist) unless A/A+ + ML>=48%
+    if "risk headline" in notes_lower and not (sig.grade in ("A", "A+") and sig.ml_prob >= 0.48):
+        return False, f"severe risk headline with ML {sig.ml_prob * 100.0:.1f}%"
+
+    # 2. Heavily opposed trap veto (whales + orderbook + OI + taker flow strongly against trade)
+    if sig.intel_delta <= TRAP_INTEL_VETO and sig.ml_prob < 0.50:
+        return False, f"heavily opposed live intel ({sig.intel_delta:+.1f}) with ML {sig.ml_prob * 100.0:.1f}%"
+
+    # 3. Low Edge (<45% ML) stays allowed ONLY when live intel & news genuinely support/confirm it
+    if sig.ml_prob < 0.45:
+        if "bearish headline" in notes_lower or "bullish headline" in notes_lower:
+            return False, f"Low Edge ({sig.ml_prob * 100.0:.1f}%) + conflicting headline"
+        if sig.intel_delta < LOW_EDGE_MIN_INTEL_DELTA:
+            return False, f"Low Edge ({sig.ml_prob * 100.0:.1f}%) + negative live intel ({sig.intel_delta:+.1f})"
+        if sig.grade == "C+" and sig.intel_delta < LOW_EDGE_C_PLUS_MIN_INTEL:
+            return False, f"C+ Low Edge ({sig.ml_prob * 100.0:.1f}%) needs intel >= {LOW_EDGE_C_PLUS_MIN_INTEL:+.1f} (got {sig.intel_delta:+.1f})"
+
+    return True, ""
+
+
 def scan_market_once(
     symbols: list[str] = SIGNAL_SYMBOLS,
     timeframes: list[str] = ACTIVE_TIMEFRAMES,
@@ -1276,7 +1303,11 @@ def scan_market_once(
         fetch_ms = (time.monotonic() - t0) * 1000.0
         live_record = _update_live_ledger(state, data_cache, now_ts)
         active_map, active_risk, total_open = _get_live_position_map(state)
-        available_slots = max(0, MAX_ACTIVE_LIVE_ORDERS - active_risk)
+        available_slots: int | None = (
+            max(0, MAX_ACTIVE_LIVE_ORDERS - active_risk)
+            if MAX_ACTIVE_LIVE_ORDERS > 0
+            else None
+        )
         ml_model = MLMetaRanker.load()
 
         btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
@@ -1429,9 +1460,9 @@ def scan_market_once(
         sig.ai_thesis = _build_ai_thesis(sig, pros, cons)
         sig.derivatives_block = format_derivatives_block(cd, macro)
 
-        # Keep severe risk-headline protection (hack/exploit/stolen/delist) unless strong A/A+ + ML>=48%
-        if any("risk headline" in n.lower() for n in sig.notes) and not (sig.grade in ("A", "A+") and sig.ml_prob >= 0.48):
-            logger.info("Vetoed %s %s %s: severe risk headline with ML %.1f%%", sig.symbol, sig.timeframe, sig.direction, sig.ml_prob * 100.0)
+        passed, veto_reason = _passes_stage2_quality_gate(sig)
+        if not passed:
+            logger.info("Filtered %s %s %s: %s", sig.symbol, sig.timeframe, sig.direction, veto_reason)
             continue
         ranked_stage2.append((sig, cd))
 
@@ -1442,7 +1473,7 @@ def scan_market_once(
         if len(selected) >= MAX_ALERTS_PER_SCAN:
             break
         is_override = (sig.symbol, sig.timeframe) in override_reasons
-        if not is_override:
+        if not is_override and rem_slots is not None:
             if rem_slots <= 0:
                 continue
             rem_slots -= 1
@@ -1463,7 +1494,11 @@ def scan_market_once(
             slot_num = max(1, active_risk)
         else:
             slot_num = active_risk + 1
-        sig.daily_slot = f"Live {slot_num}/{MAX_ACTIVE_LIVE_ORDERS}"
+        sig.daily_slot = (
+            f"Live {slot_num}/{MAX_ACTIVE_LIVE_ORDERS}"
+            if MAX_ACTIVE_LIVE_ORDERS > 0
+            else f"{slot_num} active"
+        )
 
         card = format_signal_card(sig)
         logger.info(
@@ -1502,17 +1537,27 @@ def scan_market_once(
     elapsed = time.monotonic() - t0
     avg_rtt = fetch_ms / max(len(data_cache), 1)
     runners = max(0, total_open - active_risk)
+    live_stat = (
+        f"Live={active_risk}/{MAX_ACTIVE_LIVE_ORDERS}"
+        if MAX_ACTIVE_LIVE_ORDERS > 0
+        else f"Active={active_risk}"
+    )
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent | Live=%d/%d (+%d runners) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent | %s (+%d runners) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
         elapsed, fetch_ms, avg_rtt, len(data_cache), len(stage1_candidates), len(ranked_stage2),
-        sent_count, active_risk, MAX_ACTIVE_LIVE_ORDERS, runners, mkt_breadth * 100.0,
+        sent_count, live_stat, runners, mkt_breadth * 100.0,
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
         f"ENS(w={ml_model.gbdt_weight:.2f})" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:
         runner_txt = f" · {runners} TP1 runner{'s' if runners != 1 else ''}" if runners > 0 else ""
-        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · Live {active_risk}/{MAX_ACTIVE_LIVE_ORDERS}{runner_txt}"
+        live_label = (
+            f"Live {active_risk}/{MAX_ACTIVE_LIVE_ORDERS}"
+            if MAX_ACTIVE_LIVE_ORDERS > 0
+            else f"{active_risk} active"
+        )
+        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {live_label}{runner_txt}"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
