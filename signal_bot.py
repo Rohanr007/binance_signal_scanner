@@ -126,7 +126,6 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
 MIN_PULLBACK_SCORE: int = 65            # Grades: C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100) — C removed
 MIN_BREAKOUT_SCORE: int = 80            # Breakouts stay strict (A / A+ only)
-MIN_ML_PROB: float = 0.45               # Block Low Edge (<45%); allow Mid Edge+ (>=45%) only
 GRADE_A_PLUS_SCORE: int = 90
 GRADE_A_SCORE: int = 80
 GRADE_B_PLUS_SCORE: int = 75
@@ -141,8 +140,8 @@ GRADE_RISK_PCT: dict[str, float] = {
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 7            # Max calls allowed per scan (0..7, never forced)
-MAX_DAILY_ALERTS: int = 7               # Hard cap of 0..7 calls per IST calendar day
+MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per scan (best conviction-ranked calls first)
+MAX_DAILY_ALERTS: int = 0               # 0 = unlimited daily calls (anti-repeat keeps spam away)
 REPEAT_PRICE_MOVE_PCT: float = 3.0      # Allow same-dir re-alert only if entry moved >=3%
 REPEAT_SCORE_JUMP: int = 15             # Or confluence score jumped >=15 pts
 COOLDOWN_SECONDS: dict[str, int] = {
@@ -768,13 +767,13 @@ def _format_validity(mins: int) -> str:
 
 
 def _ml_edge_badge(prob: float) -> str:
-    # Calibrated to 3-fold CV + untouched OOS ensemble curve (PF 1.81 @ >=50%, 1.35 @ >=48%, 1.03 @ >=45%)
+    # Calibrated to 3-fold CV + untouched OOS ensemble curve (PF 1.81 @ >=50%, 1.35 @ >=48%)
     if prob >= 0.52:
         return "🔥 High Edge"
     if prob >= 0.49:
         return "✅ Edge"
-    if prob >= MIN_ML_PROB:
-        return "⚖️ Mid Edge"
+    if prob >= 0.45:
+        return "⚖️ Mixed"
     return "⚠️ Low Edge"
 
 
@@ -1208,14 +1207,10 @@ def scan_market_once(
             ):
                 logger.info("Cooldown/repeat skipped: %s %s (%s)", sym, sig.direction, sig.bar_ts)
                 continue
-            if ml_model.loaded and sig.ml_prob < MIN_ML_PROB:
-                logger.info("Low-edge skipped: %s %s %s (ML %.1f%% < %.0f%%)", sym, tf, sig.direction, sig.ml_prob * 100.0, MIN_ML_PROB * 100.0)
-                continue
             sig.btc_1h_bias = _bias_label(btc_1h_bias)
             stage1_candidates.append(sig)
 
     daily_count = _get_daily_count(state, today_key)
-    remaining_today = max(0, MAX_DAILY_ALERTS - daily_count)
 
     # Deduplicate by symbol (keep strongest TF per coin) and take top 14 into Stage 2 live intel scan
     stage1_candidates.sort(
@@ -1231,10 +1226,6 @@ def scan_market_once(
         seen_s1.add(c.symbol)
         if len(shortlist) >= 14:
             break
-
-    if shortlist and remaining_today == 0:
-        logger.info("Daily cap reached (%d/%d) for %s — skipping %d candidates", daily_count, MAX_DAILY_ALERTS, today_key, len(shortlist))
-        shortlist = []
 
     # --- STAGE 2: Real-Time Whale, Orderbook, Basis, Macro & X/News Re-Ranking ---
     macro: MacroIntel | None = None
@@ -1271,23 +1262,20 @@ def scan_market_once(
         sig.ai_thesis = _build_ai_thesis(sig, pros, cons)
         sig.derivatives_block = format_derivatives_block(cd, macro)
 
-        # Smart quality vetoes: protect daily 7-call budget from traps & event risk
+        # Keep severe risk-headline protection (hack/exploit/stolen/delist) unless strong A/A+ + ML>=48%
         if any("risk headline" in n.lower() for n in sig.notes) and not (sig.grade in ("A", "A+") and sig.ml_prob >= 0.48):
             logger.info("Vetoed %s %s %s: severe risk headline with ML %.1f%%", sig.symbol, sig.timeframe, sig.direction, sig.ml_prob * 100.0)
-            continue
-        if ml_model.loaded and sig.ml_prob < MIN_ML_PROB:
-            logger.info("Vetoed %s %s %s: below Mid Edge (ML %.1f%% < %.0f%%)", sig.symbol, sig.timeframe, sig.direction, sig.ml_prob * 100.0, MIN_ML_PROB * 100.0)
             continue
         ranked_stage2.append((sig, cd))
 
     ranked_stage2.sort(key=lambda pair: (pair[0].conviction_score, pair[0].ml_prob, pair[0].score), reverse=True)
-    scan_limit = min(MAX_ALERTS_PER_SCAN, remaining_today)
+    scan_limit = MAX_ALERTS_PER_SCAN if MAX_DAILY_ALERTS <= 0 else min(MAX_ALERTS_PER_SCAN, max(0, MAX_DAILY_ALERTS - daily_count))
     selected = [pair[0] for pair in ranked_stage2[:scan_limit]]
 
     sent_count = 0
     for sig in selected:
         next_slot = daily_count + 1
-        sig.daily_slot = f"{next_slot}/{MAX_DAILY_ALERTS}"
+        sig.daily_slot = f"#{next_slot}" if MAX_DAILY_ALERTS <= 0 else f"{next_slot}/{MAX_DAILY_ALERTS}"
 
         card = format_signal_card(sig)
         logger.info(
@@ -1325,15 +1313,15 @@ def scan_market_once(
     elapsed = time.monotonic() - t0
     avg_rtt = fetch_ms / max(len(data_cache), 1)
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent (%d/%d today) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d->%d cand | %d sent (%d today) | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
         elapsed, fetch_ms, avg_rtt, len(data_cache), len(stage1_candidates), len(ranked_stage2),
-        sent_count, daily_count, MAX_DAILY_ALERTS, mkt_breadth * 100.0,
+        sent_count, daily_count, mkt_breadth * 100.0,
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
         f"ENS(w={ml_model.gbdt_weight:.2f})" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:
-        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {daily_count}/{MAX_DAILY_ALERTS} today"
+        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {daily_count} sent today"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
