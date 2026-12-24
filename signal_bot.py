@@ -200,33 +200,10 @@ def _fmt_price(price: float, dec: int) -> str:
     return f"{price:.{dec}f}"
 
 
-TF_MINUTES: dict[str, int] = {
-    "5m": 5,
-    "15m": 15,
-    "30m": 30,
-    "1h": 60,
-    "4h": 240,
-}
-
-
 def _format_ist(bar_ts: str, timeframe: str | None = None) -> str:
-    """Format clear IST line showing alert send time and actual candle CLOSE time."""
-    now_ist = datetime.now(IST)
-    try:
-        dt = datetime.fromisoformat(bar_ts.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        close_dt = dt + timedelta(minutes=TF_MINUTES.get(timeframe or "", 0))
-        close_ist = close_dt.astimezone(IST)
-        if timeframe:
-            return (
-                f"Sent {now_ist.strftime('%H:%M')} IST · "
-                f"{timeframe} closed {close_ist.strftime('%H:%M')} IST · "
-                f"{close_ist.strftime('%d %b')}"
-            )
-        return close_ist.strftime("%H:%M IST · %d %b")
-    except ValueError:
-        return bar_ts
+    """Format clean IST alert send timestamp (HH:MM IST · DD Mon)."""
+    del bar_ts, timeframe
+    return datetime.now(IST).strftime("%H:%M IST · %d %b")
 
 
 def _bias_label(val: int) -> str:

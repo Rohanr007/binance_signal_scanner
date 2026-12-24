@@ -1,13 +1,11 @@
 name: Binance Futures Signal Scanner
 
 on:
-  schedule:
-    # Runs automatically every 15 minutes (free & unlimited on public repo)
-    - cron: "*/15 * * * *"
+  # Triggered on the exact minute (:01 and :31) by Cloudflare Worker `binance-signal-cron`
   workflow_dispatch:
     inputs:
       heartbeat:
-        description: "Send short 'Bot Active' ping if 0 Grade A setups found"
+        description: "Send short Market Pulse ping if 0 setups found"
         required: false
         default: true
         type: boolean
