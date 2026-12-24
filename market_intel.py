@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import threading
+import unicodedata
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -783,7 +784,7 @@ def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str
 
 
 _SEVERE_RISK_RE = re.compile(
-    r"\b(?:hack(?:ed)?|exploit(?:ed)?|delist(?:ed|ing)?|insolvent|bankrupt(?:cy)?|"
+    r"\b(?:hack(?:ed|er|s)?|stole|stolen|exploit(?:ed)?|delist(?:ed|ing)?|insolvent|bankrupt(?:cy)?|"
     r"lawsuit|sued|indict(?:ed|ment)?|sec charges?|halted|outage|breach|rug ?pull|"
     r"bans?|banned)\b",
     flags=re.IGNORECASE,
@@ -807,8 +808,9 @@ def analyze_headline_warnings(direction: str, headlines: list[str] | None) -> li
     if not headlines:
         return []
     for raw in headlines:
-        # Strip leading X marker & trailing age tag before scanning
-        text = re.sub(r"^𝕏\s*", "", raw).strip()
+        # Normalize stylized Unicode bold/italic fonts (common on X) and strip wrapper tags
+        text = unicodedata.normalize("NFKC", raw)
+        text = re.sub(r"^𝕏\s*", "", text).strip()
         text = re.sub(r"\s*\(\d+[mhd]\s+ago\)\s*$", "", text).strip()
         if _RHETORICAL_NEWS_RE.search(text):
             continue
@@ -941,5 +943,5 @@ def format_macro_heartbeat(
         lines.append(f"\n📰 <i>{_html_escape(chosen)}</i>")
 
     lines.append(f"\n<i>{scanned_pairs} pairs · {elapsed_s:.1f}s · Min {min_score}/100</i>")
-    lines.append(f"🕒 {ist_now}")
+    lines.append(f"📅 {ist_now}")
     return "\n".join(lines)

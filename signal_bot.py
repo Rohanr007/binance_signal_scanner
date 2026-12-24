@@ -111,7 +111,7 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 
 # Confluence, Risk, Fee & Anti-Spam Parameters
 ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
-MIN_PULLBACK_SCORE: int = 60            # Grades: C(60-64), C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100)
+MIN_PULLBACK_SCORE: int = 65            # Grades: C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100) — C removed
 MIN_BREAKOUT_SCORE: int = 80            # Breakouts stay strict (A / A+ only)
 GRADE_A_PLUS_SCORE: int = 90
 GRADE_A_SCORE: int = 80
@@ -124,11 +124,13 @@ GRADE_RISK_PCT: dict[str, float] = {
     "B+": 1.0,
     "B": 0.75,
     "C+": 0.5,
-    "C": 0.35,
 }
 MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin
 TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 5            # Up to 5 top ML-ranked trade calls per scan (max 1 per coin)
+MAX_ALERTS_PER_SCAN: int = 7            # Max calls allowed per scan (0..7, never forced)
+MAX_DAILY_ALERTS: int = 7               # Hard cap of 0..7 calls per IST calendar day
+REPEAT_PRICE_MOVE_PCT: float = 3.0      # Allow same-dir re-alert only if entry moved >=3%
+REPEAT_SCORE_JUMP: int = 15             # Or confluence score jumped >=15 pts
 COOLDOWN_SECONDS: dict[str, int] = {
     "15m": 45 * 60,
     "30m": 90 * 60,
@@ -143,7 +145,7 @@ class TradeSignal:
     timeframe: str
     setup_type: str      # "Trend Pullback" or "Volume Breakout"
     direction: str       # "LONG" or "SHORT"
-    grade: str           # "A+", "A", "B+", "B", "C+", "C"
+    grade: str           # "A+", "A", "B+", "B", "C+"
     score: int           # 0..100 confluence score
     bar_ts: str
     htf_bias: str        # "BULL", "BEAR", "NEUTRAL"
@@ -178,6 +180,7 @@ class TradeSignal:
     ml_prob: float = 0.50
     expected_r: float = 0.0
     sweep_detected: bool = False
+    daily_slot: str = ""
 
 
 def _macd_histogram(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.Series:
@@ -201,10 +204,28 @@ def _fmt_price(price: float, dec: int) -> str:
     return f"{price:.{dec}f}"
 
 
+def _ist_date_key(now_ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(now_ts, tz=IST) if now_ts is not None else datetime.now(IST)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _active_session_label(now_utc: datetime | None = None) -> str:
+    h = (now_utc or datetime.now(timezone.utc)).hour
+    if 0 <= h < 7:
+        return "Asia Session"
+    if 7 <= h < 13:
+        return "London Open"
+    if 13 <= h < 17:
+        return "LDN/NY Overlap"
+    if 17 <= h < 22:
+        return "NY Session"
+    return "Late NY / Asia"
+
+
 def _format_ist(bar_ts: str, timeframe: str | None = None) -> str:
-    """Format clean 12-hour AM/PM Indian local time (no redundant IST label)."""
+    """Format clean searchable date (DD Mon) without redundant clock time."""
     del bar_ts, timeframe
-    return datetime.now(IST).strftime("%I:%M %p · %d %b").lstrip("0")
+    return datetime.now(IST).strftime("%d %b").lstrip("0")
 
 
 def _bias_label(val: int) -> str:
@@ -508,7 +529,7 @@ def evaluate_symbol_timeframe(
     elif score >= GRADE_C_PLUS_SCORE:
         grade = "C+"
     else:
-        grade = "C"
+        return None
 
     target_risk = GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
     total_risk_with_fee = margin_risk_pct + fee_margin_pct
@@ -616,7 +637,7 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
         return "Liquidity sweep — limit near mid-zone, SL → entry @ TP1"
     if (s.direction == "LONG" and s.htf_bias == "BEAR") or (s.direction == "SHORT" and s.htf_bias == "BULL"):
         return "Counter-4H setup — book 60% @ TP1 &amp; move SL to entry"
-    if s.grade in ("C", "C+") or s.ml_prob < 0.43:
+    if s.grade == "C+" or s.ml_prob < 0.43:
         return "Lower conviction — scalp 70% @ TP1, exit if momentum stalls"
     if s.vol_ratio < 0.8:
         return "Light volume — wait for limit fill, take 60% @ TP1"
@@ -648,10 +669,13 @@ def format_signal_card(s: TradeSignal) -> str:
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
     if s.direction == "LONG":
-        spot_badge = "Spot (small)" if s.grade in ("C", "C+") else "Spot ✅"
+        spot_badge = "Spot (small)" if s.grade == "C+" else "Spot ✅"
     else:
         spot_badge = "Futures Only"
-    time_str = _format_ist(s.bar_ts, s.timeframe)
+    date_str = _format_ist(s.bar_ts, s.timeframe)
+    session_str = _active_session_label()
+    slot_part = f" · Call {s.daily_slot}" if s.daily_slot else ""
+    footer_line = f"📅 {date_str} · {session_str}{slot_part}"
     warn_block = ("\n⚠️ " + " · ".join(s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
@@ -660,7 +684,7 @@ def format_signal_card(s: TradeSignal) -> str:
         intel_section = f"💸 Fund <code>{fund_str}</code>"
 
     grade_risk = GRADE_RISK_PCT.get(s.grade, TARGET_WALLET_RISK_PCT)
-    if s.grade in ("C", "C+"):
+    if s.grade == "C+":
         grade_note = " · Micro"
     elif s.grade in ("B", "B+"):
         grade_note = " · Reduced"
@@ -697,7 +721,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"{warn_block}\n\n"
         f"💡 {plan_line}\n"
         f"⏳ Valid {valid_str} · Skip if &gt;{skip_pct:.1f}% away\n"
-        f"🕒 {time_str}"
+        f"{footer_line}"
     )
 
 
@@ -743,19 +767,72 @@ def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
         return False
 
 
-def _is_on_cooldown(state: dict[str, Any], key: str, bar_ts: str, direction: str, timeframe: str, now_ts: float) -> bool:
+def _get_daily_count(state: dict[str, Any], today_key: str) -> int:
+    rec = state.get("__daily__")
+    if isinstance(rec, dict) and rec.get("date") == today_key:
+        return int(rec.get("count", 0))
+    return 0
+
+
+def _bump_daily_count(state: dict[str, Any], today_key: str, count: int) -> None:
+    state["__daily__"] = {"date": today_key, "count": count}
+
+
+def _is_on_cooldown(
+    state: dict[str, Any],
+    key: str,
+    bar_ts: str,
+    direction: str,
+    timeframe: str,
+    now_ts: float,
+    *,
+    entry_price: float | None = None,
+    score: int | None = None,
+    setup_type: str | None = None,
+) -> bool:
+    """Prevent repeating the same ticker/direction unless flipped or drastically changed."""
     entry = state.get(key)
     if not entry:
         return False
     # Backwards-compatible with old string format
     if isinstance(entry, str):
         return entry == f"{bar_ts}:{direction}" or entry.startswith(f"{bar_ts}:")
-    if isinstance(entry, dict):
-        if entry.get("bar_ts") == bar_ts and entry.get("dir") == direction:
-            return True
-        last_sent = float(entry.get("sent_at", 0))
-        if (now_ts - last_sent) < COOLDOWN_SECONDS.get(timeframe, 3600):
-            return True
+    if not isinstance(entry, dict):
+        return False
+
+    prev_dir = entry.get("dir")
+    # Direction flip (LONG <-> SHORT) always breaks cooldown
+    if prev_dir and prev_dir != direction:
+        return False
+
+    if entry.get("bar_ts") == bar_ts and prev_dir == direction:
+        return True
+
+    last_sent = float(entry.get("sent_at", 0))
+    elapsed = now_ts - last_sent
+
+    # Check if something drastically different happened
+    prev_entry = entry.get("entry")
+    price_moved_pct = 0.0
+    if entry_price and prev_entry and float(prev_entry) > 0:
+        price_moved_pct = abs(entry_price - float(prev_entry)) / float(prev_entry) * 100.0
+    prev_score = entry.get("score")
+    score_jump = (score - int(prev_score)) if (score is not None and prev_score is not None) else 0
+    setup_changed = bool(setup_type and entry.get("setup") and setup_type != entry.get("setup"))
+
+    if price_moved_pct >= REPEAT_PRICE_MOVE_PCT or score_jump >= REPEAT_SCORE_JUMP:
+        return False
+
+    # Same-day anti-repeat: block same symbol + same direction for the rest of the IST day
+    # unless the setup type genuinely shifted after the base cooldown window.
+    today_key = _ist_date_key(now_ts)
+    if entry.get("date") == today_key and prev_dir == direction:
+        if setup_changed and elapsed >= COOLDOWN_SECONDS.get(timeframe, 3600):
+            return False
+        return True
+
+    if elapsed < COOLDOWN_SECONDS.get(timeframe, 3600):
+        return True
     return False
 
 
@@ -843,28 +920,56 @@ def scan_market_once(
             if sig is None:
                 continue
 
-            key = f"{sym}:{tf}"
-            if _is_on_cooldown(state, key, sig.bar_ts, sig.direction, tf, now_ts):
-                logger.info("Cooldown/duplicate skipped: %s (%s)", key, sig.bar_ts)
+            today_key = _ist_date_key(now_ts)
+            if _is_on_cooldown(
+                state,
+                sym,
+                sig.bar_ts,
+                sig.direction,
+                tf,
+                now_ts,
+                entry_price=sig.entry,
+                score=sig.score,
+                setup_type=sig.setup_type,
+            ) or _is_on_cooldown(
+                state,
+                f"{sym}:{tf}",
+                sig.bar_ts,
+                sig.direction,
+                tf,
+                now_ts,
+                entry_price=sig.entry,
+                score=sig.score,
+                setup_type=sig.setup_type,
+            ):
+                logger.info("Cooldown/repeat skipped: %s %s (%s)", sym, sig.direction, sig.bar_ts)
                 continue
             sig.btc_1h_bias = _bias_label(btc_1h_bias)
             candidates.append(sig)
+
+    today_key = _ist_date_key(now_ts)
+    daily_count = _get_daily_count(state, today_key)
+    remaining_today = max(0, MAX_DAILY_ALERTS - daily_count)
 
     # Smart hybrid ranking: 60% calibrated ML P(Win) + 40% multi-TF Confluence score
     candidates.sort(
         key=lambda s: ((s.ml_prob * 100.0 * 0.60) + (s.score * 0.40), s.ml_prob, s.score),
         reverse=True,
     )
-    # Keep at most 1 signal per symbol, up to MAX_ALERTS_PER_SCAN (5)
+    # Keep at most 1 signal per symbol, up to min(MAX_ALERTS_PER_SCAN, remaining_today)
+    scan_limit = min(MAX_ALERTS_PER_SCAN, remaining_today)
     selected: list[TradeSignal] = []
     seen_symbols: set[str] = set()
     for c in candidates:
         if c.symbol in seen_symbols:
             continue
+        if len(selected) >= scan_limit:
+            break
         selected.append(c)
         seen_symbols.add(c.symbol)
-        if len(selected) >= MAX_ALERTS_PER_SCAN:
-            break
+
+    if candidates and remaining_today == 0:
+        logger.info("Daily cap reached (%d/%d) for %s — skipping %d candidates", daily_count, MAX_DAILY_ALERTS, today_key, len(candidates))
 
     # Fetch live Macro / Derivatives / News intel in PARALLEL for minimal RTT
     macro: MacroIntel | None = None
@@ -884,40 +989,59 @@ def scan_market_once(
                 except Exception as exc:
                     logger.warning("Derivatives fetch warning for %s: %s", sym_key, exc)
 
+    sent_count = 0
     for sig in selected:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         sig.funding_rate_pct = cd.funding_pct
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
         sig.notes.extend(analyze_headline_warnings(sig.direction, cd.matched_headlines))
         sig.derivatives_block = format_derivatives_block(cd, macro)
+        next_slot = daily_count + 1
+        sig.daily_slot = f"{next_slot}/{MAX_DAILY_ALERTS}"
 
         card = format_signal_card(sig)
         logger.info(
-            "ALERT [%s %d | ML %.1f%%]: %s %s %s (%s) lev=%dx entry=%.4f sl=-%.1f%%m tp2=+%.1f%%m(net)",
-            sig.grade, sig.score, sig.ml_prob * 100.0, sig.direction, sig.symbol, sig.timeframe,
+            "ALERT [%s %d | ML %.1f%% | %s]: %s %s %s (%s) lev=%dx entry=%.4f sl=-%.1f%%m tp2=+%.1f%%m(net)",
+            sig.grade, sig.score, sig.ml_prob * 100.0, sig.daily_slot, sig.direction, sig.symbol, sig.timeframe,
             sig.setup_type, sig.leverage, sig.entry, sig.margin_risk_pct, sig.tp2_net_margin_pct,
         )
         print("\n" + card + "\n")
 
-        key = f"{sig.symbol}:{sig.timeframe}"
+        record = {
+            "bar_ts": sig.bar_ts,
+            "dir": sig.direction,
+            "sent_at": now_ts,
+            "date": today_key,
+            "entry": sig.entry,
+            "score": sig.score,
+            "setup": sig.setup_type,
+            "tf": sig.timeframe,
+        }
         if send_telegram:
             if send_telegram_alert(token, chat_id, card):
-                state[key] = {"bar_ts": sig.bar_ts, "dir": sig.direction, "sent_at": now_ts}
+                state[sig.symbol] = record
+                daily_count += 1
+                sent_count += 1
+                _bump_daily_count(state, today_key, daily_count)
         else:
-            state[key] = {"bar_ts": sig.bar_ts, "dir": sig.direction, "sent_at": now_ts}
+            state[sig.symbol] = record
+            daily_count += 1
+            sent_count += 1
+            _bump_daily_count(state, today_key, daily_count)
 
     save_state(state, state_path)
     elapsed = time.monotonic() - t0
     avg_rtt = fetch_ms / max(len(data_cache), 1)
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d candidates | %d sent | BTC 4h=%s 1h=%s | ML=%s",
-        elapsed, fetch_ms, avg_rtt, len(data_cache), len(candidates), len(selected),
+        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff.) | %d fetched | %d candidates | %d sent (%d/%d today) | BTC 4h=%s 1h=%s | ML=%s",
+        elapsed, fetch_ms, avg_rtt, len(data_cache), len(candidates), sent_count,
+        daily_count, MAX_DAILY_ALERTS,
         _bias_label(btc_bias), _bias_label(btc_1h_bias),
         "ON" if ml_model.loaded else "OFF",
     )
 
     if send_heartbeat and not selected:
-        ist_now = datetime.now(IST).strftime("%I:%M %p · %d %b").lstrip("0")
+        date_footer = f"{_format_ist('', None)} · {_active_session_label()} · {daily_count}/{MAX_DAILY_ALERTS} today"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
@@ -927,7 +1051,7 @@ def scan_market_once(
             scanned_pairs=len(symbols),
             elapsed_s=elapsed,
             min_score=MIN_PULLBACK_SCORE,
-            ist_now=ist_now,
+            ist_now=date_footer,
         )
         print("\n" + msg + "\n")
         if send_telegram:
