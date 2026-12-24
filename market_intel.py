@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import quote_plus
 
 import requests
 
@@ -128,10 +129,49 @@ COIN_NEWS_QUERIES: dict[str, str] = {
     "APTUSDT": "Aptos+APT+crypto+when:3d",
     "ATOMUSDT": "Cosmos+ATOM+crypto+when:3d",
 }
+COIN_X_QUERIES: dict[str, str] = {
+    "BTCUSDT": 'site:x.com (Bitcoin OR "$BTC") when:2d',
+    "ETHUSDT": 'site:x.com (Ethereum OR "$ETH") when:2d',
+    "SOLUSDT": 'site:x.com (Solana OR "$SOL") when:2d',
+    "XRPUSDT": 'site:x.com (Ripple OR "$XRP") when:2d',
+    "BNBUSDT": 'site:x.com ("BNB Chain" OR "$BNB" OR Binance) when:2d',
+    "NEARUSDT": 'site:x.com ("NEAR Protocol" OR "$NEAR") when:3d',
+    "DOGEUSDT": 'site:x.com (Dogecoin OR "$DOGE") when:3d',
+    "TRXUSDT": 'site:x.com ("TRON" crypto OR "$TRX") when:3d',
+    "ADAUSDT": 'site:x.com (Cardano OR "$ADA") when:3d',
+    "SUIUSDT": 'site:x.com ("Sui Network" OR "Sui" crypto OR "$SUI") when:3d',
+    "UNIUSDT": 'site:x.com (Uniswap OR "$UNI") when:3d',
+    "LTCUSDT": 'site:x.com (Litecoin OR "$LTC") when:3d',
+    "LINKUSDT": 'site:x.com (Chainlink OR "$LINK") when:3d',
+    "AVAXUSDT": 'site:x.com (Avalanche crypto OR "$AVAX") when:3d',
+    "AAVEUSDT": 'site:x.com (Aave OR "$AAVE") when:3d',
+    "ARBUSDT": 'site:x.com (Arbitrum OR "$ARB") when:3d',
+    "INJUSDT": 'site:x.com (Injective crypto OR "$INJ") when:3d',
+    "ALGOUSDT": 'site:x.com (Algorand OR "$ALGO") when:3d',
+    "FETUSDT": 'site:x.com ("Fetch.ai" OR "$FET" OR "ASI Alliance") when:3d',
+    "HBARUSDT": 'site:x.com (Hedera OR "$HBAR") when:3d',
+    "XLMUSDT": 'site:x.com (Stellar crypto OR "$XLM") when:3d',
+    "BCHUSDT": 'site:x.com ("Bitcoin Cash" OR "$BCH") when:3d',
+    "ICPUSDT": 'site:x.com ("Internet Computer" OR "$ICP") when:3d',
+    "OPUSDT": 'site:x.com (Optimism crypto OR "$OP") when:3d',
+    "FILUSDT": 'site:x.com (Filecoin OR "$FIL") when:3d',
+    "RENDERUSDT": 'site:x.com ("Render Network" OR "$RENDER" OR "$RNDR") when:3d',
+    "DOTUSDT": 'site:x.com (Polkadot OR "$DOT") when:3d',
+    "TIAUSDT": 'site:x.com (Celestia crypto OR "$TIA") when:3d',
+    "APTUSDT": 'site:x.com (Aptos crypto OR "$APT") when:3d',
+    "ATOMUSDT": 'site:x.com (Cosmos crypto OR "$ATOM") when:3d',
+}
 NEWS_NOISE_TERMS: tuple[str, ...] = (
     "price on ", "prediction market", "robinhood", "polymarket", "kalshi",
     "best crypto to buy", "sponsored", "press release", "price prediction",
-    "prediction:", "should you buy",
+    "prediction:", "should you buy", "live price, news, chart", "live price",
+    "price history", "quote, news", "price today", "quotes & news",
+)
+X_NOISE_TERMS: tuple[str, ...] = (
+    "reposted", "giveaway", "airdrop", "giga bullish", "100x", "dm me",
+    "join my", "free signals", "injective function", "bijective function",
+    "theorem", "1/5", "1/6", "1/7", "1/8", "1/9", "1/10", "🧵",
+    "sign up", "referral", "promo code", "are whales finally buying",
 )
 MACRO_KEYWORDS: tuple[str, ...] = (
     "fed", "fomc", "cpi", "inflation", "rate hike", "rate cut",
@@ -469,6 +509,9 @@ def _headline_matches_coin(symbol: str, raw_title: str) -> bool:
         elif k == "render":
             if re.search(r"\b(?:RENDER|Render)\b", raw_title):
                 return True
+        elif k == "ripple":
+            if re.search(r"\b(?:Ripple|RIPPLE)\b", raw_title):
+                return True
         elif k in ("sui", "etc", "near", "link", "atom", "dot", "uni", "op", "sei", "fet", "fil"):
             if re.search(rf"\b{re.escape(k.upper())}\b", raw_title):
                 return True
@@ -509,6 +552,115 @@ def fetch_coin_news(symbol: str, limit: int = 2, timeout: int = 4) -> list[str]:
     except Exception as exc:
         logger.debug("Google News RSS failed for %s: %s", symbol, exc)
     return hits
+
+
+def _format_age_tag(dt: datetime | None, now: datetime | None = None) -> str:
+    if dt is None:
+        return ""
+    ref = now or datetime.now(timezone.utc)
+    secs = max(0, int((ref - dt).total_seconds()))
+    if secs < 3600:
+        return f"{max(1, secs // 60)}m ago"
+    if secs < 86400:
+        return f"{secs // 3600}h ago"
+    return f"{secs // 86400}d ago"
+
+
+def _clean_x_post(raw_title: str, max_len: int = 132) -> str:
+    """Strip trailing ' - X', t.co links, and collapse whitespace to a crisp mobile preview."""
+    text = raw_title.strip()
+    if text.endswith(" - X"):
+        text = text[:-4].strip()
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" ·|-:")
+    if len(text) > max_len:
+        cut = text[: max_len - 3].rsplit(" ", 1)[0].rstrip(" ,;:-")
+        text = (cut if len(cut) >= 60 else text[: max_len - 3].rstrip(" ,;:-")) + "…"
+    return text
+
+
+_X_ALPHA_RE = re.compile(
+    r"\b(?:just in|breaking|update|alert|new:|etf|sec|dump(?:ed|s)?|buy(?:s|ing)?|"
+    r"burn(?:s|ed)?|launch(?:ed|es)?|live|upgrade|hack|exploit|listing|whale|"
+    r"mainnet|partnership|inflow|outflow|acquire|billion|million)\b|\$[0-9]",
+    flags=re.IGNORECASE,
+)
+
+
+def _score_x_lead(cleaned: str, dt: datetime | None, now: datetime) -> float:
+    """Rank breaking, factual, recent X leads above casual opinion rants or questions."""
+    age_h = (now - dt).total_seconds() / 3600.0 if dt is not None else 48.0
+    score = max(0.0, 36.0 - age_h) * 0.4  # recency bonus (up to +14.4)
+    if _X_ALPHA_RE.search(cleaned):
+        score += 10.0
+    if re.match(r"^(?:just in|breaking|update|alert|new:)\b", cleaned, flags=re.IGNORECASE):
+        score += 6.0
+    if re.match(r"^(?:why |what |how |should |do you |is it |are we )", cleaned, flags=re.IGNORECASE):
+        score -= 8.0
+    return score
+
+
+def fetch_coin_x_news(
+    symbol: str,
+    limit: int = 1,
+    max_age_hours: int = 72,
+    timeout: int = 4,
+) -> list[str]:
+    """Fetch fresh, breaking X (Twitter) posts indexed in public Google News RSS (100% free, no login)."""
+    sym = symbol.upper()
+    query = COIN_X_QUERIES.get(sym) or f'site:x.com ("${_base_ccy(sym)}" OR "{_base_ccy(sym)}" crypto) when:3d'
+    url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=max_age_hours)
+    candidates: list[tuple[float, datetime | None, str]] = []
+    seen: set[str] = set()
+    try:
+        r = _get_session().get(url, headers=HTTP_HEADERS, timeout=timeout)
+        if r.status_code != 200:
+            return []
+        root = ET.fromstring(r.content)
+        for item in root.findall("./channel/item")[:25]:
+            raw = (item.findtext("title") or "").strip()
+            if not raw:
+                continue
+            low = raw.lower()
+            if any(noise in low for noise in NEWS_NOISE_TERMS) or any(noise in low for noise in X_NOISE_TERMS):
+                continue
+            if "live member report" in low or "ripple of " in low or "ripple effect" in low:
+                continue
+            cleaned = _clean_x_post(raw)
+            if len(cleaned) < 28 or cleaned.startswith("@"):
+                continue
+            # Match strictly within the visible preview so multi-coin spam lists don't leak in
+            if not _headline_matches_coin(sym, cleaned):
+                continue
+            dt: datetime | None = None
+            pub = (item.findtext("pubDate") or "").strip()
+            if pub:
+                try:
+                    parsed = parsedate_to_datetime(pub)
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=timezone.utc)
+                    if parsed < cutoff:
+                        continue
+                    dt = parsed
+                except Exception:
+                    dt = None
+            norm = re.sub(r"[^a-z0-9]", "", cleaned.lower())[:40]
+            if norm in seen:
+                continue
+            seen.add(norm)
+            candidates.append((_score_x_lead(cleaned, dt, now), dt, cleaned))
+    except Exception as exc:
+        logger.debug("Indexed X RSS fetch failed for %s: %s", symbol, exc)
+        return []
+
+    candidates.sort(key=lambda triple: triple[0], reverse=True)
+    out: list[str] = []
+    for _, dt, cleaned in candidates[:limit]:
+        age = _format_age_tag(dt, now=now)
+        out.append(f"𝕏 {cleaned} ({age})" if age else f"𝕏 {cleaned}")
+    return out
 
 
 def match_headlines(symbol: str, headlines: list[dict[str, str]], limit: int = 2, allow_macro_fallback: bool = False) -> list[str]:
@@ -565,9 +717,12 @@ def fetch_macro_intel() -> MacroIntel:
 
 
 def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> CoinDerivatives:
-    """Fetch coin-level OI, L/S ratio, taker flow, funding, liquidations, and ticker-specific news."""
+    """Fetch coin-level OI, L/S ratio, taker flow, funding, liquidations, X leads, and ticker news."""
     if symbol == "BTCUSDT" and macro is not None:
-        btc_news = fetch_coin_news("BTCUSDT", limit=1) or match_headlines("BTCUSDT", macro.headlines, limit=1)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_x = pool.submit(fetch_coin_x_news, "BTCUSDT", 1)
+            f_n = pool.submit(fetch_coin_news, "BTCUSDT", 1)
+            btc_news = f_x.result() or f_n.result() or match_headlines("BTCUSDT", macro.headlines, limit=1)
         return CoinDerivatives(
             symbol=symbol,
             oi_usd=macro.btc_oi_usd,
@@ -581,12 +736,13 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
         )
 
     cd = CoinDerivatives(symbol=symbol)
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         f_oi = pool.submit(fetch_okx_oi_and_change, symbol)
         f_ls = pool.submit(fetch_okx_ls_ratio, symbol)
         f_tk = pool.submit(fetch_okx_taker_buy_pct, symbol)
         f_fr = pool.submit(fetch_funding_rate_pct, symbol)
         f_lq = pool.submit(fetch_okx_liquidations, symbol)
+        f_x = pool.submit(fetch_coin_x_news, symbol, 1)
         f_nw = pool.submit(fetch_coin_news, symbol, 1)
 
         cd.oi_usd, cd.oi_4h_pct = f_oi.result()
@@ -594,7 +750,7 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
         cd.taker_buy_pct = f_tk.result()
         cd.funding_pct = f_fr.result()
         cd.liq_longs_usd, cd.liq_shorts_usd = f_lq.result()
-        coin_news = f_nw.result()
+        coin_news = f_x.result() or f_nw.result()
 
     if not coin_news and macro is not None and macro.headlines:
         coin_news = match_headlines(symbol, macro.headlines, limit=1, allow_macro_fallback=False)
@@ -674,7 +830,11 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
             lines.append("🌍 " + " · ".join(m_parts))
 
     if cd.matched_headlines:
-        lines.append(f"📰 <i>{_html_escape(cd.matched_headlines[0])}</i>")
+        lead = cd.matched_headlines[0]
+        if lead.startswith("𝕏 "):
+            lines.append(f"𝕏 <i>{_html_escape(lead[2:])}</i>")
+        else:
+            lines.append(f"📰 <i>{_html_escape(lead)}</i>")
 
     return "\n".join(lines)
 
