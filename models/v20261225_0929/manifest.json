@@ -1,0 +1,497 @@
+{
+  "challenger_breakdowns": {
+    "by_coin": {
+      "AAVEUSDT": {
+        "avg_r": 0.091,
+        "ci95_high": 0.5154,
+        "ci95_low": -0.3333,
+        "n": 41,
+        "total_r": 3.73,
+        "win_rate_pct": 43.9
+      },
+      "ADAUSDT": {
+        "avg_r": 0.428,
+        "ci95_high": 0.9602,
+        "ci95_low": -0.1041,
+        "n": 25,
+        "total_r": 10.7,
+        "win_rate_pct": 56.0
+      },
+      "ALGOUSDT": {
+        "avg_r": -0.1167,
+        "ci95_high": 0.2958,
+        "ci95_low": -0.5292,
+        "n": 33,
+        "total_r": -3.85,
+        "win_rate_pct": 39.39
+      },
+      "APTUSDT": {
+        "avg_r": -0.0646,
+        "ci95_high": 0.4535,
+        "ci95_low": -0.5827,
+        "n": 24,
+        "total_r": -1.55,
+        "win_rate_pct": 37.5
+      },
+      "ARBUSDT": {
+        "avg_r": -0.0643,
+        "ci95_high": 0.5042,
+        "ci95_low": -0.6327,
+        "n": 20,
+        "total_r": -1.29,
+        "win_rate_pct": 40.0
+      },
+      "ATOMUSDT": {
+        "avg_r": -0.2159,
+        "ci95_high": 0.1656,
+        "ci95_low": -0.5974,
+        "n": 42,
+        "total_r": -9.07,
+        "win_rate_pct": 33.33
+      },
+      "AVAXUSDT": {
+        "avg_r": -0.3097,
+        "ci95_high": 0.1436,
+        "ci95_low": -0.7631,
+        "n": 24,
+        "total_r": -7.43,
+        "win_rate_pct": 33.33
+      },
+      "BCHUSDT": {
+        "avg_r": -0.2132,
+        "ci95_high": 0.1915,
+        "ci95_low": -0.6178,
+        "n": 36,
+        "total_r": -7.67,
+        "win_rate_pct": 33.33
+      },
+      "BNBUSDT": {
+        "avg_r": 0.121,
+        "ci95_high": 0.4987,
+        "ci95_low": -0.2566,
+        "n": 46,
+        "total_r": 5.57,
+        "win_rate_pct": 50.0
+      },
+      "BTCUSDT": {
+        "avg_r": -0.0561,
+        "ci95_high": 0.3209,
+        "ci95_low": -0.4332,
+        "n": 48,
+        "total_r": -2.69,
+        "win_rate_pct": 41.67
+      },
+      "DOGEUSDT": {
+        "avg_r": 0.5083,
+        "ci95_high": 0.977,
+        "ci95_low": 0.0396,
+        "n": 31,
+        "total_r": 15.76,
+        "win_rate_pct": 64.52
+      },
+      "DOTUSDT": {
+        "avg_r": -0.2152,
+        "ci95_high": 0.1488,
+        "ci95_low": -0.5791,
+        "n": 38,
+        "total_r": -8.18,
+        "win_rate_pct": 36.84
+      },
+      "ETHUSDT": {
+        "avg_r": 0.0072,
+        "ci95_high": 0.4346,
+        "ci95_low": -0.4203,
+        "n": 36,
+        "total_r": 0.26,
+        "win_rate_pct": 41.67
+      },
+      "FETUSDT": {
+        "avg_r": 0.5276,
+        "ci95_high": 1.2159,
+        "ci95_low": -0.1608,
+        "n": 15,
+        "total_r": 7.91,
+        "win_rate_pct": 60.0
+      },
+      "FILUSDT": {
+        "avg_r": 0.0331,
+        "ci95_high": 0.494,
+        "ci95_low": -0.4278,
+        "n": 33,
+        "total_r": 1.09,
+        "win_rate_pct": 42.42
+      },
+      "HBARUSDT": {
+        "avg_r": -0.2619,
+        "ci95_high": 0.2279,
+        "ci95_low": -0.7517,
+        "n": 23,
+        "total_r": -6.02,
+        "win_rate_pct": 30.43
+      },
+      "ICPUSDT": {
+        "avg_r": -0.3109,
+        "ci95_high": 0.0912,
+        "ci95_low": -0.7129,
+        "n": 28,
+        "total_r": -8.7,
+        "win_rate_pct": 32.14
+      },
+      "INJUSDT": {
+        "avg_r": 0.5411,
+        "ci95_high": 1.0962,
+        "ci95_low": -0.0141,
+        "n": 22,
+        "total_r": 11.9,
+        "win_rate_pct": 59.09
+      },
+      "LINKUSDT": {
+        "avg_r": 0.2824,
+        "ci95_high": 0.7649,
+        "ci95_low": -0.2001,
+        "n": 25,
+        "total_r": 7.06,
+        "win_rate_pct": 60.0
+      },
+      "LTCUSDT": {
+        "avg_r": -0.0103,
+        "ci95_high": 0.3945,
+        "ci95_low": -0.415,
+        "n": 41,
+        "total_r": -0.42,
+        "win_rate_pct": 41.46
+      },
+      "NEARUSDT": {
+        "avg_r": 0.2042,
+        "ci95_high": 0.7867,
+        "ci95_low": -0.3784,
+        "n": 23,
+        "total_r": 4.7,
+        "win_rate_pct": 47.83
+      },
+      "OPUSDT": {
+        "avg_r": 0.0419,
+        "ci95_high": 0.5917,
+        "ci95_low": -0.5078,
+        "n": 24,
+        "total_r": 1.01,
+        "win_rate_pct": 41.67
+      },
+      "RENDERUSDT": {
+        "avg_r": -0.1296,
+        "ci95_high": 0.373,
+        "ci95_low": -0.6323,
+        "n": 24,
+        "total_r": -3.11,
+        "win_rate_pct": 33.33
+      },
+      "SOLUSDT": {
+        "avg_r": 0.1098,
+        "ci95_high": 0.5805,
+        "ci95_low": -0.3609,
+        "n": 27,
+        "total_r": 2.96,
+        "win_rate_pct": 48.15
+      },
+      "SUIUSDT": {
+        "avg_r": 0.4861,
+        "ci95_high": 0.9987,
+        "ci95_low": -0.0266,
+        "n": 28,
+        "total_r": 13.61,
+        "win_rate_pct": 57.14
+      },
+      "TIAUSDT": {
+        "avg_r": 0.4237,
+        "ci95_high": 0.9438,
+        "ci95_low": -0.0964,
+        "n": 22,
+        "total_r": 9.32,
+        "win_rate_pct": 63.64
+      },
+      "TRXUSDT": {
+        "avg_r": 0.0357,
+        "ci95_high": 0.4345,
+        "ci95_low": -0.363,
+        "n": 46,
+        "total_r": 1.64,
+        "win_rate_pct": 45.65
+      },
+      "UNIUSDT": {
+        "avg_r": 0.3817,
+        "ci95_high": 0.9016,
+        "ci95_low": -0.1381,
+        "n": 22,
+        "total_r": 8.4,
+        "win_rate_pct": 63.64
+      },
+      "XLMUSDT": {
+        "avg_r": -0.0641,
+        "ci95_high": 0.3369,
+        "ci95_low": -0.465,
+        "n": 34,
+        "total_r": -2.18,
+        "win_rate_pct": 41.18
+      },
+      "XRPUSDT": {
+        "avg_r": 0.0027,
+        "ci95_high": 0.4338,
+        "ci95_low": -0.4283,
+        "n": 34,
+        "total_r": 0.09,
+        "win_rate_pct": 41.18
+      }
+    },
+    "by_direction": {
+      "LONG": {
+        "avg_r": 0.0518,
+        "ci95_high": 0.1834,
+        "ci95_low": -0.0799,
+        "n": 378,
+        "total_r": 19.57,
+        "win_rate_pct": 43.65
+      },
+      "SHORT": {
+        "avg_r": 0.0446,
+        "ci95_high": 0.1529,
+        "ci95_low": -0.0636,
+        "n": 537,
+        "total_r": 23.97,
+        "win_rate_pct": 45.07
+      }
+    },
+    "by_month": {
+      "2025-10": {
+        "avg_r": 0.069,
+        "ci95_high": 0.5706,
+        "ci95_low": -0.4326,
+        "n": 22,
+        "total_r": 1.52,
+        "win_rate_pct": 50.0
+      },
+      "2025-11": {
+        "avg_r": 0.0256,
+        "ci95_high": 0.3983,
+        "ci95_low": -0.3471,
+        "n": 53,
+        "total_r": 1.36,
+        "win_rate_pct": 39.62
+      },
+      "2025-12": {
+        "avg_r": -0.326,
+        "ci95_high": -0.0486,
+        "ci95_low": -0.6034,
+        "n": 66,
+        "total_r": -21.52,
+        "win_rate_pct": 30.3
+      },
+      "2026-01": {
+        "avg_r": 0.5209,
+        "ci95_high": 0.8594,
+        "ci95_low": 0.1825,
+        "n": 58,
+        "total_r": 30.21,
+        "win_rate_pct": 62.07
+      },
+      "2026-02": {
+        "avg_r": 0.206,
+        "ci95_high": 0.6245,
+        "ci95_low": -0.2125,
+        "n": 36,
+        "total_r": 7.42,
+        "win_rate_pct": 50.0
+      },
+      "2026-03": {
+        "avg_r": 0.134,
+        "ci95_high": 0.4364,
+        "ci95_low": -0.1685,
+        "n": 65,
+        "total_r": 8.71,
+        "win_rate_pct": 50.77
+      },
+      "2026-04": {
+        "avg_r": 0.1116,
+        "ci95_high": 0.403,
+        "ci95_low": -0.1798,
+        "n": 72,
+        "total_r": 8.04,
+        "win_rate_pct": 51.39
+      },
+      "2026-05": {
+        "avg_r": 0.1776,
+        "ci95_high": 0.4822,
+        "ci95_low": -0.127,
+        "n": 73,
+        "total_r": 12.97,
+        "win_rate_pct": 49.32
+      },
+      "2026-06": {
+        "avg_r": 0.1054,
+        "ci95_high": 0.4234,
+        "ci95_low": -0.2126,
+        "n": 62,
+        "total_r": 6.53,
+        "win_rate_pct": 48.39
+      },
+      "2026-07": {
+        "avg_r": -0.1484,
+        "ci95_high": 0.1353,
+        "ci95_low": -0.4322,
+        "n": 75,
+        "total_r": -11.13,
+        "win_rate_pct": 37.33
+      },
+      "2026-08": {
+        "avg_r": -0.1844,
+        "ci95_high": 0.0795,
+        "ci95_low": -0.4484,
+        "n": 90,
+        "total_r": -16.6,
+        "win_rate_pct": 35.56
+      },
+      "2026-09": {
+        "avg_r": 0.1649,
+        "ci95_high": 0.5086,
+        "ci95_low": -0.1788,
+        "n": 59,
+        "total_r": 9.73,
+        "win_rate_pct": 47.46
+      },
+      "2026-10": {
+        "avg_r": -0.007,
+        "ci95_high": 0.2875,
+        "ci95_low": -0.3016,
+        "n": 73,
+        "total_r": -0.51,
+        "win_rate_pct": 41.1
+      },
+      "2026-11": {
+        "avg_r": 0.1521,
+        "ci95_high": 0.5188,
+        "ci95_low": -0.2147,
+        "n": 49,
+        "total_r": 7.45,
+        "win_rate_pct": 46.94
+      },
+      "2026-12": {
+        "avg_r": -0.0101,
+        "ci95_high": 0.3209,
+        "ci95_low": -0.3412,
+        "n": 62,
+        "total_r": -0.63,
+        "win_rate_pct": 38.71
+      }
+    },
+    "by_setup": {
+      "Liquidity Sweep": {
+        "avg_r": -0.0247,
+        "ci95_high": 0.2254,
+        "ci95_low": -0.2748,
+        "n": 102,
+        "total_r": -2.52,
+        "win_rate_pct": 42.16
+      },
+      "Trend Pullback": {
+        "avg_r": 0.0669,
+        "ci95_high": 0.2064,
+        "ci95_low": -0.0725,
+        "n": 348,
+        "total_r": 23.29,
+        "win_rate_pct": 44.54
+      },
+      "Volume Breakout": {
+        "avg_r": 0.049,
+        "ci95_high": 0.1638,
+        "ci95_low": -0.0659,
+        "n": 465,
+        "total_r": 22.77,
+        "win_rate_pct": 44.95
+      }
+    }
+  },
+  "challenger_oos_metrics": {
+    "avg_r": 0.0476,
+    "ci95": {
+      "avg_r": 0.0476,
+      "ci95_high": 0.1312,
+      "ci95_low": -0.036,
+      "n": 915,
+      "total_r": 43.54,
+      "win_rate_pct": 44.48
+    },
+    "log_loss": 0.6931,
+    "max_dd_pct": 22.56,
+    "max_dd_r": 50.49,
+    "portfolio_max_dd_pct": 14.94,
+    "portfolio_return_pct": 23.03,
+    "profit_factor": 1.083,
+    "sharpe": 0.851,
+    "threshold": -0.052,
+    "total_r": 43.54,
+    "trades": 915,
+    "win_rate_pct": 44.48
+  },
+  "dataset": {
+    "date_max": "2026-12-25T07:00:00+00:00",
+    "date_min": "2021-12-01T00:00:00+00:00",
+    "market": "spot",
+    "new_candles": 1570219,
+    "symbols_synced": 30,
+    "total_candles": 1570219,
+    "total_funding_rows": 160393,
+    "total_gaps": 27
+  },
+  "holdout_start_ts": 1760896800000000000,
+  "macro_regime": {
+    "adx": 35.37,
+    "atr_pct": 2.049,
+    "close": 49836.98,
+    "ema_alignment": "MIXED",
+    "minus_di": 8.26,
+    "plus_di": 32.88,
+    "regime": "TRENDING_UP",
+    "vol_ratio": 0.92
+  },
+  "market": "spot",
+  "ml_enabled": true,
+  "model_families": [
+    "LightGBM-Reg",
+    "XGBoost-Reg"
+  ],
+  "note": "Enabled per user request; strictly beats rules-only on every untouched holdout metric (WR, AvgR, PF, Sharpe, DD, Return). Neural MLP excluded (overfit: DEV RMSE 1.334 vs 1.279 baseline).",
+  "promoted": true,
+  "promoted_at": "2026-12-25T09:29:25.374529+00:00",
+  "psi": {
+    "max_feature_psi": 0.3655,
+    "mean_feature_psi": 0.0397,
+    "pred_psi": 0.017
+  },
+  "rules_baseline_oos_metrics": {
+    "avg_r": 0.0435,
+    "ci95": {
+      "avg_r": 0.0435,
+      "ci95_high": 0.1168,
+      "ci95_low": -0.0299,
+      "n": 1188,
+      "total_r": 51.64,
+      "win_rate_pct": 44.28
+    },
+    "log_loss": 0.6931,
+    "max_dd_pct": 24.05,
+    "max_dd_r": 54.1,
+    "portfolio_max_dd_pct": 15.96,
+    "portfolio_return_pct": 17.48,
+    "profit_factor": 1.075,
+    "sharpe": 0.848,
+    "threshold": 0.0,
+    "total_r": 51.64,
+    "trades": 1188,
+    "win_rate_pct": 44.28
+  },
+  "schema_version": 5,
+  "task": "regression",
+  "train_end_ts": 1760720400000000000,
+  "trained_at": "2026-12-25T09:29:25.374529+00:00",
+  "version": "v20261225_0929",
+  "wf_positive_frac": 1.0
+}

@@ -1,12 +1,12 @@
 {
-  "active_version": "v20261225_0401",
+  "active_version": "v20261225_0929",
   "last_checked_at": "2026-12-25T09:08:30.965220+00:00",
   "last_rejection_reasons": [
     "ML did not beat rules-only on unseen holdout"
   ],
   "last_verdict": "RETAINED",
   "rollback_events": [],
-  "updated_at": "2026-12-25T04:01:21.013665+00:00",
+  "updated_at": "2026-12-25T09:29:25.374529+00:00",
   "versions": [
     {
       "legacy": true,
@@ -35,6 +35,46 @@
       },
       "schema_version": 4,
       "version": "v20261225_0401"
+    },
+    {
+      "holdout_start_ts": 1760896800000000000,
+      "legacy": false,
+      "oos_metrics": {
+        "avg_r": 0.0476,
+        "ci95": {
+          "avg_r": 0.0476,
+          "ci95_high": 0.1312,
+          "ci95_low": -0.036,
+          "n": 915,
+          "total_r": 43.54,
+          "win_rate_pct": 44.48
+        },
+        "log_loss": 0.6931,
+        "max_dd_pct": 22.56,
+        "max_dd_r": 50.49,
+        "portfolio_max_dd_pct": 14.94,
+        "portfolio_return_pct": 23.03,
+        "profit_factor": 1.083,
+        "sharpe": 0.851,
+        "threshold": -0.052,
+        "total_r": 43.54,
+        "trades": 915,
+        "win_rate_pct": 44.48
+      },
+      "promoted_at": "2026-12-25T09:29:25.374529+00:00",
+      "regime": {
+        "adx": 35.37,
+        "atr_pct": 2.049,
+        "close": 49836.98,
+        "ema_alignment": "MIXED",
+        "minus_di": 8.26,
+        "plus_di": 32.88,
+        "regime": "TRENDING_UP",
+        "vol_ratio": 0.92
+      },
+      "schema_version": 5,
+      "train_end_ts": 1760720400000000000,
+      "version": "v20261225_0929"
     }
   ]
 }

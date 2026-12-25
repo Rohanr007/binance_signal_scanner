@@ -377,19 +377,25 @@ class PureNumpyGBDT:
             self.trees = self.trees[:best_n]
         return self
 
-    def predict_proba(self, x: np.ndarray) -> float:
+    def predict_raw(self, x: np.ndarray) -> float:
         z = self.base_logit
         op = self.split_op
         for tree in self.trees:
             z += self.lr * _eval_tree(tree, x, default_op=op)
-        return float(np.clip(_sigmoid(z), 0.05, 0.95))
+        return float(z)
 
-    def predict_proba_batch(self, X: np.ndarray) -> np.ndarray:
+    def predict_raw_batch(self, X: np.ndarray) -> np.ndarray:
         z = np.full(X.shape[0], self.base_logit, dtype=np.float64)
         op = self.split_op
         for tree in self.trees:
             z += self.lr * _eval_tree_batch(tree, X, default_op=op)
-        return np.clip(_sigmoid(z), 0.05, 0.95)
+        return z
+
+    def predict_proba(self, x: np.ndarray) -> float:
+        return float(np.clip(_sigmoid(self.predict_raw(x)), 0.05, 0.95))
+
+    def predict_proba_batch(self, X: np.ndarray) -> np.ndarray:
+        return np.clip(_sigmoid(self.predict_raw_batch(X)), 0.05, 0.95)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -425,7 +431,7 @@ def _convert_lgbm_node(node: dict[str, Any]) -> dict[str, Any] | float:
 
 
 def export_lightgbm_booster(booster: Any) -> PureNumpyGBDT:
-    """Export a fitted LightGBM binary Booster into a portable pure-NumPy tree ensemble."""
+    """Export a fitted LightGBM Booster (binary or regression) into a portable pure-NumPy tree ensemble."""
     dumped = booster.dump_model()
     trees = [_convert_lgbm_node(t["tree_structure"]) for t in dumped["tree_info"]]
     # LightGBM embeds init score directly in tree 0 leaves when boost_from_average=True,
@@ -449,14 +455,19 @@ def _convert_xgb_node(node: dict[str, Any], feat_map: dict[str, int]) -> dict[st
     }
 
 
-def export_xgboost_booster(booster: Any, feature_names: list[str] | tuple[str, ...] = FEATURE_NAMES) -> PureNumpyGBDT:
-    """Export a fitted XGBoost binary:logistic Booster into a portable pure-NumPy tree ensemble."""
+def export_xgboost_booster(
+    booster: Any,
+    feature_names: list[str] | tuple[str, ...] = FEATURE_NAMES,
+    *,
+    is_regression: bool = False,
+) -> PureNumpyGBDT:
+    """Export a fitted XGBoost Booster (binary:logistic or reg:squarederror) into pure NumPy."""
     cfg = json.loads(booster.save_config())
-    raw_base = str(cfg["learner"]["learner_model_param"].get("base_score", "0.5")).strip("[] ")
+    raw_base = str(cfg["learner"]["learner_model_param"].get("base_score", "0.0" if is_regression else "0.5")).strip("[] ")
     # Handle multi-value bracket strings if ever emitted
     first_val = raw_base.split(",")[0].strip()
-    base_prob = float(first_val)
-    base_logit = _logit(base_prob) if 0.0 < base_prob < 1.0 else base_prob
+    base_val = float(first_val)
+    base_logit = base_val if is_regression else (_logit(base_val) if 0.0 < base_val < 1.0 else base_val)
     feat_map = {name: idx for idx, name in enumerate(feature_names)}
     raw_trees = booster.get_dump(dump_format="json")
     trees = [_convert_xgb_node(json.loads(rt), feat_map) for rt in raw_trees]
@@ -707,6 +718,43 @@ class MLMetaRanker:
             p_ens = p_ens + self.xgb_weight * self.xgb.predict_proba_batch(X)
             has_tree = True
         return np.clip(p_ens if has_tree else p_lr, 0.05, 0.95)
+
+    @property
+    def is_regression(self) -> bool:
+        return str((self.metadata or {}).get("task", "classification")).lower() == "regression"
+
+    def predict_expected_r(self, x: np.ndarray) -> float:
+        """Predict direct Net-R expectancy when task=='regression' (LGBM+XGB raw leaf sum)."""
+        if not self.loaded:
+            return 0.0
+        x_arr = np.asarray(x, dtype=np.float64)
+        total_w = 0.0
+        val = 0.0
+        if self.gbdt is not None and self.gbdt_weight > 0.0:
+            val += self.gbdt_weight * self.gbdt.predict_raw(x_arr)
+            total_w += self.gbdt_weight
+        if self.xgb is not None and self.xgb_weight > 0.0:
+            val += self.xgb_weight * self.xgb.predict_raw(x_arr)
+            total_w += self.xgb_weight
+        if total_w > 0.0:
+            return float(val / total_w)
+        xn = (x_arr - self.mean) / self.std
+        return float(xn @ self.weights + self.bias)
+
+    def predict_expected_r_batch(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=np.float64)
+        total_w = 0.0
+        val = np.zeros(X.shape[0], dtype=np.float64)
+        if self.gbdt is not None and self.gbdt_weight > 0.0:
+            val = val + self.gbdt_weight * self.gbdt.predict_raw_batch(X)
+            total_w += self.gbdt_weight
+        if self.xgb is not None and self.xgb_weight > 0.0:
+            val = val + self.xgb_weight * self.xgb.predict_raw_batch(X)
+            total_w += self.xgb_weight
+        if total_w > 0.0:
+            return val / total_w
+        Xn = (X - self.mean) / self.std
+        return Xn @ self.weights + self.bias
 
     def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.12) -> float:
         """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""
