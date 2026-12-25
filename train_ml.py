@@ -101,7 +101,7 @@ from signal_core import (
 logger = logging.getLogger("binance_futures_bot.train_ml")
 SCHEMA_VERSION: int = 6
 TIMEFRAMES: list[str] = ["1h", "4h"]
-LOOKBACK_YEARS: int = 5
+LOOKBACK_YEARS: int = 10
 MAX_PARAM_REL_SHIFT: float = 0.20
 DEFAULT_CANDIDATE_BLENDS: dict[str, dict[str, float]] = {
     "linear": {"linear": 1.0},
@@ -976,7 +976,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         f"<code>{active_ver}</code> · Active <b>{active_model}</b> · {html.escape(families)} · "
         f"Half-life <code>{float(manifest.get('half_life_days', DEFAULT_HALF_LIFE_DAYS)):.0f}d</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🗄️ <b>5Y Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
+        f"🗄️ <b>Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
         f"   Funding <code>{n_fr:,}</code> · Gaps <code>{n_gaps}</code> · <code>{d_min}→{d_max}</code>\n\n"
         f"<pre>{html.escape(table)}</pre>\n"
         f"{rules_line}{ho_block}{tf_block}{sh_block}"
@@ -1477,7 +1477,7 @@ def train_and_validate(
     }
 
     logger.info(
-        "5Y Spot Multi-Model (%s winner=%s) | DEV=%d HO=%d | "
+        "Spot Multi-Model (%s winner=%s) | DEV=%d HO=%d | "
         "Rules: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% | "
         "Chall: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% Sh=%.2f | ML_beats_rules=%s | shadow=%s | %s",
         ",".join(model_families), best_cand_name, len(X_dev), len(X_te),
@@ -1558,7 +1558,7 @@ def train_and_validate(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="5-year Binance Spot walk-forward ML training pipeline")
+    p = argparse.ArgumentParser(description="Extended-history Binance Spot walk-forward ML training pipeline")
     p.add_argument("--years", type=int, default=LOOKBACK_YEARS)
     p.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p.add_argument("--symbols", nargs="+", default=None)
