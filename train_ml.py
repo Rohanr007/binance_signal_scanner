@@ -418,7 +418,9 @@ def build_dataset_for_pair(
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
         )
-        i = exit_idx + 1
+        # Candidate discovery must not depend on the hypothetical exit of an earlier setup.
+        # Portfolio simulation applies actual exposure locks after model selection.
+        i += 1
 
     return records
 
