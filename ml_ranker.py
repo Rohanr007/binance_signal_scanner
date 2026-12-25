@@ -1445,31 +1445,24 @@ class MLMetaRanker:
                 if k in out and w > 0.0:
                     num = num + w * out[k]
                     den += w
-            if den > 0.0:
+            required = {k for k, w in self.ensemble_weights.items() if w > 0.0}
+            if den > 0.0 and required.issubset(out):
                 out["ensemble"] = num / den
         return out
 
     def predict_expected_r(self, x: np.ndarray, seq: np.ndarray | None = None) -> float:
         """Predict Net-R expectancy using the active Champion model or weighted ensemble."""
-        if not self.loaded:
-            return 0.0
+        if not self.loaded or not self.is_regression:
+            return float("nan")
         preds = self.predict_all_models(x, seq=seq)
-        if self.active_model_name in preds:
-            return float(preds[self.active_model_name])
-        if "ensemble" in preds:
-            return float(preds["ensemble"])
-        xn = (np.asarray(x, dtype=np.float64) - self.mean) / self.std
-        return float(xn @ self.weights + self.bias)
+        return float(preds.get(self.active_model_name, float("nan")))
 
     def predict_expected_r_batch(self, X: np.ndarray, S: np.ndarray | None = None) -> np.ndarray:
         X_arr = np.asarray(X, dtype=np.float64)
         out = self.predict_all_models_batch(X_arr, S=S)
         if self.active_model_name in out:
             return out[self.active_model_name]
-        if "ensemble" in out:
-            return out["ensemble"]
-        Xn = (X_arr - self.mean) / self.std
-        return Xn @ self.weights + self.bias
+        return np.full(X_arr.shape[0], np.nan, dtype=np.float64)
 
     def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.12) -> float:
         """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""
