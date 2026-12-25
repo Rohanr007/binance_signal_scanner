@@ -1,0 +1,29 @@
+name: Native futures connectivity diagnostic (read only)
+on:
+  push:
+    branches: ['chatgpt/native-feed-diagnostic']
+    paths: ['native_feed_probe.py', 'test_native_feed_probe.py', '.github/workflows/native_feed_diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'websocket-client==1.8.0'
+      - run: python -m unittest -v test_native_feed_probe.py
+      - run: python native_feed_probe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-feed-diagnostic
+          path: native_feed_report.json
+          retention-days: 7
+          if-no-files-found: warn
