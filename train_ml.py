@@ -1004,7 +1004,11 @@ def train_and_validate(
 
     champion_oos: dict[str, Any] | None = None
     if champ_eval_model is not None:
-        p_te_cp = champ_eval_model.predict_proba_batch(X_te)
+        p_te_cp = (
+            champ_eval_model.predict_expected_r_batch(X_te)
+            if champ_eval_model.is_regression
+            else champ_eval_model.predict_proba_batch(X_te)
+        )
         champ_th = float(champ_eval_model.metadata.get("eval_threshold", eval_th))
         champ_port = run_portfolio_simulation(te_records, scores=p_te_cp, threshold=champ_th, enforce_limits=True)
         champion_oos = champ_port["metrics"]

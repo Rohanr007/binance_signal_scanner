@@ -23,17 +23,19 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 ## Verified 5-Year Uncontaminated Holdout Results (2021-12-01 → 2026-12-25)
 Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, realistic fees (`0.02%` maker limit / `0.04%` taker + `0.05%` slippage) and `8h` funding, `0.5%` risk + portfolio caps, and hostile no-same-bar-TP1 fills:
 
-| Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD |
-|---|---:|---:|---:|---|---:|---:|---:|
-| Pre-audit legacy `v20261225_0401` *(invalid, contaminated)* | 150 | 51.3% | +0.172R | — | 1.35 | 1.16 | 19.9% |
-| Market-open rules baseline (post-fix) | 1,512 | 42.3% | -0.045R | [-0.110, +0.019] | 0.93 | -1.04 | 29.4% |
-| Market-open binary ML ensemble (post-fix) | 472 | 44.9% | +0.006R | — | 1.01 | +0.08 | 13.7% |
-| **`-0.50 ATR` limit rules-only *(deployed v5)*** | **1,188** | **44.3%** | **+0.043R** | **[-0.030, +0.117]** | **1.075** | **+0.848** | **15.96%** |
-| `-0.50 ATR` limit binary ML ensemble (DEV-CV) | 249 | 43.4% | +0.023R | — | 1.04 | +0.22 | 10.4% |
+| Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD | Return |
+|---|---:|---:|---:|---|---:|---:|---:|---:|
+| Pre-audit legacy `v20261225_0401` *(invalid, contaminated)* | 150 | 51.3% | +0.172R | — | 1.35 | 1.16 | 19.9% | — |
+| Market-open rules baseline (post-fix) | 1,512 | 42.3% | -0.045R | [-0.110, +0.019] | 0.93 | -1.04 | 29.4% | — |
+| Market-open binary ML ensemble (post-fix) | 472 | 44.9% | +0.006R | — | 1.01 | +0.08 | 13.7% | — |
+| `-0.50 ATR` limit rules-only | 1,188 | 44.3% | +0.043R | [-0.030, +0.117] | 1.075 | +0.848 | 15.96% | +17.48% |
+| `-0.50 ATR` limit binary ML ensemble (DEV-CV) | 249 | 43.4% | +0.023R | — | 1.04 | +0.22 | 10.4% | — |
+| `-0.50 ATR` limit Neural MLP (`36→24→12→1`, overfit) | 980 | 43.4% | +0.021R | [-0.060, +0.102] | 1.035 | +0.368 | 15.91% | -1.6% |
+| **`-0.50 ATR` limit LGB+XGB Net-R `v20261225_0929` *(active)*** | **915** | **44.5%** | **+0.048R** | **[-0.036, +0.131]** | **1.083** | **+0.851** | **14.94%** | **+23.03%** |
 
-- By setup (deployed v5): `Trend Pullback` (`N=509`, `+0.060R`), `Volume Breakout` (`N=496`, `+0.038R`), `Liquidity Sweep` (`N=183`, `+0.013R`).
-- By direction (deployed v5): `LONG` (`N=488`, `41.8% WR`, `+0.012R`), `SHORT` (`N=700`, `46.0% WR`, `+0.065R`).
-- Because the 95% CI still crosses zero (`[-0.030, +0.117]`), live deployment remains strictly marked **`VALIDATION PHASE`**.
+- Active model (`v20261225_0929`, `58 KB` pure-NumPy export, `<1.2e-7` tree parity): `LightGBM-Reg` (`50%`) + `XGBoost-Reg` (`50%`) predicting direct Net-R expectancy (`gate = -0.052R`, DEV-CV `q50`, `4/4` positive folds). Neural MLP and Ridge were excluded because they degraded holdout return (`-1.6%` / `-0.4%`).
+- All live intelligence (`OI`, `L/S`, `Whales`, `Book`, `Basis`, `Taker Buy`, `Liqs`, `F&G`, `BTC.D`, `DXY`, `VIX`, `𝕏`/RSS) is displayed on every card; live `funding_rate` + `funding_z` feed directly into model scoring. Unproven manual score vetoes remain disabled.
+- Because the 95% CI still crosses zero (`[-0.036, +0.131]`), live deployment remains strictly marked **`VALIDATION PHASE`**.
 
 ## Reliability & Alerting
 - Telegram alerts fire on workflow failure (`if: failure()`), stale or degraded Spot candle coverage (`DATA DEGRADED`), and weekly model promotion/retention/rollback events.

@@ -210,6 +210,7 @@ class TradeSignal:
     ml_lr_prob: float | None = None
     ml_gbdt_prob: float | None = None
     ml_active: bool = False
+    ml_task: str = "classification"
     expected_r: float = 0.0
     sweep_detected: bool = False
     rs_btc_24: float = 0.0
@@ -365,6 +366,9 @@ def _score_ml_from_eval(
         funding_rate_8h=funding_rate_8h,
         funding_z=funding_z,
     )
+    if ml_model.is_regression:
+        pred_r = ml_model.predict_expected_r(feat_vec)
+        return round(pred_r, 4), None, None, round(pred_r, 3), True
     p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
     fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
     exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
@@ -589,6 +593,7 @@ def evaluate_symbol_timeframe(
         ml_lr_prob=ml_lr_prob,
         ml_gbdt_prob=ml_gbdt_prob,
         ml_active=ml_active,
+        ml_task="regression" if (ml_active and ml_model is not None and ml_model.is_regression) else "classification",
         expected_r=expected_r,
         sweep_detected=raw["sweep_detected"],
         rs_btc_24=round(raw["rs_btc_24"], 2),
@@ -628,6 +633,8 @@ def _format_validity(mins: int) -> str:
 def _ml_status_badge(s: TradeSignal) -> str:
     if not s.ml_active:
         return "Rules-only (ML off)"
+    if s.ml_task == "regression":
+        return f"E[R] <code>{s.expected_r:+.2f}R</code> (LGB+XGB Net-R)"
     return f"<code>{s.ml_prob * 100:.1f}%</code> (<code>{s.expected_r:+.2f}R</code>)"
 
 
@@ -1144,6 +1151,8 @@ def _passes_stage2_quality_gate(
     if sig.atr_pct > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
     if sig.ml_active and sig.ml_prob < min_ml_prob:
+        if sig.ml_task == "regression":
+            return False, f"ML E[R] {sig.ml_prob:+.3f}R < gate {min_ml_prob:+.3f}R"
         return False, f"ML {sig.ml_prob * 100.0:.1f}% < threshold {min_ml_prob * 100.0:.1f}%"
     return True, ""
 
@@ -1402,6 +1411,7 @@ def scan_market_once(
             sig.ml_prob, sig.ml_lr_prob, sig.ml_gbdt_prob, sig.expected_r, sig.ml_active = (
                 p_ens, p_lr, p_gb, exp_r, is_act,
             )
+            sig.ml_task = "regression" if (is_act and ml_model.is_regression) else "classification"
 
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
@@ -1462,9 +1472,14 @@ def scan_market_once(
 
         card = format_signal_card(sig)
         markup = build_signal_reply_markup(sig.symbol)
+        ml_log_val = (
+            (f"E[R]={sig.expected_r:+.3f}R" if sig.ml_task == "regression" else f"{sig.ml_prob * 100:.1f}%")
+            if sig.ml_active
+            else "OFF"
+        )
         logger.info(
             "ALERT [%s %d | ML %s | Conv %.1f | Risk %.2f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
-            sig.grade, sig.score, f"{sig.ml_prob * 100:.1f}%" if sig.ml_active else "OFF",
+            sig.grade, sig.score, ml_log_val,
             sig.conviction_score, sig.risk_pct, " | REPLACES" if ov is not None else "",
             sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
             sig.funding_rate_pct or 0.0, sig.funding_z, sig.funding_source,
@@ -1508,11 +1523,12 @@ def scan_market_once(
         _flag_ledger_upload_if_needed()
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    ml_tag = (
-        f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
-        if ml_enabled
-        else "RULES_ONLY"
-    )
+    if ml_enabled and ml_model.is_regression:
+        ml_tag = f"NETR(lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},gate={champ_eval_th:+.3f}R)"
+    elif ml_enabled:
+        ml_tag = f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
+    else:
+        ml_tag = "RULES_ONLY"
     logger.info(
         "Scan done %.0fms | close->start=%.0fms fetch=%.0fms 1m=%.0fms compute=%.0fms intel=%.0fms tg=%.0fms close->tg=%.0fms w=%d/2400 | "
         "cov=%d/%d | cand=%d->%d sent=%d | dayR=%+.2fR dd=%.1f%% | proof=%s(%d/200) | ML=%s",
@@ -1549,10 +1565,16 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
     ml_model = MLMetaRanker.load()
     ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
+    ml_is_reg = ml_enabled and ml_model.is_regression
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
     state = load_state(STATE_FILE)
     proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
+    ml_note = (
+        f"ML ON {ver} LGB+XGB Net-R (gate {eval_th:+.3f}R)"
+        if ml_is_reg
+        else (f"ML ON {ver} (th {eval_th * 100:.1f}%)" if ml_enabled else "ML OFF (rules-only)")
+    )
     sample = TradeSignal(
         symbol="BTCUSDT",
         timeframe="1h",
@@ -1590,11 +1612,12 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         validity_mins=60,
         notes=[
             "NOT A LIVE TRADE — formatting & escaping check: <ok> & verified",
-            f"ML {'ON ' + ver + f' (th {eval_th * 100:.1f}%)' if ml_enabled else 'OFF (rules-only)'} · 0.5% risk/trade",
+            f"{ml_note} · 0.5% risk/trade",
         ],
-        ml_prob=0.520,
+        ml_prob=0.021 if ml_is_reg else 0.520,
         ml_active=ml_enabled,
-        expected_r=0.22,
+        ml_task="regression" if ml_is_reg else "classification",
+        expected_r=0.021 if ml_is_reg else 0.22,
         sweep_detected=True,
         mkt_breadth=0.73,
         ai_thesis="Spot-parity engine · 1m ledger tracking · shared signal_core",
