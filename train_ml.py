@@ -567,8 +567,11 @@ def run_portfolio_simulation(
     ys = np.array([t["y"] for t in taken], dtype=np.float64)
     rs = np.array([t["r"] for t in taken], dtype=np.float64)
     ets = np.array([t["entry_ts"] for t in taken], dtype=np.int64)
-    ps = np.full(len(taken), max(threshold, 0.5), dtype=np.float64)
-    metrics = compute_oos_metrics(ys, ps, rs, ets, threshold=threshold, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0)
+    # Selection is already complete: do not run a probability filter on Net-R again.
+    ps = np.full(len(taken), 0.5, dtype=np.float64)
+    metrics = compute_oos_metrics(ys, ps, rs, ets, threshold=0.5, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0)
+    metrics["threshold"] = float(threshold)
+    metrics["log_loss"] = None  # regression, not probability classification
     metrics["portfolio_max_dd_pct"] = round(max_dd_pct, 2)
     metrics["portfolio_return_pct"] = round((equity - 1.0) * 100.0, 2)
     metrics["ci95"] = compute_mean_r_ci95(rs)
