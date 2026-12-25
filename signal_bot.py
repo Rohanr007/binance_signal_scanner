@@ -70,6 +70,7 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from model_registry import check_live_drawdown_rollback
+from drift_monitor import observe_candidate
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     DEFAULT_RISK_PER_TRADE_PCT,
@@ -1760,6 +1761,13 @@ def scan_market_once(
             sig.model_gates = ml_out["model_gates"]
             sig.model_fingerprints = model_fingerprints
             sig.model_agreement = ml_out["model_agreement"]
+            fingerprint = model_fingerprints.get(ml_model.active_model_name, "")
+            profiles = ml_model.metadata.get("reference_profiles_by_tf") or {}
+            if sig.ml_task == "regression" and fingerprint and math.isfinite(sig.expected_r):
+                feat = _build_ml_features_from_eval(sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int, btc_bias_int=sig._btc_bias_int, funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0, funding_z=sig.funding_z)
+                drift = observe_candidate(state, sig.timeframe, f"{sig.symbol}:{sig.bar_ts}:{sig.direction}", fingerprint, feat, sig.expected_r, profiles.get(sig.timeframe))
+                state_changed = True
+                logger.info("Live PSI %s: %s", sig.timeframe, drift.get("status"))
 
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
