@@ -1,0 +1,35 @@
+"""Bounded, per-timeframe live drift telemetry; never confuse unknown drift with zero."""
+from typing import Any
+import numpy as np
+from ml_ranker import FEATURE_NAMES, compute_psi_against_profile
+
+def observe_candidate(state: dict[str, Any], timeframe: str, key: str, fingerprint: str,
+                      features: Any, prediction: float, reference: dict[str, Any] | None,
+                      *, window: int = 256, minimum: int = 50) -> dict[str, Any]:
+    tf = timeframe.lower()
+    if tf not in ("1h", "4h") or not fingerprint:
+        return {"status": "unavailable", "reason": "invalid identity or timeframe"}
+    vector = np.asarray(features, dtype=float)
+    if vector.shape != (len(FEATURE_NAMES),) or not np.isfinite(vector).all() or not np.isfinite(prediction):
+        return {"status": "unavailable", "reason": "invalid live input"}
+    root = state.setdefault("__drift__", {})
+    if not isinstance(root, dict):
+        root = state["__drift__"] = {}
+    slot = root.get(tf)
+    if not isinstance(slot, dict) or slot.get("fingerprint") != fingerprint:
+        slot = root[tf] = {"fingerprint": fingerprint, "rows": []}
+    rows = slot["rows"]
+    if not any(row["key"] == key for row in rows):
+        rows.append({"key": key, "x": vector.tolist(), "p": float(prediction)})
+        slot["rows"] = rows = rows[-window:]
+    summary = {"status": "warming_up", "samples": len(rows)}
+    if not isinstance(reference, dict) or reference.get("fingerprint") != fingerprint:
+        summary.update(status="unavailable", reason="no matching reference")
+    elif len(rows) >= minimum:
+        psi = compute_psi_against_profile(reference.get("profile"),
+                                         np.asarray([r["x"] for r in rows]),
+                                         np.asarray([r["p"] for r in rows]))
+        summary.update(psi)
+        summary["status"] = "valid" if psi.get("valid") else "unavailable"
+    slot["summary"] = summary
+    return summary
