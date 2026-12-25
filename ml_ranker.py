@@ -1,13 +1,13 @@
 """Lightweight pure-NumPy ML Meta-Labeler Ensemble (L2 LogReg + LightGBM + XGBoost).
 
 Training uses `pyarrow`, `lightgbm`, and `xgboost` (installed via `requirements-ml.txt`
-inside the twice-weekly MLOps workflow), then exports exact binary decision trees into
-portable JSON inside `ml_weights.json`. Live inference inside the 30-minute scanner
-runs strictly in pure NumPy (<0.5 ms per candidate) with ZERO heavy runtime deps.
+inside the weekly MLOps workflow), then exports exact binary decision trees into
+portable JSON inside `ml_weights.json`. Live inference inside the scanner runs strictly
+in pure NumPy (<0.5 ms per candidate) with zero heavy runtime dependencies.
 
 Meta-labeling predicts calibrated P(Win) using 36 strictly stationary, direction-neutral
 features (never raw prices): multi-timeframe trend alignment, log returns, ATR %,
-RSI z-scores, native USDⓈ-M funding rate level & z-scores, orderflow (taker buy delta),
+RSI z-scores, perpetual funding rate level & 30d z-scores, orderflow (taker buy delta),
 relative strength vs BTC, market breadth, S/R room-to-run, VWAP z-score, Kaufman ER,
 and cyclical session time.
 """
@@ -708,7 +708,7 @@ class MLMetaRanker:
             has_tree = True
         return np.clip(p_ens if has_tree else p_lr, 0.05, 0.95)
 
-    def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.08) -> float:
+    def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.12) -> float:
         """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""
         avg_win_r = 0.5 * tp1_r + 0.5 * (tp2_r * 0.5)
         return (p_win * avg_win_r) - ((1.0 - p_win) * 1.0) - fee_r

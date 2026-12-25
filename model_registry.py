@@ -16,8 +16,10 @@ from typing import Any
 
 import numpy as np
 
-from config import BASE_DIR, BEST_CONFIG_PATH
+from config import BASE_DIR
 from ml_ranker import WEIGHTS_PATH
+from signal_core import atomic_write_json as _atomic_write_json
+from signal_core import atomic_write_text as _atomic_write_text
 
 logger = logging.getLogger("binance_futures_bot.model_registry")
 
@@ -25,6 +27,7 @@ MODELS_DIR: Path = BASE_DIR / "models"
 REGISTRY_PATH: Path = MODELS_DIR / "registry.json"
 MAX_CHAMPION_VERSIONS: int = 5
 DEFAULT_HALF_LIFE_DAYS: float = 547.5  # 18-month exponential half-life
+MIN_ROLLBACK_SCHEMA_VERSION: int = 5   # Never roll back to pre-audit legacy models
 
 PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "l2_reg": (25.0, 2000.0),
@@ -32,10 +35,10 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "max_depth": (2.0, 5.0),
     "n_estimators": (25.0, 400.0),
     "min_samples_leaf": (40.0, 500.0),
-    "lr_weight": (0.05, 0.85),
-    "gbdt_weight": (0.0, 0.85),
-    "xgb_weight": (0.0, 0.85),
-    "eval_threshold": (0.44, 0.62),
+    "lr_weight": (0.0, 1.0),
+    "gbdt_weight": (0.0, 1.0),
+    "xgb_weight": (0.0, 1.0),
+    "eval_threshold": (0.40, 0.65),
     "trend_adx_threshold": (18.0, 35.0),
     "range_adx_threshold": (12.0, 26.0),
     "trend_atr_stop_mult": (1.4, 3.8),
@@ -43,17 +46,6 @@ PARAM_BOUNDS: dict[str, tuple[float, float]] = {
     "high_vol_ratio": (1.6, 3.5),
 }
 INT_PARAMS: frozenset[str] = frozenset({"max_depth", "n_estimators", "min_samples_leaf"})
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    _atomic_write_text(path, json.dumps(payload, indent=2))
 
 
 def compute_time_decay_weights(
@@ -181,7 +173,7 @@ def compute_oos_metrics(
     returns_r: np.ndarray,
     entry_ts_ns: np.ndarray,
     threshold: float = 0.50,
-    risk_per_trade_pct: float = 1.0,
+    risk_per_trade_pct: float = 0.5,
 ) -> dict[str, Any]:
     """Compute realistic OOS performance metrics (daily-bucketed Sharpe, PF, WR, Max DD)."""
     y = np.asarray(y_true, dtype=np.float64)
@@ -310,7 +302,7 @@ def evaluate_promotion_gate(
     ch_trades = int(challenger_metrics.get("trades", 0))
     ch_sharpe = float(challenger_metrics.get("sharpe", 0.0))
     ch_pf = float(challenger_metrics.get("profit_factor", 0.0))
-    ch_dd = float(challenger_metrics.get("max_dd_pct", 0.0))
+    ch_dd = float(challenger_metrics.get("portfolio_max_dd_pct", challenger_metrics.get("max_dd_pct", 0.0)))
     pred_psi = float(psi.get("pred_psi", 0.0))
     feat_psi = float(psi.get("mean_feature_psi", 0.0))
 
@@ -338,7 +330,7 @@ def evaluate_promotion_gate(
     if champion_metrics is not None and int(champion_metrics.get("trades", 0)) > 0:
         cp_sharpe = float(champion_metrics.get("sharpe", 0.0))
         cp_pf = float(champion_metrics.get("profit_factor", 0.0))
-        cp_dd = float(champion_metrics.get("max_dd_pct", 0.0))
+        cp_dd = float(champion_metrics.get("portfolio_max_dd_pct", champion_metrics.get("max_dd_pct", 0.0)))
 
         deltas["sharpe_delta"] = round(ch_sharpe - cp_sharpe, 3)
         deltas["pf_delta"] = round(ch_pf - cp_pf, 3)
@@ -393,17 +385,17 @@ def promote_champion(
     best_config_payload: dict[str, Any],
     manifest_payload: dict[str, Any],
     *,
+    eval_weights_src: Path | None = None,
     models_dir: Path = MODELS_DIR,
     root_weights_path: Path = WEIGHTS_PATH,
-    root_best_config_path: Path = BEST_CONFIG_PATH,
+    root_best_config_path: Path | None = None,
     max_versions: int = MAX_CHAMPION_VERSIONS,
     now_utc: datetime | None = None,
 ) -> str:
-    """Persist new Champion under `models/vYYYYMMDD_HHMM/`, update roots, prune to last 5."""
+    """Persist new Champion under `models/vYYYYMMDD_HHMM/`, never touching private `best_config.json`."""
     ts = now_utc or datetime.now(timezone.utc)
     version = f"v{ts.strftime('%Y%m%d_%H%M')}"
     vdir = models_dir / version
-    # Avoid colliding if two promotions happen inside the same minute
     suffix = 1
     while vdir.exists():
         version = f"v{ts.strftime('%Y%m%d_%H%M')}_{suffix}"
@@ -418,13 +410,18 @@ def promote_champion(
     man = dict(manifest_payload)
     man["version"] = version
     man["promoted_at"] = ts.isoformat()
+    schema_v = int(man.get("schema_version", 5))
 
     _atomic_write_text(vdir / "ml_weights.json", weights_text)
-    _atomic_write_json(vdir / "best_config.json", cfg)
+    if eval_weights_src is not None and eval_weights_src.exists():
+        _atomic_write_text(vdir / "eval_weights.json", eval_weights_src.read_text(encoding="utf-8"))
+    _atomic_write_json(vdir / "ml_config.json", cfg)
     _atomic_write_json(vdir / "manifest.json", man)
 
     _atomic_write_text(root_weights_path, weights_text)
-    _atomic_write_json(root_best_config_path, cfg)
+    # Only touch root_best_config_path if an explicit caller opts in (train_ml.py passes None)
+    if root_best_config_path is not None:
+        _atomic_write_json(root_best_config_path, cfg)
 
     reg_path = models_dir / "registry.json"
     reg = load_registry(reg_path)
@@ -434,12 +431,15 @@ def promote_champion(
     versions.append(
         {
             "version": version,
+            "schema_version": schema_v,
+            "legacy": schema_v < MIN_ROLLBACK_SCHEMA_VERSION,
             "promoted_at": ts.isoformat(),
+            "train_end_ts": man.get("train_end_ts"),
+            "holdout_start_ts": man.get("holdout_start_ts"),
             "oos_metrics": man.get("challenger_oos_metrics", man.get("oos_metrics", {})),
             "regime": man.get("macro_regime", {}),
         }
     )
-    # Keep last max_versions Champion directories
     while len(versions) > max_versions:
         oldest = versions.pop(0)
         old_ver = oldest.get("version")
@@ -449,7 +449,7 @@ def promote_champion(
                 shutil.rmtree(old_dir, ignore_errors=True)
     reg["versions"] = versions
     _atomic_write_json(reg_path, reg)
-    logger.info("Promoted Champion %s (retained %d/%d versions)", version, len(versions), max_versions)
+    logger.info("Promoted Champion %s (schema v%d, retained %d/%d versions)", version, schema_v, len(versions), max_versions)
     return version
 
 
@@ -468,17 +468,27 @@ def record_rejection(
     _atomic_write_json(reg_path, reg)
 
 
+def _flag_ci_rollback_persist() -> None:
+    gh_env = os.getenv("GITHUB_ENV", "").strip()
+    if gh_env:
+        try:
+            with open(gh_env, "a", encoding="utf-8") as fh:
+                fh.write("AUTO_ROLLBACK_PERSIST=1\n")
+        except OSError as exc:
+            logger.warning("Could not write AUTO_ROLLBACK_PERSIST to GITHUB_ENV: %s", exc)
+
+
 def check_live_drawdown_rollback(
     state_path: Path = BASE_DIR / "signal_state.json",
     *,
     models_dir: Path = MODELS_DIR,
     root_weights_path: Path = WEIGHTS_PATH,
-    root_best_config_path: Path = BEST_CONFIG_PATH,
+    root_best_config_path: Path | None = None,
     min_live_trades: int = 10,
     max_drawdown_r: float = 8.0,
     now_utc: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Auto-rollback to previous Champion if live/paper ledger drawdown breaches hard cap."""
+    """Auto-rollback to previous post-fix Champion if live ledger drawdown breaches hard cap."""
     reg_path = models_dir / "registry.json"
     reg = load_registry(reg_path)
     active = reg.get("active_version")
@@ -519,20 +529,29 @@ def check_live_drawdown_rollback(
     if max_dd_r < max_drawdown_r:
         return None
 
-    # Identify healthy previous Champion version
-    prev_entry = next((v for v in reversed(versions) if v.get("version") != active), None)
+    # Never roll back to a pre-fix legacy model!
+    prev_entry = next(
+        (
+            v for v in reversed(versions)
+            if v.get("version") != active
+            and not v.get("legacy", False)
+            and int(v.get("schema_version", 0)) >= MIN_ROLLBACK_SCHEMA_VERSION
+        ),
+        None,
+    )
     if not prev_entry:
+        logger.warning("AUTO-ROLLBACK skipped: no eligible post-fix fallback Champion exists (live DD %.2fR).", max_dd_r)
         return None
     prev_ver = str(prev_entry["version"])
     prev_dir = models_dir / prev_ver
     prev_w = prev_dir / "ml_weights.json"
-    prev_cfg = prev_dir / "best_config.json"
+    prev_cfg = prev_dir / "ml_config.json"
     if not prev_w.exists():
         return None
 
     ts = now_utc or datetime.now(timezone.utc)
     _atomic_write_text(root_weights_path, prev_w.read_text(encoding="utf-8"))
-    if prev_cfg.exists():
+    if root_best_config_path is not None and prev_cfg.exists():
         _atomic_write_text(root_best_config_path, prev_cfg.read_text(encoding="utf-8"))
 
     event = {
@@ -547,12 +566,9 @@ def check_live_drawdown_rollback(
     reg["updated_at"] = ts.isoformat()
     reg.setdefault("rollback_events", []).append(event)
     _atomic_write_json(reg_path, reg)
+    _flag_ci_rollback_persist()
     logger.warning(
         "AUTO-ROLLBACK triggered: %s -> %s (live DD %.2fR >= %.2fR across %d trades)",
-        active,
-        prev_ver,
-        max_dd_r,
-        max_drawdown_r,
-        len(closed_r),
+        active, prev_ver, max_dd_r, max_drawdown_r, len(closed_r),
     )
     return event

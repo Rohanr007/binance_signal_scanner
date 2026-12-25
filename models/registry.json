@@ -1,40 +1,40 @@
 {
   "active_version": "v20261225_0401",
+  "last_checked_at": "2026-12-25T09:08:30.965220+00:00",
+  "last_rejection_reasons": [
+    "ML did not beat rules-only on unseen holdout"
+  ],
+  "last_verdict": "RETAINED",
+  "rollback_events": [],
+  "updated_at": "2026-12-25T04:01:21.013665+00:00",
   "versions": [
     {
-      "version": "v20261225_0401",
-      "promoted_at": "2026-12-25T04:01:21.013665+00:00",
+      "legacy": true,
       "oos_metrics": {
-        "trades": 150,
-        "win_rate_pct": 51.33,
+        "avg_r": 0.1721,
+        "log_loss": 0.6869,
+        "max_dd_pct": 19.85,
+        "max_dd_r": 21.83,
         "profit_factor": 1.354,
         "sharpe": 1.157,
-        "max_dd_r": 21.83,
-        "max_dd_pct": 19.85,
-        "avg_r": 0.1721,
+        "threshold": 0.455,
         "total_r": 25.81,
-        "log_loss": 0.6869,
-        "threshold": 0.455
+        "trades": 150,
+        "win_rate_pct": 51.33
       },
+      "promoted_at": "2026-12-25T04:01:21.013665+00:00",
       "regime": {
-        "regime": "RANGING",
-        "close": 47039.7,
         "adx": 22.82,
-        "plus_di": 26.23,
-        "minus_di": 14.42,
         "atr_pct": 2.15,
-        "vol_ratio": 0.9,
-        "ema_alignment": "MIXED"
-      }
+        "close": 47039.7,
+        "ema_alignment": "MIXED",
+        "minus_di": 14.42,
+        "plus_di": 26.23,
+        "regime": "RANGING",
+        "vol_ratio": 0.9
+      },
+      "schema_version": 4,
+      "version": "v20261225_0401"
     }
-  ],
-  "rollback_events": [],
-  "last_checked_at": "2026-12-25T03:56:09.716336+00:00",
-  "last_verdict": "RETAINED",
-  "last_rejection_reasons": [
-    "OOS Max DD 64.08% > hard cap 25.00%",
-    "Walk-forward stability 25% < min 50%",
-    "Bootstrap Challenger lacks positive OOS edge (Sharpe -0.82, PF 0.91)"
-  ],
-  "updated_at": "2026-12-25T04:01:21.013665+00:00"
+  ]
 }

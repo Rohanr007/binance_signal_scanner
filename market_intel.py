@@ -1,12 +1,12 @@
-"""Free, open-access Crypto Macro, Derivatives & Headline Intelligence module.
+"""Public-endpoint Crypto Macro, Derivatives & Headline Intelligence module.
 
-Aggregates real-time public market intelligence with zero paid API keys required:
+Aggregates real-time public market intelligence with no paid API keys required:
 - Crypto Fear & Greed Index (alternative.me)
 - BTC Dominance % & Total Market Cap 24h % (CoinGecko public global API)
 - Open Interest (USD) & 4h OI Change % (OKX public rubik / Binance fapi)
 - Long / Short Account Ratio (OKX public rubik / Binance fapi)
 - Taker Buy / Sell Volume Flow over last 4h (OKX public rubik: [ts, sellVol, buyVol])
-- Perpetual Funding Rate % (OKX public / Binance fapi)
+- Perpetual Funding Rate % & 30d z-score (Binance fapi when reachable, else OKX SWAP)
 - Recent Filled Liquidations (long vs short count & notional USD, OKX public)
 - Breaking Headlines Scan (Cointelegraph RSS + Cryptonews RSS via stdlib XML)
 - Optional CoinGlass CME BTC Futures OI hook (auto-activates if COINGLASS_API_KEY is set)
@@ -328,6 +328,83 @@ def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
     return None
 
 
+_FAPI_LOCK = threading.Lock()
+_FAPI_BLOCKED: bool = False
+
+
+def fetch_funding_history_and_z(
+    symbol: str,
+    limit: int = 100,
+    timeout: int = 5,
+) -> tuple[float | None, float | None, str]:
+    """Return (latest_funding_rate_8h_decimal, rolling_30d_zscore, source).
+
+    Tries Binance USDⓈ-M `fapi/v1/fundingRate` first when not geo-blocked; falls back
+    to OKX public `funding-rate-history` (90-interval rolling z-score, self-normalized)
+    so US-hosted runners always supply real funding context without proxies.
+    """
+    global _FAPI_BLOCKED
+    import math
+
+    sym = symbol.upper().replace("/", "").replace(":USDT", "")
+    ccy = _base_ccy(sym)
+    with _FAPI_LOCK:
+        skip_binance = _is_ci() or _FAPI_BLOCKED
+    sources = ["okx"] if skip_binance else ["binance", "okx"]
+
+    for src in sources:
+        try:
+            rates: list[float] = []
+            if src == "binance":
+                r = _get_session().get(
+                    f"{PUBLIC_FAPI_URL}/fapi/v1/fundingRate",
+                    params={"symbol": sym, "limit": max(30, min(1000, limit))},
+                    headers=HTTP_HEADERS,
+                    timeout=timeout,
+                )
+                if r.status_code in (403, 418, 451):
+                    with _FAPI_LOCK:
+                        _FAPI_BLOCKED = True
+                    continue
+                if r.status_code != 200:
+                    continue
+                rows = r.json()
+                if isinstance(rows, list) and rows:
+                    rates = [float(x["fundingRate"]) for x in rows if x.get("fundingRate") is not None]
+                src_label = "binance_fapi"
+            else:
+                r = _get_session().get(
+                    "https://www.okx.com/api/v5/public/funding-rate-history",
+                    params={"instId": f"{ccy}-USDT-SWAP", "limit": max(30, min(100, limit))},
+                    headers=HTTP_HEADERS,
+                    timeout=timeout,
+                )
+                if r.status_code != 200:
+                    continue
+                rows = r.json().get("data") or []
+                if rows:
+                    # OKX returns newest-first -> reverse to chronological order
+                    rates = [float(x["fundingRate"]) for x in reversed(rows) if x.get("fundingRate") is not None]
+                src_label = "okx_swap_ref"
+
+            if not rates:
+                continue
+            latest = rates[-1]
+            window = rates[-90:]
+            if len(window) >= 15:
+                mean_r = sum(window) / len(window)
+                var_r = sum((v - mean_r) ** 2 for v in window) / len(window)
+                std_r = math.sqrt(var_r)
+                fz = max(-4.0, min(4.0, (latest - mean_r) / std_r)) if std_r > 1e-12 else 0.0
+            else:
+                fz = 0.0
+            return latest, round(fz, 4), src_label
+        except Exception as exc:
+            logger.debug("Funding history (%s) failed for %s: %s", src, sym, exc)
+            continue
+    return None, None, "none"
+
+
 def fetch_okx_oi_and_change(symbol: str, timeout: int = 5) -> tuple[float | None, float | None]:
     """Return (current_oi_usd, oi_4h_change_pct) from OKX public rubik API."""
     ccy = _base_ccy(symbol)
@@ -569,7 +646,7 @@ def _headline_matches_coin(symbol: str, raw_title: str) -> bool:
 
 
 def fetch_coin_news(symbol: str, limit: int = 2, max_age_hours: int = 72, timeout: int = 4) -> list[str]:
-    """Fetch fresh, genuinely ticker-specific headlines via Google News RSS (free, no key)."""
+    """Fetch fresh, genuinely ticker-specific headlines via Google News RSS (public, no key)."""
     query = COIN_NEWS_QUERIES.get(symbol.upper()) or quote_plus(f"{_base_ccy(symbol)} crypto when:2d")
     url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
     cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
@@ -664,7 +741,7 @@ def fetch_coin_x_news(
     max_age_hours: int = 72,
     timeout: int = 4,
 ) -> list[str]:
-    """Fetch fresh, breaking X (Twitter) posts indexed in public Google News RSS (100% free, no login)."""
+    """Fetch fresh, breaking X (Twitter) posts indexed in public Google News RSS (no API login)."""
     sym = symbol.upper()
     query = COIN_X_QUERIES.get(sym) or f'site:x.com ("${_base_ccy(sym)}" OR "{_base_ccy(sym)}" crypto) when:3d'
     url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en"
@@ -1091,7 +1168,7 @@ def compute_live_intel_adjustment(
     pros: list[str] = []
     cons: list[str] = []
 
-    # 1. Whale / Top-trader position bias (strongest free smart-money signal)
+    # 1. Whale / Top-trader position bias (public smart-money positioning)
     if cd.top_pos_ls is not None:
         if (d > 0 and cd.top_pos_ls >= 1.20) or (d < 0 and cd.top_pos_ls <= 0.85):
             delta += 4.5

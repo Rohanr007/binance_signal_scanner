@@ -6,7 +6,11 @@ import os
 from pathlib import Path
 from typing import Final
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:  # Optional in minimal runtime environments
+    def load_dotenv(*_args, **_kwargs) -> bool:
+        return False
 
 BASE_DIR: Final[Path] = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -35,8 +39,9 @@ SYMBOL_CCXT_MAP: Final[dict[str, str]] = {
     "SOLUSDT": "SOL/USDT:USDT",
 }
 
-# Binance USDⓈ-M Futures endpoints
+# Binance USDⓈ-M Futures endpoints (sandbox guard prevents accidental mainnet execution)
 PUBLIC_FAPI_URL: Final[str] = "https://fapi.binance.com"
+PUBLIC_SPOT_API_URL: Final[str] = "https://data-api.binance.vision"
 TESTNET_REST_URL: Final[str] = os.getenv(
     "TESTNET_REST_URL", "https://demo-fapi.binance.com"
 ).rstrip("/")
@@ -44,7 +49,7 @@ TESTNET_WS_URL: Final[str] = os.getenv(
     "TESTNET_WS_URL", "wss://demo-fstream.binance.com"
 ).rstrip("/")
 
-# Allowed testnet hosts guard to prevent accidental mainnet execution
+# Allowed sandbox hosts guard (identifiers preserved for backwards compatibility)
 ALLOWED_TESTNET_HOSTS: Final[tuple[str, ...]] = (
     "demo-fapi.binance.com",
     "testnet.binancefuture.com",
@@ -62,7 +67,7 @@ MAINTENANCE_MARGIN_RATE: Final[float] = 0.005  # 0.5% approx.
 # API & Bot runtime defaults
 DEFAULT_RECV_WINDOW: Final[int] = 5000
 POLL_INTERVAL_SECONDS: Final[int] = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
-RISK_PER_TRADE_PCT: Final[float] = float(os.getenv("RISK_PER_TRADE_PCT", "0.02"))
+RISK_PER_TRADE_PCT: Final[float] = float(os.getenv("RISK_PER_TRADE_PCT", "0.005"))
 LOG_LEVEL: Final[str] = os.getenv("LOG_LEVEL", "INFO").upper()
 DRY_RUN: Final[bool] = os.getenv("DRY_RUN", "false").lower() in ("1", "true", "yes")
 

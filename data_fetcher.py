@@ -126,11 +126,11 @@ def _parse_retry_after(header_val: str | None, default_wait: float, cap: float =
     return min(cap, default_wait * random.uniform(0.5, 1.0))
 
 
-def _resolve_endpoints(base_url: str) -> list[str]:
+def _resolve_endpoints(base_url: str, market: str = "spot") -> list[str]:
+    if market == "spot":
+        return [VISION_KLINES_URL]
     primary_url = f"{base_url.rstrip('/')}/fapi/v1/klines"
     if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and "fapi.binance.com" in primary_url:
-        # US GitHub Actions runners are geo-blocked (HTTP 451) by fapi.binance.com;
-        # start directly on Binance's fast public market-data host to save RTT.
         fallback_urls = [VISION_KLINES_URL, primary_url]
     else:
         fallback_urls = [primary_url, VISION_KLINES_URL]
@@ -150,7 +150,7 @@ def _get_pooled_session() -> requests.Session:
         session.mount("http://", adapter)
         session.headers.update(
             {
-                "User-Agent": "binance-futures-suite/3.0",
+                "User-Agent": "binance-signal-engine/5.0",
                 "Connection": "keep-alive",
                 "Accept-Encoding": "gzip, deflate",
             }
@@ -169,8 +169,9 @@ def fetch_futures_klines(
     cache_dir: Path = CACHE_DIR,
     max_retries: int = 5,
     timeout: int = 8,
+    market: str = "futures",
 ) -> pd.DataFrame:
-    """Fetch paginated historical klines from Binance USDⓈ-M Futures public API."""
+    """Fetch paginated historical klines from Binance public market-data endpoints."""
     symbol = symbol.upper().replace("/", "").replace(":USDT", "")
     if interval not in TIMEFRAME_TO_MS:
         raise ValueError(f"Unsupported interval: {interval}")
@@ -190,7 +191,7 @@ def fetch_futures_klines(
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms = end_ms - int(days * 86_400_000)
 
-    endpoints = _resolve_endpoints(base_url)
+    endpoints = _resolve_endpoints(base_url, market=market)
     endpoint_idx = 0
     url = endpoints[endpoint_idx]
     session = _get_pooled_session()
@@ -224,11 +225,7 @@ def fetch_futures_klines(
                         if first_trip:
                             logger.warning(
                                 "HTTP %d from %s (%s %s); tripping host breaker -> %s",
-                                resp.status_code,
-                                url,
-                                symbol,
-                                interval,
-                                new_url,
+                                resp.status_code, url, symbol, interval, new_url,
                             )
                         url = new_url
                         switched_endpoint = True
@@ -245,13 +242,7 @@ def fetch_futures_klines(
                     wait = min(20.0, float(2 ** attempt)) * random.uniform(0.5, 1.0)
                     logger.warning(
                         "HTTP %d from %s (%s %s), retry %d/%d in %.2fs",
-                        resp.status_code,
-                        url,
-                        symbol,
-                        interval,
-                        attempt,
-                        max_retries,
-                        wait,
+                        resp.status_code, url, symbol, interval, attempt, max_retries, wait,
                     )
                     time.sleep(wait)
                     continue
@@ -268,12 +259,7 @@ def fetch_futures_klines(
                 wait = min(20.0, float(2 ** attempt)) * random.uniform(0.5, 1.0)
                 logger.warning(
                     "Request error for %s %s (%d/%d): %s; retrying in %.2fs",
-                    symbol,
-                    interval,
-                    attempt,
-                    max_retries,
-                    exc,
-                    wait,
+                    symbol, interval, attempt, max_retries, exc, wait,
                 )
                 time.sleep(wait)
 
@@ -307,29 +293,73 @@ async def _fetch_single_kline_async(
     sem: asyncio.Semaphore,
     symbol: str,
     interval: str,
-    days: int,
+    days: int | None,
     base_url: str,
     max_retries: int,
     timeout_s: float,
+    *,
+    market: str = "spot",
+    limit_bars: int | None = 1000,
 ) -> tuple[tuple[str, str], pd.DataFrame | None]:
-    """Fetch compact single-page live klines concurrently via aiohttp + Semaphore."""
+    """Fetch live klines concurrently via aiohttp + Semaphore (single-call limit=1000 on Spot)."""
     import aiohttp
 
     sym = symbol.upper().replace("/", "").replace(":USDT", "")
     tf_ms = TIMEFRAME_TO_MS[interval]
-    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    start_ms = end_ms - int(days * 86_400_000)
-
-    endpoints = _resolve_endpoints(base_url)
+    endpoints = _resolve_endpoints(base_url, market=market)
     ep_idx = 0
     url = endpoints[ep_idx]
+
+    # Single-call snapshot (fastest & exact indicator warmup: 1000 1h = 41.7d, 1000 4h = 166.7d)
+    if limit_bars is not None and days is None:
+        eff_limit = min(int(limit_bars), 1000 if "data-api.binance.vision" in url else 1500)
+        params: dict[str, int | str] = {"symbol": sym, "interval": interval, "limit": eff_limit}
+        for attempt in range(1, max_retries + 1):
+            try:
+                async with sem:
+                    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                        used_w = WEIGHT_TRACKER.record(resp.headers)
+                        if resp.status in (451, 403, 418):
+                            with _BLOCKED_LOCK:
+                                _BLOCKED_HOSTS.add(url)
+                            if ep_idx + 1 < len(endpoints):
+                                ep_idx += 1
+                                url = endpoints[ep_idx]
+                                continue
+                            return (symbol, interval), None
+                        if resp.status == 429:
+                            wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
+                            logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
+                            await asyncio.sleep(wait)
+                            continue
+                        if resp.status >= 500:
+                            await asyncio.sleep(min(6.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
+                            continue
+                        if resp.status >= 400:
+                            logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
+                            return (symbol, interval), None
+                        batch = await resp.json()
+                        pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
+                        if pace_s > 0:
+                            await asyncio.sleep(pace_s)
+                        df = _normalize_df(batch) if batch else None
+                        return (symbol, interval), (df if (df is not None and not df.empty) else None)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt == max_retries:
+                    logger.warning("Async fetch failed %s %s: %s", sym, interval, exc)
+                    return (symbol, interval), None
+                await asyncio.sleep(min(4.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
+        return (symbol, interval), None
+
+    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms = end_ms - int((days or 18) * 86_400_000)
     all_rows: list[list] = []
     cursor = start_ms
 
     while cursor < end_ms:
         eff_limit = 1000 if "data-api.binance.vision" in url else 1500
         params = {"symbol": sym, "interval": interval, "startTime": cursor, "endTime": end_ms, "limit": eff_limit}
-        batch: list[list] | None = None
+        batch = None
         switched = False
 
         for attempt in range(1, max_retries + 1):
@@ -358,8 +388,7 @@ async def _fetch_single_kline_async(
                             await asyncio.sleep(wait)
                             continue
                         if resp.status >= 500:
-                            wait = min(8.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0)
-                            await asyncio.sleep(wait)
+                            await asyncio.sleep(min(8.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
                             continue
                         if resp.status >= 400:
                             logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
@@ -391,26 +420,38 @@ async def _fetch_single_kline_async(
 
 async def fetch_klines_batch_async(
     pairs: list[tuple[str, str]],
-    lookback_days: dict[str, int],
+    lookback_days: dict[str, int] | None = None,
     base_url: str = PUBLIC_FAPI_URL,
     max_concurrency: int = 28,
     max_retries: int = 3,
     timeout_s: float = 6.0,
+    *,
+    market: str = "spot",
+    limit_bars: int | None = 1000,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """Concurrently fetch live klines for many (symbol, tf) pairs under a rate-safe semaphore."""
     import aiohttp
 
     WEIGHT_TRACKER.reset_peak()
     sem = asyncio.Semaphore(max_concurrency)
-    connector = aiohttp.TCPConnector(limit=max_concurrency, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=max_concurrency, ttl_dns_cache=300, keepalive_timeout=30)
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    headers = {"User-Agent": "binance-futures-suite/4.0", "Accept-Encoding": "gzip, deflate"}
+    headers = {"User-Agent": "binance-signal-engine/5.0", "Accept-Encoding": "gzip, deflate"}
     out: dict[tuple[str, str], pd.DataFrame] = {}
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=headers) as session:
         tasks = [
             _fetch_single_kline_async(
-                session, sem, sym, tf, lookback_days.get(tf, 18), base_url, max_retries, timeout_s
+                session,
+                sem,
+                sym,
+                tf,
+                (lookback_days.get(tf) if lookback_days else None) if limit_bars is None else None,
+                base_url,
+                max_retries,
+                timeout_s,
+                market=market,
+                limit_bars=limit_bars,
             )
             for sym, tf in pairs
         ]
@@ -423,9 +464,12 @@ async def fetch_klines_batch_async(
 
 def fetch_klines_batch(
     pairs: list[tuple[str, str]],
-    lookback_days: dict[str, int],
+    lookback_days: dict[str, int] | None = None,
     base_url: str = PUBLIC_FAPI_URL,
     max_concurrency: int = 28,
+    *,
+    market: str = "spot",
+    limit_bars: int | None = 1000,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """Fetch batch of live klines using asyncio+aiohttp, falling back to threads if unavailable."""
     try:
@@ -436,6 +480,8 @@ def fetch_klines_batch(
                 lookback_days=lookback_days,
                 base_url=base_url,
                 max_concurrency=max_concurrency,
+                market=market,
+                limit_bars=limit_bars,
             )
         )
     except (ImportError, RuntimeError):
@@ -445,13 +491,15 @@ def fetch_klines_batch(
         def _sync(pair: tuple[str, str]) -> tuple[tuple[str, str], pd.DataFrame | None]:
             sym, tf = pair
             try:
+                days = (lookback_days or {}).get(tf, 42 if tf == "1h" else 170)
                 return pair, fetch_futures_klines(
                     symbol=sym,
                     interval=tf,
-                    days=lookback_days.get(tf, 18),
+                    days=days,
                     base_url=base_url,
                     use_cache=False,
                     timeout=6,
+                    market=market,
                 )
             except Exception as exc:
                 logger.warning("Fetch failed %s %s: %s", sym, tf, exc)
@@ -462,6 +510,70 @@ def fetch_klines_batch(
                 if df is not None and not df.empty:
                     out[pair] = df
         return out
+
+
+def fetch_1m_klines_since(
+    symbol: str,
+    since_ts: float,
+    *,
+    max_bars: int = 3000,
+    timeout: int = 6,
+) -> pd.DataFrame:
+    """Fetch Spot 1m candles starting from the candle containing `since_ts` (inclusive)."""
+    sym = symbol.upper().replace("/", "").replace(":USDT", "")
+    start_ms = max(0, (int(since_ts) // 60) * 60 * 1000)
+    now_ms = int(time.time() * 1000)
+    session = _get_pooled_session()
+    rows: list[list] = []
+    cursor = start_ms
+    pages = max(1, (max_bars + 999) // 1000)
+    for _ in range(pages):
+        if cursor > now_ms:
+            break
+        try:
+            resp = session.get(
+                VISION_KLINES_URL,
+                params={"symbol": sym, "interval": "1m", "startTime": cursor, "limit": 1000},
+                timeout=timeout,
+            )
+            WEIGHT_TRACKER.record(resp.headers)
+            if resp.status_code != 200:
+                logger.warning("Spot 1m fetch HTTP %d for %s", resp.status_code, sym)
+                break
+            batch = resp.json()
+        except requests.RequestException as exc:
+            logger.warning("Spot 1m fetch error for %s: %s", sym, exc)
+            break
+        if not isinstance(batch, list) or not batch:
+            break
+        rows.extend(batch)
+        next_cursor = int(batch[-1][0]) + 60_000
+        if next_cursor <= cursor or len(batch) < 1000 or len(rows) >= max_bars:
+            break
+        cursor = next_cursor
+    return _normalize_df(rows) if rows else pd.DataFrame(
+        columns=["timestamp", "open", "high", "low", "close", "volume", "quote_volume", "trades", "taker_buy_base"]
+    )
+
+
+def fetch_1m_klines_batch(
+    since_by_symbol: dict[str, float],
+    max_workers: int = 8,
+) -> dict[str, pd.DataFrame]:
+    """Fetch 1m Spot klines concurrently only for symbols with OPEN ledger signals."""
+    if not since_by_symbol:
+        return {}
+    out: dict[str, pd.DataFrame] = {}
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(since_by_symbol))) as pool:
+        futs = {pool.submit(fetch_1m_klines_since, sym, ts): sym for sym, ts in since_by_symbol.items()}
+        for fut, sym in futs.items():
+            try:
+                df = fut.result()
+                if not df.empty:
+                    out[sym] = df
+            except Exception as exc:
+                logger.warning("1m batch error for %s: %s", sym, exc)
+    return out
 
 
 def fetch_universe_klines(

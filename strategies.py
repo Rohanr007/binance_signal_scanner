@@ -10,14 +10,7 @@ import pandas as pd
 
 from indicators import adx, atr, bollinger_bands, donchian_channel, ema, rsi, sma
 from regime import MarketRegime, MarketRegimeDetector, RegimeConfig
-
-
-def _timestamps_to_ns(ts_series: pd.Series) -> np.ndarray:
-    """Normalize UTC timestamps to int64 nanoseconds across pandas ms/ns dtypes."""
-    dt = pd.to_datetime(ts_series, utc=True)
-    if hasattr(dt.dt, "as_unit"):
-        return dt.dt.as_unit("ns").astype("int64").to_numpy()
-    return dt.astype("int64").to_numpy()
+from signal_core import timestamps_to_ns as _timestamps_to_ns
 
 
 def _align_htf_trend(df: pd.DataFrame, htf_df: pd.DataFrame | None, fast: int = 20, slow: int = 50) -> pd.Series:

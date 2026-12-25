@@ -1,9 +1,9 @@
-name: Twice-Weekly 5Y ML Retrain (Anti-Rot)
+name: Weekly 5Y Spot ML Retrain (Anti-Rot)
 
 on:
   schedule:
-    # Twice weekly: Sunday & Wednesday at 00:00 UTC (05:30 AM India time)
-    - cron: "0 0 * * 0,3"
+    # Weekly: Sunday at 00:00 UTC (05:30 AM India time)
+    - cron: "0 0 * * 0"
   workflow_dispatch:
     inputs:
       send_telegram:
@@ -51,43 +51,41 @@ jobs:
           python3 -m venv .venv-ml
           .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
 
-      - name: Restore 5-year Parquet Data Lake
+      - name: Restore 5-year Spot Parquet Data Lake
         id: lake-cache
         uses: actions/cache@v4
         with:
           path: data_lake
-          key: parquet-lake-v1-${{ github.run_id }}
+          key: parquet-spot-lake-v2-${{ github.run_id }}
           restore-keys: |
-            parquet-lake-v1-
+            parquet-spot-lake-v2-
 
       - name: Restore live signal ledger (for auto-rollback circuit breaker)
-        uses: actions/cache@v4
-        with:
-          path: signal_state.json
-          key: signal-state-ro-${{ github.run_id }}
-          restore-keys: |
-            signal-state-v2-
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null || echo "No durable ledger release yet."
 
-      - name: Restore backup data lake from GitHub Release if cache missed
+      - name: Restore backup Spot data lake from GitHub Release if cache missed
         if: steps.lake-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ ! -f data_lake/manifest.json ]; then
-            if gh release download ml-data-lake --pattern "data_lake.tar.gz" --clobber 2>/dev/null; then
+          if [ ! -f data_lake/spot_manifest.json ]; then
+            if gh release download ml-data-lake-spot --pattern "spot_data_lake.tar.gz" --clobber 2>/dev/null; then
               mkdir -p data_lake
-              tar -xzf data_lake.tar.gz -C data_lake
-              rm -f data_lake.tar.gz
-              echo "Restored data_lake from ml-data-lake release backup."
+              tar -xzf spot_data_lake.tar.gz -C data_lake
+              rm -f spot_data_lake.tar.gz
+              echo "Restored data_lake from ml-data-lake-spot release backup."
             else
-              echo "No release backup found; will perform full 5-year Binance Vision ingestion."
+              echo "No Spot release backup found; performing initial 5-year Binance Vision ingestion."
             fi
           fi
 
-      - name: Sync incremental Parquet data lake (Binance Vision)
-        run: .venv-ml/bin/python data_lake.py --years 5 --concurrency 32
+      - name: Sync incremental 5Y Spot Parquet lake (Binance Vision)
+        run: .venv-ml/bin/python data_lake.py --market spot --years 5 --timeframes 1h 4h --concurrency 32
 
-      - name: Run 5Y Purged Walk-Forward Training & Champion/Challenger Gate
+      - name: Run 5Y Purged Walk-Forward Training & Uncontaminated Holdout Gate
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -102,31 +100,31 @@ jobs:
           fi
           .venv-ml/bin/python train_ml.py $FLAGS
 
-      - name: Back up Parquet lake to rolling GitHub Release (ml-data-lake)
-        if: inputs.dry_run != 'true'
+      - name: Back up Spot Parquet lake to rolling GitHub Release (ml-data-lake-spot)
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -f data_lake/manifest.json ]; then
-            tar -czf data_lake.tar.gz -C data_lake .
-            if ! gh release view ml-data-lake >/dev/null 2>&1; then
-              gh release create ml-data-lake --title "5Y Futures Parquet Data Lake" --notes "Rolling compressed Binance Vision USDⓈ-M Futures Parquet lake (auto-updated twice weekly)."
+          if [ -f data_lake/spot_manifest.json ]; then
+            tar -czf spot_data_lake.tar.gz -C data_lake spot_klines funding spot_manifest.json
+            if ! gh release view ml-data-lake-spot >/dev/null 2>&1; then
+              gh release create ml-data-lake-spot --title "5Y Spot Parquet Data Lake" --notes "Rolling compressed Binance Vision Spot Parquet lake (1h/4h) and historical funding rates (auto-updated weekly)."
             fi
-            gh release upload ml-data-lake data_lake.tar.gz --clobber
-            rm -f data_lake.tar.gz
+            gh release upload ml-data-lake-spot spot_data_lake.tar.gz --clobber
+            rm -f spot_data_lake.tar.gz
           fi
 
-      - name: Commit promoted Champion artifacts (models/, ml_weights.json, best_config.json)
-        if: inputs.dry_run != 'true'
+      - name: Commit promoted Champion ML artifacts (never touches best_config.json)
+        if: ${{ !inputs.dry_run }}
         run: |
-          git add -A ml_weights.json best_config.json models/ 2>/dev/null || true
+          git add -A ml_weights.json models/ 2>/dev/null || true
           if git diff --cached --quiet; then
-            echo "Champion retained; no artifact changes to commit."
+            echo "Champion retained; no ML artifact changes to commit."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore(ml): twice-weekly 5Y Champion/Challenger update [skip ci]"
+          git commit -m "chore(ml): weekly 5Y Spot Champion/Challenger update [skip ci]"
           git push
 
       - name: Alert Telegram on failure
@@ -142,7 +140,7 @@ jobs:
             exit 0
           fi
           SAFE_WF=$(printf '%s' "$WF_NAME" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
-          MSG=$'🚨 <b>5Y ML RETRAIN FAILED</b>\nWorkflow: <code>'"${SAFE_WF}"$'</code>\n<a href="'"${RUN_URL}"$'">Open failed run logs</a>'
+          MSG=$'🚨 <b>WEEKLY 5Y ML RETRAIN FAILED</b>\nWorkflow: <code>'"${SAFE_WF}"$'</code>\n<a href="'"${RUN_URL}"$'">Open failed run logs</a>'
           curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "parse_mode=HTML" \

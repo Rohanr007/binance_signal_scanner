@@ -1,16 +1,46 @@
-# Binance Futures & Spot — AI/ML Confluence Signal Scanner (v4)
+# Binance Signal Scanner v5 (Spot-Parity Engine)
 
-Public, secret-free signal scanner triggered on the exact minute (`:00` / `:30` UTC) by the `binance-signal-cron` Cloudflare Worker into GitHub Actions.
-Uses only free public endpoints (`data.binance.vision`, `fapi.binance.com` / `data-api.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
+Public signal scanner triggered at `:00` and `:30` UTC by the `binance-signal-cron` Cloudflare Worker into GitHub Actions, with zero embedded credentials or private execution code.
+Consumes only public market-data endpoints (`data-api.binance.vision`, `data.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
 
-## Architecture
-- **30 verified pairs** active identically on Binance Spot, Binance USDⓈ-M Futures, and OKX Perpetuals (`config.SIGNAL_SYMBOLS`)
-- **Closed-candle integrity:** Evaluates strictly closed `30m`/`1h` candles confirmed by `4h` HTF and BTC `4h`/`1h` bias
-- **5-Year Native Futures MLOps Pipeline (`data_lake.py` / `train_ml.py` / `model_registry.py`):**
-  - Automated twice weekly (`ml_retrain.yml`, Sunday & Wednesday `00:00 UTC`) using an isolated `.venv-ml` cache (`requirements-ml.txt`: `pyarrow`, `lightgbm`, `xgboost-cpu`) and incremental `zstd`-compressed **Apache Parquet** storage (Actions Cache + rolling `ml-data-lake` GitHub Release backup)
-  - Trains regularized **`L2 LogReg + LightGBM + XGBoost`** on **36 strictly stationary features** (including `rsi_z`, `log_ret_6`, `atr_pct_norm`, `funding_level`, `funding_z` — zero raw prices) with 18-month exponential decay weights, 4-fold **Purged & Embargoed Walk-Forward CV**, ±20% parameter drift clamping, strict **Champion vs. Challenger gate** (+5% Sharpe/PF, Max DD ≤ +1% abs & hard cap, min trades, PSI drift), last-5 versioning (`models/vYYYYMMDD_HHMM/`), live drawdown auto-rollback, and HTML **Telegram Retraining Digest**
-  - Exports exact decision trees to portable **69 KB pure-NumPy JSON** (`ml_weights.json`) so the 30-minute live scanner runs in **`~0.49 ms`/call** with zero heavy ML deps
-  - Champion `v20261225_0401` (`30` pairs, `6,497,014` bars, `158,027` funding rows, `2021-12-01 → 2026-12-23`, net of `0.04%` taker / `0.02%` maker, `0.05%` slippage & exact 8h funding): untouched 1-year OOS (`5,788` `1h` HTF+BTC candidates) Baseline PF `0.99` / Sharpe `-0.17` → **Champion PF `1.35` / Sharpe `1.16` / WR `51.3%` / Max DD `19.9%` (`150` trades, PSI `0.017`/`0.051`)**
-- **Async Low-Latency Scan:** `asyncio` + `aiohttp` kline batching (`Semaphore(25)`) + cached ultra-light `.venv` (`requirements.txt` only)
-- **Quality & Anti-Spam:** Grades `C+` → `A+` (`C` removed); `Low Edge` allowed when live intel confirms; **48h per-ticker same-direction lock** with **flip-only invalidation** (`LONG ↔ SHORT`)
-- **Telegram UX:** HTML-escaped mobile cards with `1.5R / 2.5R / 3.5R` targets, regime label, `24h` volume, and 1-tap **Binance Futures** & **TradingView** inline URL buttons
+## Active Production Mode
+- **Validation Status:** Every alert is labeled **`VALIDATION PHASE (n/200 closed)`** until at least `200` closed live filled signals achieve net average `R > 0` at 95% one-sided confidence.
+- **Market Parity:** Live scans and historical training both use **Binance Spot** (`1h` signals, `4h` HTF & BTC bias, `1000`-bar single-call snapshot for full `EMA(200)` / `RSI_z(100)` convergence). `30m` entries are disabled until validated independently.
+- **Entry & Exit Plan (`signal_core.py`):**
+  - Resting **`-0.50 ATR` limit entry** (`1h` fill window; canceled as `UNFILLED` at `0.0R` if missed)
+  - Shared stop (`1.8x ATR` / structural) and target plan: `50%` @ `TP1 (1.5R)` (SL moves to breakeven on the **next** bar only), `50%` @ `TP2 (2.5R)`, `TP3 (3.5R ref)`, `48h` market-close expiry net of fees, slippage, and accrued `8h` funding
+- **Honest Live 1m Tracking:** Tracks `OPEN` ledger trades via `1m` Binance Spot candles (never skips the signal's first candle, skips bars before `filled_at` / `hit_tp1_at`, values expired/invalidated trades at market close net of costs). Stored durably via GitHub Actions Cache + rolling `signal-ledger` GitHub Release.
+- **Risk & Portfolio Controls:** `0.50%` risk per trade across all grades, `2.5%` max total open pre-TP1 risk, `1.5%` max same-direction correlated risk, `-3.0R` UTC daily loss stop, and `6.0%` drawdown throttle (`0.25%` risk).
+- **Live Funding Context:** Fetches real-time `8h` funding rate and rolling `90`-settlement z-score (Binance Futures when reachable, OKX perpetual reference fallback on US runners, with explicit source attribution on every card). Unproven whale/order-book/news feeds remain **informational only** (never veto technical signals).
+- **Schedule:** `:00` UTC evaluates newly closed `1h` bars (`<= 10m` freshness guard) and refreshes the `1m` ledger; `:30` UTC refreshes the `1m` ledger without firing late `1h` entries.
+
+## Weekly 5-Year Spot MLOps Pipeline (`ml_retrain.yml`)
+- Runs weekly (`0 0 * * 0`, Sunday `00:00 UTC`) using incremental `zstd`-compressed Apache Parquet archives (`data_lake/spot_klines/`, `data_lake/funding/`, backed up to rolling `ml-data-lake-spot` Release).
+- **Anti-contamination split:** `75%` DEV / `48h` embargo / `25%` untouched final holdout. Deployed Champion always uses its DEV-only evaluated weights (`eval_weights.json`), never refit on the holdout.
+- **Strict promotion gate:** Promotes only when Challenger beats Champion after fees, slippage, and `8h` funding on unseen holdout data (`+5%` Sharpe/PF without regression, portfolio DD `<= 12%` and `<= +1%` vs Champion, PSI drift & walk-forward stability guards). Falls back to **rules-only** (`ml_enabled: false`) whenever ML fails to beat rules alone.
+- **Rollback safety:** Retains last `5` versioned Champions under `models/vYYYYMMDD_HHMM/`, persists live drawdown rollbacks to git (`AUTO_ROLLBACK_PERSIST=1`), and never rolls back to pre-audit legacy models (`schema_version < 5`).
+
+## Verified 5-Year Uncontaminated Holdout Results (2021-12-01 → 2026-12-25)
+Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, realistic fees (`0.02%` maker limit / `0.04%` taker + `0.05%` slippage) and `8h` funding, `0.5%` risk + portfolio caps, and hostile no-same-bar-TP1 fills:
+
+| Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD |
+|---|---:|---:|---:|---|---:|---:|---:|
+| Pre-audit legacy `v20261225_0401` *(invalid, contaminated)* | 150 | 51.3% | +0.172R | — | 1.35 | 1.16 | 19.9% |
+| Market-open rules baseline (post-fix) | 1,512 | 42.3% | -0.045R | [-0.110, +0.019] | 0.93 | -1.04 | 29.4% |
+| Market-open binary ML ensemble (post-fix) | 472 | 44.9% | +0.006R | — | 1.01 | +0.08 | 13.7% |
+| **`-0.50 ATR` limit rules-only *(deployed v5)*** | **1,188** | **44.3%** | **+0.043R** | **[-0.030, +0.117]** | **1.075** | **+0.848** | **15.96%** |
+| `-0.50 ATR` limit binary ML ensemble (DEV-CV) | 249 | 43.4% | +0.023R | — | 1.04 | +0.22 | 10.4% |
+
+- By setup (deployed v5): `Trend Pullback` (`N=509`, `+0.060R`), `Volume Breakout` (`N=496`, `+0.038R`), `Liquidity Sweep` (`N=183`, `+0.013R`).
+- By direction (deployed v5): `LONG` (`N=488`, `41.8% WR`, `+0.012R`), `SHORT` (`N=700`, `46.0% WR`, `+0.065R`).
+- Because the 95% CI still crosses zero (`[-0.030, +0.117]`), live deployment remains strictly marked **`VALIDATION PHASE`**.
+
+## Reliability & Alerting
+- Telegram alerts fire on workflow failure (`if: failure()`), stale or degraded Spot candle coverage (`DATA DEGRADED`), and weekly model promotion/retention/rollback events.
+- Scan runs emit stage-by-stage timing logs (`close->start`, `fetch`, `1m`, `compute`, `intel`, `tg`, `close->tg`, API weight usage).
+
+## Rollback
+Baseline tag before this audit: `pre-audit-20261225-0530`.
+```bash
+git checkout pre-audit-20261225-0530
+```

@@ -1,13 +1,19 @@
-"""AI/ML Confluence Signal Engine v4 for Binance USDⓈ-M Futures & Spot.
+"""AI/ML Confluence Signal Engine v5 — Binance Spot Parity, 1m Tracking & Honest Risk.
 
-Features:
-- 30 verified pairs across Binance Spot, Binance USDⓈ-M Futures & OKX SWAP (30m/1h + 4h HTF/BTC)
-- Asyncio + aiohttp concurrent batch kline fetcher with X-MBX-USED-WEIGHT-1M monitoring
-- Closed-candle integrity guard (never evaluates forming candles)
-- Pure-NumPy 36-feature ML ensemble (L2 LogReg + LightGBM + XGBoost trees) + live intel
-- State-aware setup deduplication (no blanket 48h lockout; instant re-arm on TP/SL/flip/new ATR move)
-- Strict Conviction Gate (Champion eval_threshold, regime/HTF alignment, min R:R, vol confirmation)
-- Atomic state persistence, auto-rollback check & Telegram HTML cards with inline URL buttons
+Key guarantees:
+- Live and training use the exact same Binance Spot market data (`data-api.binance.vision`
+  single-call `limit=1000` snapshot == 41.7d of 1h / 166.7d of 4h for exact EMA/ADX/RSI parity)
+  with USDⓈ-M / OKX perpetual funding rate & 30d z-score passed live as model input.
+- `ACTIVE_TIMEFRAMES = ["1h"]` (`30m` disabled until validated separately). Freshness guard
+  blocks late `1h` entries (>10m past candle close); `:30` scans run 1m ledger tracking only.
+- One shared entry/filter/exit/cost engine (`signal_core.py`) across live, training, & research.
+- Live tracking fetches Spot `1m` candles for OPEN signals (never skips the first candle),
+  evaluates BE/TP2 strictly on bars after TP1, values expiry at market net of costs, and
+  archives any pre-v2 ledger once to start fresh.
+- Informational-only whale/orderbook/news context (no unproven score mutations or silent vetoes).
+- 0.5% risk per trade, daily loss stop (-3R), total/correlated open risk caps, DD throttling,
+  persistent CI auto-rollback, degraded/stale-data Telegram alerts, and `VALIDATION PHASE`
+  badge until >=200 live closed signals show net avg R > 0 at 95% confidence.
 """
 
 from __future__ import annotations
@@ -15,7 +21,6 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import os
 import random
 import sys
@@ -32,25 +37,14 @@ import requests
 from config import (
     BASE_DIR,
     MAINTENANCE_MARGIN_RATE,
-    PUBLIC_FAPI_URL,
+    PUBLIC_SPOT_API_URL,
     SIGNAL_SYMBOLS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
     TIMEFRAME_TO_MS,
 )
-from data_fetcher import WEIGHT_TRACKER, fetch_klines_batch
-from indicators import (
-    adx,
-    atr,
-    bollinger_bands,
-    donchian_channel,
-    ema,
-    kaufman_er,
-    rolling_vwap,
-    rsi,
-    sma,
-    taker_buy_delta,
-)
+from data_fetcher import WEIGHT_TRACKER, fetch_1m_klines_batch, fetch_klines_batch
+from indicators import ema
 from logger_setup import setup_logger
 from market_intel import (
     CoinDerivatives,
@@ -59,44 +53,77 @@ from market_intel import (
     _html_escape,
     analyze_derivative_warnings,
     analyze_headline_warnings,
-    compute_live_intel_adjustment,
     fetch_coin_derivatives,
+    fetch_funding_history_and_z,
     fetch_macro_intel,
     format_derivatives_block,
     format_macro_heartbeat,
 )
 from ml_ranker import MLMetaRanker, extract_feature_vector
 from model_registry import check_live_drawdown_rollback
+from signal_core import (
+    DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
+    DEFAULT_LIMIT_FILL_WINDOW_S,
+    DEFAULT_MAX_HOLD_BARS,
+    DEFAULT_RISK_PER_TRADE_PCT,
+    DEFAULT_STOP_ATR_MULT,
+    DEFAULT_TP1_R,
+    DEFAULT_TP1_WEIGHT,
+    DEFAULT_TP2_R,
+    DEFAULT_TP3_R,
+    ENTRY_MAKER_COST,
+    ENTRY_TAKER_COST,
+    EXPIRY_TAKER_COST,
+    MIN_BREAKOUT_SCORE,
+    MIN_PULLBACK_SCORE,
+    MIN_SR_ROOM_R_PULLBACK,
+    MIN_VOLUME_RATIO,
+    STOP_TAKER_COST,
+    TP_MAKER_COST,
+    PortfolioRiskConfig,
+    atomic_write_json,
+    check_portfolio_risk_gate,
+    compute_indicator_frame,
+    compute_market_exit_r,
+    evaluate_bar_signal,
+    evaluate_live_proof,
+    extract_closed_r_from_ledger,
+    replay_open_signal_bars,
+)
 
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
 STATE_FILE = BASE_DIR / "signal_state.json"
+LEDGER_SCHEMA_VERSION = 2
 IST = timezone(timedelta(hours=5, minutes=30))
 __all__ = ["SIGNAL_SYMBOLS", "ACTIVE_TIMEFRAMES", "TradeSignal", "scan_market_once"]
 
-# Empirically best timeframes (no 5m noise, no 4h slowness; 4h used as HTF confirmation)
-ACTIVE_TIMEFRAMES: list[str] = ["30m", "1h"]
+# 30m disabled until validated independently; 4h supplies HTF & BTC bias.
+ACTIVE_TIMEFRAMES: list[str] = ["1h"]
 HTF_MAP: dict[str, str] = {
     "15m": "1h",
     "30m": "4h",
     "1h": "4h",
     "4h": "1d",
 }
-# Compact single-request windows (~288-336 bars) minimize HTTP payload size & RTT
+FETCH_LIMIT_BARS: int = 1000  # 1000 x 1h = 41.7d, 1000 x 4h = 166.7d (single Spot API call)
 LOOKBACK_DAYS: dict[str, int] = {
-    "15m": 4,    # ~384 bars
-    "30m": 7,    # ~336 bars
-    "1h": 12,    # ~288 bars
-    "4h": 18,    # ~108 bars (>2x EMA50 warmup)
+    "15m": 11,
+    "30m": 21,
+    "1h": 42,
+    "4h": 170,
 }
 VALIDITY_MINUTES: dict[str, int] = {
-    "15m": 30,
-    "30m": 60,
-    "1h": 120,
-    "4h": 360,
+    "15m": 15,
+    "30m": 30,
+    "1h": 60,
+    "4h": 240,
 }
+MAX_ENTRY_DELAY_SECONDS: int = 600  # Reject late 1h entries (>10m after candle close)
+STALE_DATA_SECONDS: int = 2 * 3600  # Alert if BTC 1h/4h lags >2h behind UTC now
+DATA_ALERT_COOLDOWN_S: int = 2 * 3600
 
-# Base isolated leverage preference per asset (auto steps down 10x->5x->3x->2x by ATR risk)
+# Base isolated leverage preference per asset (steps down 10x->5x->3x->2x by ATR risk)
 ASSET_BASE_LEVERAGE: dict[str, int] = {
     "BTCUSDT": 10,
     "ETHUSDT": 10,
@@ -109,46 +136,49 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
     "4h": 3.5,
 }
 
-# Confluence, Risk, Fee, State-Aware Dedup & Conviction Gate Parameters
-ROUND_TRIP_FEE_RATE: float = 0.0008     # 0.04% taker x 2 sides = 0.08%
-MIN_PULLBACK_SCORE: int = 65            # Grades: C+(65-69), B(70-74), B+(75-79), A(80-89), A+(90-100)
-MIN_BREAKOUT_SCORE: int = 80            # Breakouts stay strict (A / A+ only)
+# Canonical costs, grades, risk & anti-burst controls
+ROUND_TRIP_FEE_RATE: float = ENTRY_TAKER_COST + STOP_TAKER_COST  # 0.18% (fees + slippage)
 GRADE_A_PLUS_SCORE: int = 90
 GRADE_A_SCORE: int = 80
 GRADE_B_PLUS_SCORE: int = 75
 GRADE_B_SCORE: int = 70
 GRADE_C_PLUS_SCORE: int = 65
 GRADE_RISK_PCT: dict[str, float] = {
-    "A+": 1.5,
-    "A": 1.5,
-    "B+": 1.0,
-    "B": 0.75,
+    "A+": 0.5,
+    "A": 0.5,
+    "B+": 0.5,
+    "B": 0.5,
     "C+": 0.5,
 }
-MAX_MARGIN_RISK_PCT: float = 10.0       # Max SL loss on isolated margin (enforced after lev step-down)
-TARGET_WALLET_RISK_PCT: float = 1.5     # Default A/A+ account risk per trade
-MAX_ALERTS_PER_SCAN: int = 5            # Anti-burst cap per 30m scan (highest conviction first)
-DEFAULT_MIN_ML_PROB: float = 0.455      # Fallback when Champion metadata lacks eval_threshold
-INTEL_ML_CUSHION: float = 0.02          # Max ML discount allowed ONLY for A/A+ w/ strong live intel
-MIN_VOLUME_RATIO: float = 0.85          # Reject dead/illiquid candles below 0.85x 20-bar avg volume
-MIN_SR_ROOM_R_PULLBACK: float = 0.90    # Reject Pullbacks/Sweeps slamming into brick-wall S/R < 0.9R
-NEW_SETUP_MIN_ATR_MOVE: float = 1.50    # Same-dir independent setup requires >= max(1.5*ATR, 1.5%) move
-NEW_SETUP_MIN_PCT_MOVE: float = 1.50    # Floor % displacement for independent same-direction setup
-NEW_SETUP_SCORE_JUMP: int = 10          # Or conviction upgrade +10 pts on a new bar
-TRAP_INTEL_VETO: float = -6.0           # Veto heavily opposed live intel unless ML clears eval_th + 0.05
+PORTFOLIO_RISK_CFG = PortfolioRiskConfig(
+    risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT,
+    max_total_open_risk_pct=0.025,
+    max_correlated_open_risk_pct=0.015,
+    daily_loss_stop_r=-3.0,
+    dd_throttle_pct=6.0,
+    dd_throttle_factor=0.5,
+)
+MAX_MARGIN_RISK_PCT: float = 10.0
+TARGET_WALLET_RISK_PCT: float = 0.5
+MAX_ALERTS_PER_SCAN: int = 5
+DEFAULT_MIN_ML_PROB: float = 0.50
+NEW_SETUP_MIN_ATR_MOVE: float = 1.50
+NEW_SETUP_MIN_PCT_MOVE: float = 1.50
+NEW_SETUP_SCORE_JUMP: int = 10
+DATA_SOURCE_LABEL: str = "Binance Spot (perp ref)"
 
 
 @dataclass
 class TradeSignal:
     symbol: str
     timeframe: str
-    setup_type: str      # "Trend Pullback", "Volume Breakout", or "Liquidity Sweep"
-    direction: str       # "LONG" or "SHORT"
-    grade: str           # "A+", "A", "B+", "B", "C+"
-    score: int           # 0..100 confluence score
+    setup_type: str
+    direction: str
+    grade: str
+    score: int
     bar_ts: str
-    htf_bias: str        # "BULL", "BEAR", "NEUTRAL"
-    btc_bias: str        # "BULL", "BEAR", "NEUTRAL"
+    htf_bias: str
+    btc_bias: str
     adx: float
     rsi: float
     atr_pct: float
@@ -179,6 +209,7 @@ class TradeSignal:
     ml_prob: float = 0.50
     ml_lr_prob: float | None = None
     ml_gbdt_prob: float | None = None
+    ml_active: bool = False
     expected_r: float = 0.0
     sweep_detected: bool = False
     rs_btc_24: float = 0.0
@@ -192,11 +223,15 @@ class TradeSignal:
     ai_thesis: str = ""
     vol_24h_usd: float | None = None
     regime_label: str = ""
-
-
-def _macd_histogram(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.Series:
-    m = ema(series, fast) - ema(series, slow)
-    return m - ema(m, signal)
+    funding_z: float = 0.0
+    funding_source: str = "none"
+    risk_pct: float = 0.5
+    validation_label: str = "VALIDATION PHASE"
+    proof_closed_n: int = 0
+    _raw_eval: dict[str, Any] | None = None
+    _utc_hour: int = 0
+    _htf_bias_int: int = 0
+    _btc_bias_int: int = 0
 
 
 def _price_decimals(price: float) -> int:
@@ -210,13 +245,16 @@ def _price_decimals(price: float) -> int:
 
 
 def _fmt_price(price: float, dec: int) -> str:
-    if price >= 1000:
-        return f"{price:,.{dec}f}"
-    return f"{price:.{dec}f}"
+    return f"{price:,.{dec}f}" if price >= 1000 else f"{price:.{dec}f}"
 
 
 def _ist_date_key(now_ts: float | None = None) -> str:
     dt = datetime.fromtimestamp(now_ts, tz=IST) if now_ts is not None else datetime.now(IST)
+    return dt.strftime("%Y-%m-%d")
+
+
+def _utc_date_key(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc) if ts is not None else datetime.now(timezone.utc)
     return dt.strftime("%Y-%m-%d")
 
 
@@ -234,7 +272,6 @@ def _active_session_label(now_utc: datetime | None = None) -> str:
 
 
 def _format_ist(bar_ts: str, timeframe: str | None = None) -> str:
-    """Format clean searchable date (DD Mon) without redundant clock time."""
     del bar_ts, timeframe
     return datetime.now(IST).strftime("%d %b").lstrip("0")
 
@@ -256,11 +293,7 @@ def compute_ema_bias(df: pd.DataFrame | None) -> int:
     e50 = ema(closed["close"], 50).iloc[-1]
     if pd.isna(e20) or pd.isna(e50):
         return 0
-    if e20 > e50:
-        return 1
-    if e20 < e50:
-        return -1
-    return 0
+    return 1 if e20 > e50 else (-1 if e20 < e50 else 0)
 
 
 def recommend_leverage(
@@ -270,7 +303,6 @@ def recommend_leverage(
     atr_pct: float,
     score: int,
 ) -> int:
-    """Suggest 5x or 10x isolated margin based on asset liquidity, volatility, and score."""
     base = ASSET_BASE_LEVERAGE.get(symbol.upper(), 5)
     if base <= 5:
         return 5
@@ -280,6 +312,81 @@ def recommend_leverage(
     return 5
 
 
+def _score_ml_from_eval(
+    raw: dict[str, Any],
+    *,
+    ml_model: MLMetaRanker | None,
+    utc_hour: int,
+    htf_bias_int: int,
+    btc_bias_int: int,
+    funding_rate_8h: float,
+    funding_z: float,
+) -> tuple[float, float | None, float | None, float, bool]:
+    if ml_model is None or not ml_model.loaded or ml_model.metadata.get("ml_enabled") is False:
+        return 0.50, None, None, 0.0, False
+    feat_vec = extract_feature_vector(
+        direction=raw["direction"],
+        close=raw["close"],
+        open_=raw["open"],
+        high=raw["high"],
+        low=raw["low"],
+        e20=raw["e20"],
+        e50=raw["e50"],
+        e200=raw["e200"],
+        adx_v=raw["adx"],
+        pdi=raw["pdi"],
+        mdi=raw["mdi"],
+        rsi_v=raw["rsi"],
+        rsi_prev3=raw["rsi_prev3"],
+        mh=raw["mh"],
+        mh_prev=raw["mh_prev"],
+        atr_v=raw["atr"],
+        atr_med=raw["atr_med"],
+        bb_width=raw["bb_bw"],
+        bb_width_avg=raw["bb_avg"],
+        vol_ratio=raw["vol_ratio"],
+        htf_bias=htf_bias_int,
+        btc_bias=btc_bias_int if raw["symbol"] != "BTCUSDT" else htf_bias_int,
+        stop_dist=raw["stop_dist"],
+        utc_hour=utc_hour,
+        sweep_flag=1.0 if raw["sweep_detected"] else 0.0,
+        setup_type=raw["setup_type"],
+        rs_btc_6=raw["rs_btc_6"],
+        rs_btc_24=raw["rs_btc_24"],
+        mkt_breadth=raw["mkt_breadth"],
+        vwap_val=raw["vwap"],
+        sr_room_r=raw["sr_room_r"],
+        taker_delta_1=raw["td1"],
+        taker_delta_5=raw["td5"],
+        efficiency_ratio=raw["er"],
+        adx_slope=raw["adx_slope"],
+        rsi_z=raw["rsi_z"],
+        log_ret_6=raw["log_r6"],
+        funding_rate_8h=funding_rate_8h,
+        funding_z=funding_z,
+    )
+    p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
+    fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
+    exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
+    return round(p_ens, 4), round(p_lr, 4), (round(p_gb, 4) if p_gb is not None else None), round(exp_r, 3), True
+
+
+def _resolve_closed_frame(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Strictly exclude the forming candle unless its close time already passed."""
+    tf_ms = TIMEFRAME_TO_MS.get(timeframe, 3_600_000)
+    last_ts = df["timestamp"].iloc[-1] if "timestamp" in df.columns else None
+    is_last_closed = False
+    if last_ts is not None and pd.notna(last_ts):
+        try:
+            open_ms = int(pd.Timestamp(last_ts).timestamp() * 1000)
+            now_ms = int(time.time() * 1000)
+            if 0 <= (now_ms - open_ms) < 4 * 3_600_000 and now_ms >= open_ms + tf_ms + 2000:
+                is_last_closed = True
+        except (ValueError, TypeError, OverflowError):
+            is_last_closed = False
+    return df if is_last_closed else df.iloc[:-1]
+
+
 def evaluate_symbol_timeframe(
     symbol: str,
     timeframe: str,
@@ -287,295 +394,75 @@ def evaluate_symbol_timeframe(
     htf_bias: int,
     btc_bias: int,
     funding_rate_pct: float | None = None,
+    funding_z: float = 0.0,
     min_pullback_score: int = MIN_PULLBACK_SCORE,
     min_breakout_score: int = MIN_BREAKOUT_SCORE,
     ml_model: MLMetaRanker | None = None,
     mkt_breadth: float = 0.5,
     btc_ret_6: float = 0.0,
     btc_ret_24: float = 0.0,
+    *,
+    max_entry_delay_s: int | None = None,
+    now_ts: float | None = None,
+    apply_live_filters: bool = False,
 ) -> TradeSignal | None:
-    """Score the latest CLOSED candle using Multi-Factor Quant + 31-feature ML Ensemble."""
+    """Score the latest CLOSED candle using canonical `signal_core.evaluate_bar_signal`."""
     if len(df) < 210:
         return None
-
-    # Strictly exclude forming candle: drop iloc[-1] unless its close time is already <= now
-    tf_ms = TIMEFRAME_TO_MS.get(timeframe, 1_800_000)
-    last_ts = df["timestamp"].iloc[-1] if "timestamp" in df.columns else None
-    is_last_closed = False
-    if last_ts is not None and pd.notna(last_ts):
+    closed = _resolve_closed_frame(df, timeframe)
+    if len(closed) < 205:
+        return None
+    tf_ms = TIMEFRAME_TO_MS.get(timeframe, 3_600_000)
+    bar_open_ts_obj = closed["timestamp"].iloc[-1]
+    if max_entry_delay_s is not None and pd.notna(bar_open_ts_obj):
         try:
-            open_ms = int(pd.Timestamp(last_ts).timestamp() * 1000)
-            now_ms = int(time.time() * 1000)
-            # Only treat iloc[-1] as closed for live recent candles (<4h old) when rollover lagged;
-            # historical/synthetic backtest frames always drop iloc[-1] as the simulated live bar.
-            if 0 <= (now_ms - open_ms) < 4 * 3_600_000 and now_ms >= open_ms + tf_ms + 2000:
-                is_last_closed = True
+            bar_close_ts = float(pd.Timestamp(bar_open_ts_obj).timestamp()) + (tf_ms / 1000.0)
+            ref_now = time.time() if now_ts is None else now_ts
+            delay_s = ref_now - bar_close_ts
+            if delay_s > max_entry_delay_s:
+                logger.debug("Skipped late %s %s bar (closed %.0fs ago > %ds)", symbol, timeframe, delay_s, max_entry_delay_s)
+                return None
         except (ValueError, TypeError, OverflowError):
-            is_last_closed = False
-    closed = df if is_last_closed else df.iloc[:-1]
-    live_price = float(df["close"].iloc[-1])
+            pass
 
-    close = closed["close"]
-    high = closed["high"]
-    low = closed["low"]
-    open_ = closed["open"]
-    vol = closed["volume"]
-
-    e20 = ema(close, 20)
-    e50 = ema(close, 50)
-    e200 = ema(close, 200)
-    adx_s, pdi_s, mdi_s = adx(closed, 14)
-    atr_s = atr(closed, 14)
-    atr_med_s = atr_s.rolling(80, min_periods=20).median()
-    rsi_s = rsi(close, 14)
-    mh_s = _macd_histogram(close)
-    _, _, _, bb_bw_s = bollinger_bands(close, 20, 2.0)
-    bb_bw_avg_s = bb_bw_s.rolling(40, min_periods=10).mean()
-    dc_u, dc_l, _ = donchian_channel(closed, 20)
-    vol_sma = sma(vol, 20).shift(1)
-    vwap_s = rolling_vwap(closed, 24)
-    er_s = kaufman_er(close, 14)
-    td_s = taker_buy_delta(closed)
-    td5_s = td_s.rolling(5, min_periods=1).mean()
-
+    ind = compute_indicator_frame(closed)
     i = len(closed) - 1
-    c = float(close.iloc[i])
-    o = float(open_.iloc[i])
-    h = float(high.iloc[i])
-    lo = float(low.iloc[i])
-    v = float(vol.iloc[i])
-    v_avg = float(vol_sma.iloc[i]) if pd.notna(vol_sma.iloc[i]) else 0.0
-    vol_ratio = (v / v_avg) if v_avg > 0 else 1.0
-
-    e20_v, e50_v, e200_v = float(e20.iloc[i]), float(e50.iloc[i]), float(e200.iloc[i])
-    adx_v, pdi_v, mdi_v = float(adx_s.iloc[i]), float(pdi_s.iloc[i]), float(mdi_s.iloc[i])
-    adx_prev3 = float(adx_s.iloc[max(0, i - 3)]) if pd.notna(adx_s.iloc[max(0, i - 3)]) else adx_v
-    atr_v, rsi_v = float(atr_s.iloc[i]), float(rsi_s.iloc[i])
-    atr_med_v = float(atr_med_s.iloc[i]) if pd.notna(atr_med_s.iloc[i]) else atr_v
-    rsi_prev3 = float(rsi_s.iloc[max(0, i - 3)])
-    bb_bw_v = float(bb_bw_s.iloc[i]) if pd.notna(bb_bw_s.iloc[i]) else 0.0
-    bb_bw_avg_v = float(bb_bw_avg_s.iloc[i]) if pd.notna(bb_bw_avg_s.iloc[i]) else bb_bw_v
-    mh_v, mh_prev = float(mh_s.iloc[i]), float(mh_s.iloc[i - 1])
-    dc_uv, dc_lv = float(dc_u.iloc[i]), float(dc_l.iloc[i])
-    vwap_v = float(vwap_s.iloc[i]) if pd.notna(vwap_s.iloc[i]) else c
-    er_v = float(er_s.iloc[i]) if pd.notna(er_s.iloc[i]) else 0.35
-    td1_v = float(td_s.iloc[i]) if pd.notna(td_s.iloc[i]) else 0.0
-    td5_v = float(td5_s.iloc[i]) if pd.notna(td5_s.iloc[i]) else 0.0
-
-    if any(pd.isna(x) for x in (e20_v, e50_v, e200_v, adx_v, atr_v, rsi_v, mh_v, mh_prev)) or atr_v <= 0:
+    live_price = float(df["close"].iloc[-1])
+    raw = evaluate_bar_signal(
+        ind=ind,
+        i=i,
+        symbol=symbol,
+        timeframe=timeframe,
+        htf_bias=htf_bias,
+        btc_bias=btc_bias,
+        mkt_breadth=mkt_breadth,
+        btc_r6=btc_ret_6,
+        btc_r24=btc_ret_24,
+        entry_price=live_price,
+        min_pullback_score=min_pullback_score,
+        min_breakout_score=min_breakout_score,
+        min_volume_ratio=MIN_VOLUME_RATIO,
+        min_sr_room_r=MIN_SR_ROOM_R_PULLBACK,
+        max_atr_pct=HIGH_VOL_ATR_PCT_CAP.get(timeframe, 1.9) * 1.4,
+        stop_atr_mult=DEFAULT_STOP_ATR_MULT,
+        tp1_r=DEFAULT_TP1_R,
+        tp2_r=DEFAULT_TP2_R,
+        tp3_r=DEFAULT_TP3_R,
+        use_structural_stop=True,
+        apply_live_filters=apply_live_filters,
+    )
+    if raw is None:
         return None
 
-    c_r6 = float((c - close.iloc[max(0, i - 6)]) / max(float(close.iloc[max(0, i - 6)]), 1e-12) * 100.0)
-    c_r24 = float((c - close.iloc[max(0, i - 24)]) / max(float(close.iloc[max(0, i - 24)]), 1e-12) * 100.0)
-    rs_btc_6 = (c_r6 - btc_ret_6) if symbol != "BTCUSDT" else 0.0
-    rs_btc_24 = (c_r24 - btc_ret_24) if symbol != "BTCUSDT" else 0.0
-
-    candle_range = max(h - lo, 1e-12)
-    body_ratio = abs(c - o) / candle_range
-    lower_wick = (min(o, c) - lo) / candle_range
-    upper_wick = (h - max(o, c)) / candle_range
-
-    # Structural swing high/low & 60-bar key S/R levels
-    swing_low = float(low.iloc[max(0, i - 10):i].min())
-    swing_high = float(high.iloc[max(0, i - 10):i].max())
-    res_60 = float(high.iloc[max(0, i - 60):i].max())
-    sup_60 = float(low.iloc[max(0, i - 60):i].min())
-    prior_low_15 = float(low.iloc[max(0, i - 20):max(1, i - 3)].min())
-    prior_high_15 = float(high.iloc[max(0, i - 20):max(1, i - 3)].max())
-    recent_low_4 = float(low.iloc[max(0, i - 3):i + 1].min())
-    recent_high_4 = float(high.iloc[max(0, i - 3):i + 1].max())
-    long_sweep = (recent_low_4 < prior_low_15) and (c > prior_low_15)
-    short_sweep = (recent_high_4 > prior_high_15) and (c < prior_high_15)
-
-    # Confluence score LONG (symmetric quant + flow + breadth + VWAP)
-    l_score = 0
-    if htf_bias > 0:
-        l_score += 20
-    if e20_v > e50_v and c > e20_v:
-        l_score += 15
-    elif e20_v > e50_v and c > e50_v:
-        l_score += 10
-    if c > e200_v:
-        l_score += 10
-    if adx_v >= 22 and pdi_v > mdi_v:
-        l_score += 15
-    elif adx_v >= 18 and pdi_v > mdi_v:
-        l_score += 8
-    if 48 <= rsi_v <= 68:
-        l_score += 10
-    elif 35 <= rsi_v < 48:
-        l_score += 5
-    if vol_ratio >= 1.4:
-        l_score += 15
-    elif vol_ratio >= 1.15:
-        l_score += 8
-    if mh_v > 0 and mh_v > mh_prev:
-        l_score += 10
-    elif mh_v > mh_prev:
-        l_score += 5
-    if c > o and body_ratio >= 0.45:
-        l_score += 5
-    if c > vwap_v:
-        l_score += 4
-    if td1_v >= 0.12:
-        l_score += 4
-    elif td1_v <= -0.18:
-        l_score -= 5
-    if symbol != "BTCUSDT" and mkt_breadth >= 0.65:
-        l_score += 4
-    elif symbol != "BTCUSDT" and mkt_breadth <= 0.30:
-        l_score -= 6
-    if symbol != "BTCUSDT" and btc_bias < 0:
-        l_score -= 25
-
-    # Confluence score SHORT (exact symmetric mirror!)
-    s_score = 0
-    if htf_bias < 0:
-        s_score += 20
-    if e20_v < e50_v and c < e20_v:
-        s_score += 15
-    elif e20_v < e50_v and c < e50_v:
-        s_score += 10
-    if c < e200_v:
-        s_score += 10
-    if adx_v >= 22 and mdi_v > pdi_v:
-        s_score += 15
-    elif adx_v >= 18 and mdi_v > pdi_v:
-        s_score += 8
-    if 32 <= rsi_v <= 52:
-        s_score += 10
-    elif 52 < rsi_v <= 65:
-        s_score += 5
-    if vol_ratio >= 1.4:
-        s_score += 15
-    elif vol_ratio >= 1.15:
-        s_score += 8
-    if mh_v < 0 and mh_v < mh_prev:
-        s_score += 10
-    elif mh_v < mh_prev:
-        s_score += 5
-    if c < o and body_ratio >= 0.45:
-        s_score += 5
-    if c < vwap_v:
-        s_score += 4
-    if td1_v <= -0.12:
-        s_score += 4
-    elif td1_v >= 0.18:
-        s_score -= 5
-    if symbol != "BTCUSDT" and mkt_breadth <= 0.35:
-        s_score += 4
-    elif symbol != "BTCUSDT" and mkt_breadth >= 0.70:
-        s_score -= 6
-    if symbol != "BTCUSDT" and btc_bias > 0:
-        s_score -= 25
-
-    # 3 OOS-proven symmetric setup families (Trend Pullback, Volume Breakout, Liquidity Sweep)
-    pb_long = (lo <= e20_v * 1.002) and (c > e20_v) and (c > o) and (e20_v > e50_v)
-    bo_long = pd.notna(dc_uv) and (c > dc_uv) and (vol_ratio >= 1.25) and (e20_v > e50_v)
-    sw_long = long_sweep and (c > o) and (lower_wick >= 0.35 or rsi_v < 48.0) and (td1_v >= -0.05)
-
-    pb_short = (h >= e20_v * 0.998) and (c < e20_v) and (c < o) and (e20_v < e50_v)
-    bo_short = pd.notna(dc_lv) and (c < dc_lv) and (vol_ratio >= 1.25) and (e20_v < e50_v)
-    sw_short = short_sweep and (c < o) and (upper_wick >= 0.35 or rsi_v > 52.0) and (td1_v <= 0.05)
-
-    # Give liquidity-sweep reclaim setups a fair structural bonus so SFPs can qualify cleanly
-    if sw_long and htf_bias >= 0:
-        l_score += 10
-    if sw_short and htf_bias <= 0:
-        s_score += 10
-
-    direction = ""
-    setup_type = ""
-    score = 0
-
-    if pb_long and l_score >= min_pullback_score and l_score >= s_score:
-        direction, setup_type, score = "LONG", "Trend Pullback", l_score
-    elif pb_short and s_score >= min_pullback_score and s_score > l_score:
-        direction, setup_type, score = "SHORT", "Trend Pullback", s_score
-    elif bo_long and l_score >= min_breakout_score and l_score >= s_score:
-        direction, setup_type, score = "LONG", "Volume Breakout", l_score
-    elif bo_short and s_score >= min_breakout_score and s_score > l_score:
-        direction, setup_type, score = "SHORT", "Volume Breakout", s_score
-    elif sw_long and l_score >= min_pullback_score and l_score >= s_score:
-        direction, setup_type, score = "LONG", "Liquidity Sweep", l_score
-    elif sw_short and s_score >= min_pullback_score and s_score > l_score:
-        direction, setup_type, score = "SHORT", "Liquidity Sweep", s_score
-    else:
-        return None
-
-    # Use live price if close to signal candle close; ATR-normalized chase guard (0.4%–1.5%)
-    entry = live_price
+    # ATR-normalized chase guard (0.4%–1.5% from closed signal bar close)
+    c = raw["close"]
     chase_pct = abs(live_price - c) / c * 100.0
-    atr_pct = (atr_v / entry) * 100.0
-    max_chase_pct = max(0.4, min(1.5, atr_pct * 0.75))
+    max_chase_pct = max(0.4, min(1.5, raw["atr_pct"] * 0.75))
     if chase_pct > max_chase_pct:
-        logger.info(
-            "Skipped %s %s %s: price already chased %.2f%% > %.2f%% ATR cap",
-            symbol, timeframe, direction, chase_pct, max_chase_pct,
-        )
+        logger.info("Skipped %s %s %s: chased %.2f%% > %.2f%% ATR cap", symbol, timeframe, raw["direction"], chase_pct, max_chase_pct)
         return None
 
-    atr_dist = atr_v * 1.8
-
-    if direction == "LONG":
-        struct_dist = max(entry - swing_low, 0.0) + atr_v * 0.3
-        stop_dist = min(max(entry * 0.005, min(struct_dist, atr_dist * 1.3)), entry * 0.04)
-        room_dist = res_60 - entry
-    else:
-        struct_dist = max(swing_high - entry, 0.0) + atr_v * 0.3
-        stop_dist = min(max(entry * 0.005, min(struct_dist, atr_dist * 1.3)), entry * 0.04)
-        room_dist = entry - sup_60
-
-    sr_room_r = max(0.0, room_dist / stop_dist) if stop_dist > 0 else 3.0
-    # Note tight opposing S/R ceiling/floor on Pullbacks (Breakouts naturally clear prior highs/lows)
-    notes: list[str] = []
-    if setup_type == "Trend Pullback" and sr_room_r < 1.1:
-        score -= 8
-        notes.append(f"Tight S/R room ({sr_room_r:.1f}R to 60-bar level)")
-
-    score = int(min(100, max(0, score)))
-    stop_pct = (stop_dist / entry) * 100.0
-    leverage = recommend_leverage(symbol, timeframe, adx_v, atr_pct, score)
-    margin_risk_pct = stop_pct * leverage
-
-    # Adaptive isolated leverage step-down (10x -> 5x -> 3x -> 2x) preserves A+ high-ATR setups safely
-    for lower_lev in (5, 3, 2):
-        if margin_risk_pct > MAX_MARGIN_RISK_PCT and leverage > lower_lev:
-            leverage = lower_lev
-            margin_risk_pct = stop_pct * leverage
-
-    if margin_risk_pct > MAX_MARGIN_RISK_PCT:
-        logger.info("Skipped %s %s %s: margin risk %.1f%% > %.1f%% (even at %dx)", symbol, timeframe, direction, margin_risk_pct, MAX_MARGIN_RISK_PCT, leverage)
-        return None
-
-    fee_margin_pct = ROUND_TRIP_FEE_RATE * 100.0 * leverage
-    liq_move = max(0.01, (1.0 / leverage) - MAINTENANCE_MARGIN_RATE)
-
-    if direction == "LONG":
-        sl = entry - stop_dist
-        tp1 = entry + stop_dist * 1.5
-        tp2 = entry + stop_dist * 2.5
-        tp3 = entry + stop_dist * 3.5
-        entry_low = entry - atr_v * 0.25
-        entry_high = entry + atr_v * 0.10
-        approx_liq = entry * (1.0 - liq_move)
-    else:
-        sl = entry + stop_dist
-        tp1 = entry - stop_dist * 1.5
-        tp2 = entry - stop_dist * 2.5
-        tp3 = entry - stop_dist * 3.5
-        entry_low = entry - atr_v * 0.10
-        entry_high = entry + atr_v * 0.25
-        approx_liq = entry * (1.0 + liq_move)
-
-    tp1_p = stop_pct * 1.5
-    tp2_p = stop_pct * 2.5
-    tp3_p = stop_pct * 3.5
-    tp1_net_m = max(0.0, tp1_p * leverage - fee_margin_pct)
-    tp2_net_m = max(0.0, tp2_p * leverage - fee_margin_pct)
-    tp3_net_m = max(0.0, tp3_p * leverage - fee_margin_pct)
-
-    bar_ts = str(closed["timestamp"].iloc[i])
+    score = int(raw["score"])
     if score >= GRADE_A_PLUS_SCORE:
         grade = "A+"
     elif score >= GRADE_A_SCORE:
@@ -589,124 +476,103 @@ def evaluate_symbol_timeframe(
     else:
         return None
 
-    target_risk = GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
-    total_risk_with_fee = margin_risk_pct + fee_margin_pct
-    suggested_wallet_margin_pct = min(35.0, max(3.0, (target_risk / total_risk_with_fee) * 100.0))
+    market_ref = raw["entry"]
+    d = raw["d_sign"]
+    atr_v = raw["atr"]
+    entry = market_ref - d * atr_v * DEFAULT_LIMIT_ENTRY_ATR_OFFSET
+    if entry <= 0:
+        return None
+    stop_dist = raw["stop_dist"]
+    stop_pct = (stop_dist / entry) * 100.0
+    leverage = recommend_leverage(symbol, timeframe, raw["adx"], raw["atr_pct"], score)
+    margin_risk_pct = stop_pct * leverage
+    for lower_lev in (5, 3, 2):
+        if margin_risk_pct > MAX_MARGIN_RISK_PCT and leverage > lower_lev:
+            leverage = lower_lev
+            margin_risk_pct = stop_pct * leverage
+    if margin_risk_pct > MAX_MARGIN_RISK_PCT:
+        logger.info("Skipped %s %s %s: margin risk %.1f%% > %.1f%% (at %dx)", symbol, timeframe, raw["direction"], margin_risk_pct, MAX_MARGIN_RISK_PCT, leverage)
+        return None
 
+    tp_fee_margin_pct = (ENTRY_MAKER_COST + TP_MAKER_COST) * 100.0 * leverage
+    sl_fee_margin_pct = (ENTRY_MAKER_COST + STOP_TAKER_COST) * 100.0 * leverage
+    liq_move = max(0.01, (1.0 / leverage) - MAINTENANCE_MARGIN_RATE)
+    sl_px = entry - stop_dist * d
+    tp1_px = entry + stop_dist * DEFAULT_TP1_R * d
+    tp2_px = entry + stop_dist * DEFAULT_TP2_R * d
+    tp3_px = entry + stop_dist * DEFAULT_TP3_R * d
+    if d == 1:
+        entry_low = entry - atr_v * 0.05
+        entry_high = entry + atr_v * 0.05
+        approx_liq = entry * (1.0 - liq_move)
+    else:
+        entry_low = entry - atr_v * 0.05
+        entry_high = entry + atr_v * 0.05
+        approx_liq = entry * (1.0 + liq_move)
+
+    tp1_p = stop_pct * DEFAULT_TP1_R
+    tp2_p = stop_pct * DEFAULT_TP2_R
+    tp3_p = stop_pct * DEFAULT_TP3_R
+    tp1_net_m = max(0.0, tp1_p * leverage - tp_fee_margin_pct)
+    tp2_net_m = max(0.0, tp2_p * leverage - tp_fee_margin_pct)
+    tp3_net_m = max(0.0, tp3_p * leverage - tp_fee_margin_pct)
+
+    target_risk = GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
+    total_risk_with_fee = margin_risk_pct + sl_fee_margin_pct
+    suggested_wallet_margin_pct = min(35.0, max(2.0, (target_risk / total_risk_with_fee) * 100.0))
+
+    notes = list(raw["notes"])
     if funding_rate_pct is not None:
-        if direction == "LONG" and funding_rate_pct > 0.05:
+        if raw["direction"] == "LONG" and funding_rate_pct > 0.05:
             notes.append(f"High positive funding ({funding_rate_pct:+.3f}%) — longs crowded")
-        elif direction == "SHORT" and funding_rate_pct < -0.05:
+        elif raw["direction"] == "SHORT" and funding_rate_pct < -0.05:
             notes.append(f"Negative funding ({funding_rate_pct:+.3f}%) — shorts crowded")
 
-    d_sign = 1.0 if direction == "LONG" else -1.0
-    vwap_z = (d_sign * (c - vwap_v) / atr_v) if atr_v > 0 else 0.0
-    sweep_detected = bool(long_sweep if direction == "LONG" else short_sweep)
-    ml_prob = 0.50
-    ml_lr_prob: float | None = None
-    ml_gbdt_prob: float | None = None
-    expected_r = 0.0
-    if ml_model is not None and ml_model.loaded:
-        try:
-            utc_hour = int(closed["timestamp"].iloc[i].hour)
-        except Exception:
-            utc_hour = datetime.now(timezone.utc).hour
-        rsi_win = rsi_s.iloc[max(0, i - 99):i + 1].dropna()
-        if len(rsi_win) >= 20:
-            rsi_std_v = float(rsi_win.std(ddof=0))
-            rsi_z_v = ((rsi_v - float(rsi_win.mean())) / rsi_std_v) if rsi_std_v > 1e-9 else 0.0
-        else:
-            rsi_z_v = 0.0
-        c_prev6 = float(close.iloc[max(0, i - 6)])
-        log_ret_6_v = math.log(c / c_prev6) if (c > 0 and c_prev6 > 0) else 0.0
-        funding_rate_8h_v = (float(funding_rate_pct) / 100.0) if funding_rate_pct is not None else 0.0
-        feat_vec = extract_feature_vector(
-            direction=direction,
-            close=c,
-            open_=o,
-            high=h,
-            low=lo,
-            e20=e20_v,
-            e50=e50_v,
-            e200=e200_v,
-            adx_v=adx_v,
-            pdi=pdi_v,
-            mdi=mdi_v,
-            rsi_v=rsi_v,
-            rsi_prev3=rsi_prev3,
-            mh=mh_v,
-            mh_prev=mh_prev,
-            atr_v=atr_v,
-            atr_med=atr_med_v,
-            bb_width=bb_bw_v,
-            bb_width_avg=bb_bw_avg_v,
-            vol_ratio=vol_ratio,
-            htf_bias=htf_bias,
-            btc_bias=btc_bias if symbol != "BTCUSDT" else htf_bias,
-            stop_dist=stop_dist,
-            utc_hour=utc_hour,
-            sweep_flag=1.0 if sweep_detected else 0.0,
-            setup_type=setup_type,
-            rs_btc_6=rs_btc_6,
-            rs_btc_24=rs_btc_24,
-            mkt_breadth=mkt_breadth,
-            vwap_val=vwap_v,
-            sr_room_r=sr_room_r,
-            taker_delta_1=td1_v,
-            taker_delta_5=td5_v,
-            efficiency_ratio=er_v,
-            adx_slope=adx_v - adx_prev3,
-            rsi_z=rsi_z_v,
-            log_ret_6=log_ret_6_v,
-            funding_rate_8h=funding_rate_8h_v,
-            funding_z=0.0,
-        )
-        p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
-        ml_prob = round(p_ens, 3)
-        ml_lr_prob = round(p_lr, 3)
-        ml_gbdt_prob = round(p_gb, 3) if p_gb is not None else None
-        fee_r = (entry * ROUND_TRIP_FEE_RATE) / stop_dist if stop_dist > 0 else 0.08
-        expected_r = round(ml_model.expected_value_r(ml_prob, fee_r=fee_r), 3)
+    try:
+        utc_hour = int(pd.Timestamp(bar_open_ts_obj).hour)
+    except Exception:
+        utc_hour = datetime.now(timezone.utc).hour
+    funding_rate_8h_v = (float(funding_rate_pct) / 100.0) if funding_rate_pct is not None else 0.0
+    ml_prob, ml_lr_prob, ml_gbdt_prob, expected_r, ml_active = _score_ml_from_eval(
+        raw,
+        ml_model=ml_model,
+        utc_hour=utc_hour,
+        htf_bias_int=htf_bias,
+        btc_bias_int=btc_bias,
+        funding_rate_8h=funding_rate_8h_v,
+        funding_z=funding_z,
+    )
 
-    # Zero-cost 24h quote volume & concise market regime label
     bars_24h = max(1, int(86_400_000 / tf_ms))
     vol_24h_usd: float | None = None
     if "quote_volume" in closed.columns and len(closed) >= bars_24h:
         qv = pd.to_numeric(closed["quote_volume"].iloc[-bars_24h:], errors="coerce").sum()
         if pd.notna(qv) and qv > 0:
             vol_24h_usd = float(qv)
-    if atr_med_v > 0 and (atr_v / atr_med_v) >= 2.0:
-        regime_label = "High Vol"
-    elif adx_v >= 24.0:
-        regime_label = "Trending"
-    elif adx_v <= 18.0 or er_v < 0.20:
-        regime_label = "Chop"
-    else:
-        regime_label = "Mixed"
 
     return TradeSignal(
         symbol=symbol,
         timeframe=timeframe,
-        setup_type=setup_type,
-        direction=direction,
+        setup_type=raw["setup_type"],
+        direction=raw["direction"],
         grade=grade,
         score=score,
-        bar_ts=bar_ts,
+        bar_ts=str(bar_open_ts_obj),
         htf_bias=_bias_label(htf_bias),
         btc_bias=_bias_label(btc_bias),
-        adx=round(adx_v, 1),
-        rsi=round(rsi_v, 1),
-        atr_pct=round(atr_pct, 2),
-        vol_ratio=round(vol_ratio, 2),
+        adx=round(raw["adx"], 1),
+        rsi=round(raw["rsi"], 1),
+        atr_pct=round(raw["atr_pct"], 2),
+        vol_ratio=round(raw["vol_ratio"], 2),
         funding_rate_pct=funding_rate_pct,
         leverage=leverage,
         entry=entry,
         entry_low=entry_low,
         entry_high=entry_high,
-        stop_loss=sl,
-        tp1=tp1,
-        tp2=tp2,
-        tp3=tp3,
+        stop_loss=sl_px,
+        tp1=tp1_px,
+        tp2=tp2_px,
+        tp3=tp3_px,
         stop_pct=round(stop_pct, 2),
         margin_risk_pct=round(margin_risk_pct, 1),
         tp1_price_pct=round(tp1_p, 2),
@@ -722,45 +588,35 @@ def evaluate_symbol_timeframe(
         ml_prob=ml_prob,
         ml_lr_prob=ml_lr_prob,
         ml_gbdt_prob=ml_gbdt_prob,
+        ml_active=ml_active,
         expected_r=expected_r,
-        sweep_detected=sweep_detected,
-        rs_btc_24=round(rs_btc_24, 2),
-        sr_room_r=round(sr_room_r, 1),
-        vwap_z=round(vwap_z, 2),
-        efficiency_ratio=round(er_v, 2),
+        sweep_detected=raw["sweep_detected"],
+        rs_btc_24=round(raw["rs_btc_24"], 2),
+        sr_room_r=round(raw["sr_room_r"], 1),
+        vwap_z=round(raw["vwap_z"], 2),
+        efficiency_ratio=round(raw["er"], 2),
         mkt_breadth=round(mkt_breadth, 2),
-        taker_delta_1=round(td1_v, 2),
+        taker_delta_1=round(raw["td1"], 2),
         vol_24h_usd=vol_24h_usd,
-        regime_label=regime_label,
+        regime_label=raw["regime_label"],
+        funding_z=round(funding_z, 3),
+        risk_pct=target_risk,
+        _raw_eval=raw,
+        _utc_hour=utc_hour,
+        _htf_bias_int=htf_bias,
+        _btc_bias_int=btc_bias,
     )
 
 
 def _build_dynamic_plan(s: TradeSignal) -> str:
-    """Return a concise, context-aware execution tip tailored to this specific setup."""
     joined_notes = " ".join(s.notes).lower()
     if "risk headline" in joined_notes:
-        return "Event risk in news — sit out or cut size in half"
-    if "invalidates prior" in joined_notes:
-        return "Close prior order first, then enter this setup"
-    if "bearish headline" in joined_notes or "bullish headline" in joined_notes:
-        return "News conflicts w/ setup — wait for confirmation"
+        return "Event risk headline — verify manually before entry"
+    if "invalidates prior" in joined_notes or "replaces prior" in joined_notes:
+        return "Close prior order first · 50% @ TP1 (SL→BE next bar), 50% @ TP2"
     if "crowded" in joined_notes:
-        return "Crowded side — scale lightly, book 60% @ TP1 &amp; tighten SL"
-    if "short covering" in joined_notes or "long flush" in joined_notes:
-        return "Squeeze flow — lock 60% @ TP1, avoid holding past TP2"
-    if s.sweep_detected:
-        return "Liquidity sweep — limit near mid-zone, SL → entry @ TP1"
-    if (s.direction == "LONG" and s.htf_bias == "BEAR") or (s.direction == "SHORT" and s.htf_bias == "BULL"):
-        return "Counter-4H setup — book 60% @ TP1 &amp; move SL to entry"
-    if s.grade == "C+" or s.ml_prob < 0.43:
-        return "Lower conviction — scalp 70% @ TP1, exit if momentum stalls"
-    if s.vol_ratio < 0.8:
-        return "Light volume — wait for limit fill, take 60% @ TP1"
-    if s.grade in ("A", "A+") and s.ml_prob >= 0.51 and s.adx >= 24:
-        return "Strong A+ trend — book 40% @ TP1, trail runner to TP3"
-    if s.ml_prob >= 0.49:
-        return "High-prob setup — book 50% @ TP1, let rest target TP2/TP3"
-    return "Limit inside zone — book 50% @ TP1, trail rest to TP2"
+        return "Crowded funding · 50% @ TP1 (SL→BE next bar), 50% @ TP2"
+    return "Exit plan: 50% @ TP1 (1.5R, SL→BE next bar) · 50% @ TP2 (2.5R) · 48h exp"
 
 
 def _format_validity(mins: int) -> str:
@@ -769,19 +625,13 @@ def _format_validity(mins: int) -> str:
     return f"{mins}m"
 
 
-def _ml_edge_badge(prob: float) -> str:
-    # Calibrated to 3-fold CV + untouched OOS ensemble curve (PF 1.81 @ >=50%, 1.35 @ >=48%)
-    if prob >= 0.52:
-        return "🔥 High Edge"
-    if prob >= 0.49:
-        return "✅ Edge"
-    if prob >= 0.45:
-        return "⚖️ Mixed"
-    return "⚠️ Low Edge"
+def _ml_status_badge(s: TradeSignal) -> str:
+    if not s.ml_active:
+        return "Rules-only (ML off)"
+    return f"<code>{s.ml_prob * 100:.1f}%</code> (<code>{s.expected_r:+.2f}R</code>)"
 
 
 def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
-    """Build 1-tap Telegram inline URL buttons for Binance Futures & TradingView perp chart."""
     sym = symbol.upper().replace("/", "").replace(":USDT", "")
     return {
         "inline_keyboard": [
@@ -794,24 +644,27 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
 
 
 def format_signal_card(s: TradeSignal) -> str:
-    """Render a crisp, zero-wrap, tap-to-copy iPhone Telegram trade card."""
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
-    if s.direction == "LONG":
-        spot_badge = "Spot (small)" if s.grade == "C+" else "Spot ✅"
-    else:
-        spot_badge = "Futures Only"
+    spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
     date_str = _format_ist(s.bar_ts, s.timeframe)
     session_str = _active_session_label()
-    footer_line = f"📅 {date_str} · {session_str}"
     warn_block = ("\n⚠️ " + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
     else:
         fund_str = f"{s.funding_rate_pct:+.3f}%" if s.funding_rate_pct is not None else "N/A"
-        intel_section = f"💸 Fund <code>{fund_str}</code>"
+        intel_section = f"💸 Fund <code>{fund_str}</code> (z <code>{s.funding_z:+.2f}</code>)"
 
-    grade_risk = GRADE_RISK_PCT.get(s.grade, TARGET_WALLET_RISK_PCT)
+    regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
+    sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
+    ml_line = f"🤖 <b>ML</b> {_ml_status_badge(s)}{sweep_tag}\n"
+    thesis_line = f"🧠 {_html_escape(s.ai_thesis)}\n" if s.ai_thesis else ""
+    skip_pct = max(0.4, min(1.5, round(s.atr_pct * 0.75, 1)))
+    valid_str = _format_validity(s.validity_mins)
+    plan_line = _build_dynamic_plan(s)
+    v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
+    val_badge = f"⚠️ <b>{_html_escape(s.validation_label)}</b> ({s.proof_closed_n}/200 closed)" if s.validation_label != "PROVEN" else f"✅ <b>PROVEN</b> ({s.proof_closed_n} closed)"
     if s.grade == "C+":
         grade_note = " · Micro"
     elif s.grade in ("B", "B+"):
@@ -819,41 +672,29 @@ def format_signal_card(s: TradeSignal) -> str:
     else:
         grade_note = ""
 
-    regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
-    sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
-    ml_badge = _ml_edge_badge(s.ml_prob)
-    ml_line = (
-        f"🤖 <b>ML</b> <code>{s.ml_prob * 100:.1f}%</code> "
-        f"(<code>{s.expected_r:+.2f}R</code>) · {ml_badge}{sweep_tag}\n"
-    )
-    thesis_line = f"🧠 {_html_escape(s.ai_thesis)}\n" if s.ai_thesis else ""
-    skip_pct = max(0.4, min(1.5, round(s.atr_pct * 0.75, 1)))
-    valid_str = _format_validity(s.validity_mins)
-    plan_line = _build_dynamic_plan(s)
-    v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
-
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}]\n"
         f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
+        f"{val_badge} · {DATA_SOURCE_LABEL}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>ENTRY</b>  <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
-        f"    Now: <code>{_fmt_price(s.entry, dec)}</code>\n"
+        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-0.50 ATR pullback)\n"
+        f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
         f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
         f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  (1.5R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
         f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  (2.5R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (3.5R | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (3.5R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
         f"{thesis_line}"
-        f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({grade_risk:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
+        f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({s.risk_pct:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 4H <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
         f"{warn_block}\n\n"
         f"💡 {plan_line}\n"
-        f"⏳ Valid {valid_str} · Skip if &gt;{skip_pct:.1f}% away\n"
-        f"{footer_line}"
+        f"⏳ Limit valid {valid_str} · Cancel if unfilled · No chase &gt;{skip_pct:.1f}%\n"
+        f"📅 {date_str} · {session_str}"
     )
 
 
@@ -871,16 +712,36 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
     if len(state) > 300:
         meta_keys = {k: v for k, v in state.items() if k.startswith("__")}
         other_items = [(k, v) for k, v in state.items() if not k.startswith("__")]
-        # Keep most recently sent ticker cooldown records and ALWAYS preserve __ledger__
         other_items.sort(
             key=lambda kv: float(kv[1].get("sent_at", 0.0)) if isinstance(kv[1], dict) else 0.0
         )
         kept = dict(other_items[-max(1, 300 - len(meta_keys)):])
         kept.update(meta_keys)
         state = kept
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp_path, path)
+    atomic_write_json(path, state)
+
+
+def archive_legacy_ledger_if_needed(state: dict[str, Any], now_ts: float) -> bool:
+    """Archive pre-v2 ledger once and start fresh with honest 1m tracking."""
+    if int(state.get("__ledger_version__", 0) or 0) >= LEDGER_SCHEMA_VERSION:
+        return False
+    old_ledger = state.get("__ledger__")
+    if isinstance(old_ledger, list) and old_ledger:
+        archive = state.get("__ledger_archive__")
+        if not isinstance(archive, list):
+            archive = []
+        archive.append(
+            {
+                "archived_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
+                "reason": "Upgrade to v2 honest 1m tracking (archived pre-fix ledger)",
+                "count": len(old_ledger),
+                "records": old_ledger,
+            }
+        )
+        state["__ledger_archive__"] = archive[-3:]
+    state["__ledger__"] = []
+    state["__ledger_version__"] = LEDGER_SCHEMA_VERSION
+    return True
 
 
 _TG_SESSION: requests.Session | None = None
@@ -943,11 +804,31 @@ def send_telegram_alert(
     return False
 
 
-def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int, int]:
-    """Return (active_by_symbol, active_risk_count, total_open_count).
+def _send_data_degraded_alert(
+    state: dict[str, Any],
+    token: str,
+    chat_id: str,
+    reasons: list[str],
+    now_ts: float,
+    send_telegram: bool,
+) -> None:
+    if not reasons:
+        return
+    last_alert = float(state.get("__last_data_alert_at__", 0.0) or 0.0)
+    if (now_ts - last_alert) < DATA_ALERT_COOLDOWN_S:
+        return
+    msg = (
+        "⚠️ <b>DATA DEGRADED — SIGNAL SCANNER</b>\n"
+        + "\n".join(f"• {_html_escape(r)}" for r in reasons[:5])
+        + f"\nSource: <code>{DATA_SOURCE_LABEL}</code>"
+    )
+    logger.warning("DATA DEGRADED: %s", "; ".join(reasons))
+    if send_telegram and token and chat_id:
+        if send_telegram_alert(token, chat_id, msg):
+            state["__last_data_alert_at__"] = now_ts
 
-    active_by_symbol maps UPPER ticker -> latest OPEN ledger record with hit_tp1 == False.
-    """
+
+def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int, int]:
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return {}, 0, 0
@@ -968,9 +849,32 @@ def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, A
 
 
 def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
-    """Return (locked_symbols_awaiting_tp1_or_sl, active_risk_count, total_open_count)."""
     active_map, active_risk, total_open = _get_live_position_map(state)
     return set(active_map.keys()), active_risk, total_open
+
+
+def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, float]:
+    """Return (utc_day_realized_r, current_drawdown_pct_at_0.5pct_risk)."""
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        return 0.0, 0.0
+    today = _utc_date_key(now_ts)
+    daily_r = 0.0
+    eq = 1.0
+    peak = 1.0
+    risk_frac = PORTFOLIO_RISK_CFG.risk_per_trade_pct
+    for rec in ledger:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status", "OPEN") in ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"):
+            r_val = float(rec.get("r", 0.0) or 0.0)
+            eq = max(0.01, eq * (1.0 + r_val * risk_frac))
+            peak = max(peak, eq)
+            res_ts = float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0)
+            if _utc_date_key(res_ts) == today:
+                daily_r += r_val
+    dd_pct = ((peak - eq) / peak) * 100.0 if peak > 0 else 0.0
+    return round(daily_r, 3), round(dd_pct, 2)
 
 
 def _active_override_reason(
@@ -980,23 +884,13 @@ def _active_override_reason(
     *,
     min_ml_prob: float = DEFAULT_MIN_ML_PROB,
 ) -> str | None:
-    """State-aware override for an active pre-TP1 setup.
-
-    Unlocks immediately when:
-      1. Direction/structure flips (LONG <-> SHORT), OR
-      2. A genuinely new bar forms after significant ATR-normalized price displacement
-         (>= max(1.5 * ATR, 1.5%)) with high conviction (A/A+, +10 score jump, or new
-         setup family clearing the Champion ML threshold).
-    """
     del state
     prev_dir = str(prev_rec.get("dir", "")).upper()
     if prev_dir and prev_dir != sig.direction:
         return f"Flips {prev_dir}→{sig.direction}"
-
     prev_bar = str(prev_rec.get("bar_ts", ""))
     if prev_bar and prev_bar == sig.bar_ts:
         return None
-
     prev_entry = float(prev_rec.get("entry", 0.0) or 0.0)
     prev_score = int(prev_rec.get("score", 0) or 0)
     prev_setup = str(prev_rec.get("setup", "") or "")
@@ -1011,7 +905,7 @@ def _active_override_reason(
             high_conv = (
                 sig.score >= GRADE_A_SCORE
                 or sig.score >= prev_score + NEW_SETUP_SCORE_JUMP
-                or (prev_setup and sig.setup_type != prev_setup and sig.ml_prob >= min_ml_prob)
+                or (prev_setup and sig.setup_type != prev_setup and (not sig.ml_active or sig.ml_prob >= min_ml_prob))
             )
             if high_conv:
                 return f"New independent setup ({move_pct:.1f}% move, {sig.setup_type} {sig.grade})"
@@ -1025,7 +919,6 @@ def _invalidate_open_positions(
     exit_price: float,
     now_ts: float,
 ) -> int:
-    """Mark active pre-TP1 positions for symbol as INVALIDATED with honest mark-to-market R."""
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return 0
@@ -1039,18 +932,38 @@ def _invalidate_open_positions(
             and not rec.get("hit_tp1", False)
             and str(rec.get("sym", "")).upper() == sym_u
         ):
+            if rec.get("limit_entry", False) and not rec.get("filled", False):
+                rec["status"] = "UNFILLED"
+                rec["invalidated_reason"] = reason
+                rec["r"] = 0.0
+                rec["resolved_at"] = now_ts
+                count += 1
+                continue
             entry = float(rec.get("entry", 0.0))
             sl = float(rec.get("sl", 0.0))
             risk = abs(entry - sl)
-            r_val = 0.0
-            if exit_price > 0 and risk > 0:
-                d = 1.0 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1.0
-                raw_r = d * (exit_price - entry) / risk
-                fee_r = (ROUND_TRIP_FEE_RATE * entry) / risk
-                r_val = round(max(-1.08, raw_r - fee_r), 2)
+            d = 1 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1
+            sent_ts = float(rec.get("sent_at", now_ts) or now_ts)
+            rate_8h = float(rec.get("funding_rate_8h", 0.0) or 0.0)
+            n_settle = max(0, int(now_ts // 28_800) - int(sent_ts // 28_800)) if now_ts > sent_ts else 0
+            eff_entry_cost = ENTRY_MAKER_COST if rec.get("limit_entry", False) else ENTRY_TAKER_COST
+            r_val = round(
+                compute_market_exit_r(
+                    entry=entry,
+                    exit_price=exit_price if exit_price > 0 else entry,
+                    stop_dist=risk,
+                    d_sign=d,
+                    entry_cost_rate=eff_entry_cost,
+                    exit_cost_rate=EXPIRY_TAKER_COST,
+                    funding_sum=n_settle * rate_8h,
+                    hit_tp1=False,
+                ),
+                3,
+            ) if (entry > 0 and risk > 0) else 0.0
             rec["status"] = "INVALIDATED"
             rec["invalidated_reason"] = reason
             rec["r"] = r_val
+            rec["exit_price"] = round(float(exit_price), 6) if exit_price > 0 else entry
             rec["resolved_at"] = now_ts
             count += 1
     return count
@@ -1063,21 +976,9 @@ def _is_on_cooldown(
     direction: str,
     timeframe: str,
     now_ts: float,
-    *,
-    entry_price: float | None = None,
-    score: int | None = None,
-    setup_type: str | None = None,
-    atr_pct: float | None = None,
+    **_kwargs: Any,
 ) -> bool:
-    """State-aware duplicate suppression (NO blanket 48h ticker lockout).
-
-    Blocks ONLY:
-      - Exact same (bar_ts, direction) candle that was already dispatched.
-    Once a previous setup hit TP1/TP2/SL/EXPIRED/INVALIDATED, flipped direction,
-    or formed a genuinely new candle with meaningful displacement/upgrade, fresh
-    high-conviction alerts fire immediately.
-    """
-    del timeframe, now_ts, entry_price, score, setup_type, atr_pct
+    del timeframe, now_ts
     entry = state.get(key)
     if not entry:
         return False
@@ -1091,8 +992,8 @@ def _is_on_cooldown(
     return entry.get("bar_ts") == bar_ts and prev_dir == direction
 
 
-def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 50) -> list[dict[str, Any]]:
-    """Always keep ALL OPEN positions plus the most recent resolved history (preserving order)."""
+def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 250) -> list[dict[str, Any]]:
+    """Keep ALL OPEN trades plus last 250 resolved (>=200 needed for 95% live proof)."""
     closed_indices = [i for i, r in enumerate(ledger) if isinstance(r, dict) and r.get("status", "OPEN") != "OPEN"]
     keep_closed = set(closed_indices[-max_resolved:])
     return [
@@ -1105,105 +1006,37 @@ def _update_live_ledger(
     state: dict[str, Any],
     data_cache: dict[tuple[str, str], pd.DataFrame],
     now_ts: float,
+    *,
+    bars_1m_by_symbol: dict[str, pd.DataFrame] | None = None,
 ) -> str:
-    """Resolve OPEN signals using vectorized NumPy arrays from data_cache (0ms network cost)."""
+    """Resolve OPEN signals honestly using 1m candles (fallback to TF bars if 1m absent)."""
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return ""
-    wins = losses = invalidated = 0
+    wins = losses = invalidated = expired = 0
     total_r = 0.0
     for rec in ledger:
         if not isinstance(rec, dict):
             continue
-        status = rec.get("status", "OPEN")
-        if status == "OPEN":
-            sym = rec.get("sym", "")
-            tf = rec.get("tf", "30m")
-            df = data_cache.get((sym, tf))
-            if df is None:
-                df = data_cache.get((sym, "30m"))
-            sent_ts = float(rec.get("sent_at", 0))
-            if df is not None and not df.empty:
-                sent_dt = pd.Timestamp(sent_ts, unit="s", tz="UTC")
-                sub = df.loc[df["timestamp"] >= sent_dt]
-                d = 1 if rec.get("dir") == "LONG" else -1
-                entry = float(rec.get("entry", 0.0))
-                sl = float(rec.get("sl", 0.0))
-                tp1 = float(rec.get("tp1", 0.0))
-                tp2 = float(rec.get("tp2", 0.0))
-                hit_tp1 = bool(rec.get("hit_tp1", False))
-
-                if not sub.empty:
-                    highs = sub["high"].to_numpy(dtype=float)
-                    lows = sub["low"].to_numpy(dtype=float)
-                    for idx_b in range(len(highs)):
-                        hi, lo = highs[idx_b], lows[idx_b]
-                        if d == 1:
-                            if lo <= (entry if hit_tp1 else sl):
-                                rec["status"] = "WIN1" if hit_tp1 else "LOSS"
-                                rec["r"] = 0.67 if hit_tp1 else -1.08
-                                rec["resolved_at"] = now_ts
-                                break
-                            if not hit_tp1 and hi >= tp1:
-                                hit_tp1 = True
-                                rec["hit_tp1"] = True
-                                rec["hit_tp1_at"] = now_ts
-                            if hi >= tp2:
-                                rec["status"] = "WIN2"
-                                rec["r"] = 1.92
-                                rec["resolved_at"] = now_ts
-                                break
-                        else:
-                            if hi >= (entry if hit_tp1 else sl):
-                                rec["status"] = "WIN1" if hit_tp1 else "LOSS"
-                                rec["r"] = 0.67 if hit_tp1 else -1.08
-                                rec["resolved_at"] = now_ts
-                                break
-                            if not hit_tp1 and lo <= tp1:
-                                hit_tp1 = True
-                                rec["hit_tp1"] = True
-                                rec["hit_tp1_at"] = now_ts
-                            if lo <= tp2:
-                                rec["status"] = "WIN2"
-                                rec["r"] = 1.92
-                                rec["resolved_at"] = now_ts
-                                break
-                else:
-                    # Inspect live forming candle close (no pre-entry wick lookahead)
-                    live_px = float(df["close"].iloc[-1])
-                    if d == 1:
-                        if live_px <= (entry if hit_tp1 else sl):
-                            rec["status"] = "WIN1" if hit_tp1 else "LOSS"
-                            rec["r"] = 0.67 if hit_tp1 else -1.08
-                            rec["resolved_at"] = now_ts
-                        elif not hit_tp1 and live_px >= tp1:
-                            rec["hit_tp1"] = True
-                            rec["hit_tp1_at"] = now_ts
-                        elif hit_tp1 and live_px >= tp2:
-                            rec["status"] = "WIN2"
-                            rec["r"] = 1.92
-                            rec["resolved_at"] = now_ts
-                    else:
-                        if live_px >= (entry if hit_tp1 else sl):
-                            rec["status"] = "WIN1" if hit_tp1 else "LOSS"
-                            rec["r"] = 0.67 if hit_tp1 else -1.08
-                            rec["resolved_at"] = now_ts
-                        elif not hit_tp1 and live_px <= tp1:
-                            rec["hit_tp1"] = True
-                            rec["hit_tp1_at"] = now_ts
-                        elif hit_tp1 and live_px <= tp2:
-                            rec["status"] = "WIN2"
-                            rec["r"] = 1.92
-                            rec["resolved_at"] = now_ts
-
-            if rec.get("status", "OPEN") == "OPEN" and (now_ts - sent_ts) > 48 * 3600:
-                if rec.get("hit_tp1"):
-                    rec["status"] = "WIN1"
-                    rec["r"] = 0.67
-                else:
-                    rec["status"] = "EXPIRED"
-                    rec["r"] = 0.0
-                rec["resolved_at"] = now_ts
+        if rec.get("status", "OPEN") == "OPEN":
+            sym = str(rec.get("sym", "")).upper()
+            tf = str(rec.get("tf", "1h"))
+            bars_df = None
+            if bars_1m_by_symbol and sym in bars_1m_by_symbol:
+                bars_df = bars_1m_by_symbol[sym]
+            else:
+                bars_df = data_cache.get((sym, tf))
+                if bars_df is None:
+                    bars_df = data_cache.get((sym, "1h"))
+            replay_open_signal_bars(
+                rec,
+                bars_df,
+                now_ts,
+                expiry_seconds=DEFAULT_MAX_HOLD_BARS * 3600,
+                tp1_r=DEFAULT_TP1_R,
+                tp2_r=DEFAULT_TP2_R,
+                tp1_weight=DEFAULT_TP1_WEIGHT,
+            )
 
         st = rec.get("status", "OPEN")
         if st in ("WIN1", "WIN2"):
@@ -1211,16 +1044,20 @@ def _update_live_ledger(
             total_r += float(rec.get("r", 0.0))
         elif st == "LOSS":
             losses += 1
-            total_r += float(rec.get("r", -1.08))
+            total_r += float(rec.get("r", -1.0))
+        elif st == "EXPIRED":
+            expired += 1
+            total_r += float(rec.get("r", 0.0))
         elif st == "INVALIDATED":
             invalidated += 1
             total_r += float(rec.get("r", 0.0))
 
     state["__ledger__"] = _prune_ledger(ledger)
-    if wins + losses + invalidated == 0:
+    if wins + losses + invalidated + expired == 0:
         return ""
     inv_txt = f"/{invalidated}X" if invalidated > 0 else ""
-    return f"{wins}W/{losses}L{inv_txt} ({total_r:+.1f}R)"
+    exp_txt = f"/{expired}E" if expired > 0 else ""
+    return f"{wins}W/{losses}L{exp_txt}{inv_txt} ({total_r:+.1f}R)"
 
 
 def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float) -> None:
@@ -1235,12 +1072,19 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
         "grade": sig.grade,
         "score": sig.score,
         "ml_prob": round(sig.ml_prob, 4),
+        "ml_active": sig.ml_active,
         "bar_ts": sig.bar_ts,
         "atr": round(sig.entry * (sig.atr_pct / 100.0), 8),
         "entry": round(sig.entry, 6),
         "sl": round(sig.stop_loss, 6),
         "tp1": round(sig.tp1, 6),
         "tp2": round(sig.tp2, 6),
+        "funding_rate_8h": round((sig.funding_rate_pct or 0.0) / 100.0, 6),
+        "funding_z": round(sig.funding_z, 3),
+        "risk_pct": sig.risk_pct,
+        "limit_entry": True,
+        "filled": False,
+        "fill_window_s": DEFAULT_LIMIT_FILL_WINDOW_S,
         "sent_at": now_ts,
         "status": "OPEN",
         "hit_tp1": False,
@@ -1250,14 +1094,10 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
 
 
 def _build_ai_thesis(sig: TradeSignal, pros: list[str], cons: list[str]) -> str:
-    """Build a razor-sharp 1-line AI thesis citing the top real-time reasons for this call."""
     parts: list[str] = []
     if sig.symbol != "BTCUSDT" and abs(sig.rs_btc_24) >= 0.8:
         d = 1.0 if sig.direction == "LONG" else -1.0
-        if sig.rs_btc_24 * d > 0:
-            parts.append(f"RS {sig.rs_btc_24:+.1f}% vs BTC")
-        else:
-            parts.append(f"Lag {sig.rs_btc_24:+.1f}% vs BTC")
+        parts.append(f"{'RS' if sig.rs_btc_24 * d > 0 else 'Lag'} {sig.rs_btc_24:+.1f}% vs BTC")
     if sig.vwap_z >= 0.25:
         parts.append(f"VWAP +{sig.vwap_z:.1f}σ")
     if sig.sr_room_r >= 2.2:
@@ -1269,20 +1109,21 @@ def _build_ai_thesis(sig: TradeSignal, pros: list[str], cons: list[str]) -> str:
     if not parts and sig.efficiency_ratio >= 0.35:
         parts.append(f"Clean trend (ER {sig.efficiency_ratio:.2f})")
     if cons and len(parts) < 4:
-        parts.append(f"vs {cons[0]}")
+        parts.append(f"Info: {cons[0]}")
     return " · ".join(parts[:4])
 
 
 def _compute_btc_returns(btc_df: pd.DataFrame | None) -> tuple[float, float]:
     if btc_df is None or len(btc_df) < 28:
         return 0.0, 0.0
-    closes = btc_df["close"].iloc[:-1]  # closed bars only
+    closes = btc_df["close"].iloc[:-1]
     c = float(closes.iloc[-1])
     p6 = float(closes.iloc[-7])
     p24 = float(closes.iloc[-25])
-    r6 = ((c - p6) / p6 * 100.0) if p6 > 0 else 0.0
-    r24 = ((c - p24) / p24 * 100.0) if p24 > 0 else 0.0
-    return r6, r24
+    return (
+        ((c - p6) / p6 * 100.0) if p6 > 0 else 0.0,
+        ((c - p24) / p24 * 100.0) if p24 > 0 else 0.0,
+    )
 
 
 def _passes_stage2_quality_gate(
@@ -1290,57 +1131,31 @@ def _passes_stage2_quality_gate(
     *,
     min_ml_prob: float = DEFAULT_MIN_ML_PROB,
 ) -> tuple[bool, str]:
-    """Strict Conviction Gate replacing blanket time lockouts.
-
-    Enforces:
-      1. Event-risk & trap protection.
-      2. Regime / HTF alignment (no counter-HTF AND counter-BTC setups).
-      3. Minimum R:R room (no Pullback/Sweep slamming into S/R < 0.9R).
-      4. Volume / volatility confirmation (vol_ratio >= 0.85, non-chaotic ATR).
-      5. Dynamic ML probability floor sourced from active Champion eval_threshold
-         (max 0.02 cushion ONLY for A/A+ setups strongly confirmed by live intel).
-    """
-    notes_lower = " ".join(sig.notes).lower()
-
-    # 1. Severe event-risk headline protection unless A/A+ clearing eval_threshold + 0.02
-    if "risk headline" in notes_lower and not (
-        sig.grade in ("A", "A+") and sig.ml_prob >= min_ml_prob + 0.02
-    ):
-        return False, f"severe risk headline with ML {sig.ml_prob * 100.0:.1f}%"
-
-    # 2. Heavily opposed trap veto (whales + orderbook + OI + taker flow strongly against trade)
-    if sig.intel_delta <= TRAP_INTEL_VETO and sig.ml_prob < min_ml_prob + 0.05:
-        return False, f"heavily opposed live intel ({sig.intel_delta:+.1f}) with ML {sig.ml_prob * 100.0:.1f}%"
-
-    # 3. Regime / HTF alignment check
+    """Canonical Conviction Gate (no unproven whale/orderbook/news vetoes!)."""
     if sig.direction == "LONG" and sig.htf_bias == "BEAR" and sig.btc_bias == "BEAR":
         return False, "counter-trend vs both 4H HTF and BTC BEAR"
     if sig.direction == "SHORT" and sig.htf_bias == "BULL" and sig.btc_bias == "BULL":
         return False, "counter-trend vs both 4H HTF and BTC BULL"
-
-    # 4. Minimum structural R:R room for non-breakout setups
     if sig.setup_type != "Volume Breakout" and sig.sr_room_r < MIN_SR_ROOM_R_PULLBACK:
         return False, f"insufficient S/R room ({sig.sr_room_r:.2f}R < {MIN_SR_ROOM_R_PULLBACK:.1f}R)"
-
-    # 5. Volume & blow-off volatility confirmation
     if sig.vol_ratio < MIN_VOLUME_RATIO:
         return False, f"thin volume ({sig.vol_ratio:.2f}x < {MIN_VOLUME_RATIO:.2f}x)"
     atr_cap = HIGH_VOL_ATR_PCT_CAP.get(sig.timeframe, 2.0) * 1.4
     if sig.atr_pct > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
-
-    # 6. Dynamic Champion ML probability gate
-    eff_floor = min_ml_prob
-    if sig.grade in ("A", "A+") and sig.intel_delta >= 3.0:
-        eff_floor = max(0.40, min_ml_prob - INTEL_ML_CUSHION)
-    if sig.ml_prob < eff_floor:
-        return False, f"ML {sig.ml_prob * 100.0:.1f}% < conviction floor {eff_floor * 100.0:.1f}%"
-
-    # 7. Conflicting headline guard on borderline ML setups
-    if ("bearish headline" in notes_lower or "bullish headline" in notes_lower) and sig.ml_prob < min_ml_prob + 0.02:
-        return False, f"conflicting headline with borderline ML {sig.ml_prob * 100.0:.1f}%"
-
+    if sig.ml_active and sig.ml_prob < min_ml_prob:
+        return False, f"ML {sig.ml_prob * 100.0:.1f}% < threshold {min_ml_prob * 100.0:.1f}%"
     return True, ""
+
+
+def _flag_ledger_upload_if_needed() -> None:
+    gh_env = os.getenv("GITHUB_ENV", "").strip()
+    if gh_env:
+        try:
+            with open(gh_env, "a", encoding="utf-8") as fh:
+                fh.write("STATE_UPLOAD_NEEDED=1\n")
+        except OSError:
+            pass
 
 
 def scan_market_once(
@@ -1351,11 +1166,20 @@ def scan_market_once(
     send_heartbeat: bool = False,
     token: str = TELEGRAM_BOT_TOKEN,
     chat_id: str = TELEGRAM_CHAT_ID,
+    *,
+    allow_stale_bar: bool = False,
 ) -> list[TradeSignal]:
-    """Run two-stage scan: Stage 1 quant+ML ensemble -> Stage 2 live whale/book/macro re-rank."""
+    """Run live Spot-parity scan with 1m ledger tracking, live funding, and stage telemetry."""
     t0 = time.monotonic()
+    wall_start = time.time()
+    # Delay relative to the most recent closed 1h UTC boundary
+    hour_floor = (int(wall_start) // 3600) * 3600
+    close_to_start_ms = max(0.0, (wall_start - hour_floor) * 1000.0)
+
     state = load_state(state_path)
-    now_ts = time.time()
+    state_changed = archive_legacy_ledger_if_needed(state, wall_start)
+    if state_changed:
+        logger.info("Archived legacy pre-v2 ledger and initialized fresh v2 ledger.")
 
     needed_pairs: set[tuple[str, str]] = set()
     for sym in symbols:
@@ -1365,22 +1189,55 @@ def scan_market_once(
             if htf:
                 needed_pairs.add((sym, htf))
     needed_pairs.add(("BTCUSDT", "4h"))
+    needed_pairs.add(("BTCUSDT", "1h"))
 
-    # Launch macro/TradFi/stablecoin/ETH-BTC fetch CONCURRENTLY with asyncio+aiohttp batch kline fetch
-    # so macro intel finishes in 0ms extra wall-clock time on the critical path.
+    # Collect earliest OPEN signal timestamp per symbol for 1m replay
+    since_1m: dict[str, float] = {}
+    for rec in state.get("__ledger__", []):
+        if isinstance(rec, dict) and rec.get("status", "OPEN") == "OPEN":
+            s_u = str(rec.get("sym", "")).upper()
+            st = float(rec.get("sent_at", wall_start))
+            if s_u and (s_u not in since_1m or st < since_1m[s_u]):
+                since_1m[s_u] = st
+
     macro: MacroIntel | None = None
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         macro_future = pool.submit(fetch_macro_intel)
+        f_1m = pool.submit(fetch_1m_klines_batch, since_1m) if since_1m else None
         data_cache = fetch_klines_batch(
             pairs=sorted(needed_pairs),
             lookback_days=LOOKBACK_DAYS,
-            base_url=PUBLIC_FAPI_URL,
+            base_url=PUBLIC_SPOT_API_URL,
             max_concurrency=25,
+            market="spot",
+            limit_bars=FETCH_LIMIT_BARS,
         )
-
         fetch_ms = (time.monotonic() - t0) * 1000.0
-        live_record = _update_live_ledger(state, data_cache, now_ts)
-        active_map, _active_risk, _total_open = _get_live_position_map(state)
+
+        t_led = time.monotonic()
+        bars_1m = f_1m.result() if f_1m is not None else {}
+        prev_open_count = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        live_record = _update_live_ledger(state, data_cache, wall_start, bars_1m_by_symbol=bars_1m)
+        post_open_count = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        if post_open_count != prev_open_count:
+            state_changed = True
+        ledger_1m_ms = (time.monotonic() - t_led) * 1000.0
+
+        # Data completeness & freshness health check
+        degraded_reasons: list[str] = []
+        coverage = len(data_cache) / max(1, len(needed_pairs))
+        if coverage < 0.85:
+            degraded_reasons.append(f"Low kline coverage: {len(data_cache)}/{len(needed_pairs)} ({coverage * 100:.0f}%)")
+        btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
+        btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
+        if btc_1h_df is None or btc_1h_df.empty or btc_4h_df is None or btc_4h_df.empty:
+            degraded_reasons.append("BTCUSDT 1h/4h data missing")
+        else:
+            last_btc_ts = float(pd.Timestamp(btc_1h_df["timestamp"].iloc[-1]).timestamp())
+            btc_age_s = wall_start - last_btc_ts
+            if btc_age_s > STALE_DATA_SECONDS:
+                degraded_reasons.append(f"BTCUSDT 1h stale ({btc_age_s / 60:.0f}m behind UTC)")
+
         rb_event = check_live_drawdown_rollback(state_path=state_path)
         if rb_event and send_telegram and token and chat_id:
             rb_msg = (
@@ -1391,13 +1248,15 @@ def scan_market_once(
                 f"over <code>{int(rb_event['live_trades'])}</code> trades."
             )
             send_telegram_alert(token, chat_id, rb_msg)
+
         ml_model = MLMetaRanker.load()
+        ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         champ_eval_th = float(
             (ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB)
-        ) if ml_model.loaded else DEFAULT_MIN_ML_PROB
+        ) if ml_enabled else 0.0
 
-        btc_4h_df = data_cache.get(("BTCUSDT", "4h"))
-        btc_1h_df = data_cache.get(("BTCUSDT", "1h"))
+        t_comp = time.monotonic()
+        active_map, _active_risk, _total_open = _get_live_position_map(state)
         btc_bias = compute_ema_bias(btc_4h_df)
         btc_1h_bias = compute_ema_bias(btc_1h_df)
         btc_price: float | None = None
@@ -1408,10 +1267,8 @@ def scan_market_once(
             if prev_24h > 0:
                 btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
 
-        # Zero-cost cross-sectional market breadth (% of universe bullish on 4H) & cached HTF bias
         htf_bias_map: dict[tuple[str, str], int] = {}
-        bull_4h = 0
-        total_4h = 0
+        bull_4h = total_4h = 0
         for sym in symbols:
             h_df = data_cache.get((sym, "4h"))
             if h_df is not None and len(h_df) >= 55:
@@ -1423,10 +1280,11 @@ def scan_market_once(
         mkt_breadth = (bull_4h / total_4h) if total_4h > 0 else 0.5
         btc_ret_map = {tf: _compute_btc_returns(data_cache.get(("BTCUSDT", tf))) for tf in timeframes}
 
-        # --- STAGE 1: Multi-Factor Quant + 36-feature ML Ensemble across all 60 charts ---
+        # Stage 1: canonical signal_core evaluation (no late 1h entries!)
         stage1_candidates: list[TradeSignal] = []
         override_reasons: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
-        today_key = _ist_date_key(now_ts)
+        today_key = _ist_date_key(wall_start)
+        entry_delay_cap = None if allow_stale_bar else MAX_ENTRY_DELAY_SECONDS
 
         for sym in symbols:
             prev_open = active_map.get(sym.upper())
@@ -1435,12 +1293,10 @@ def scan_market_once(
                 if df is None:
                     continue
                 htf_name = HTF_MAP.get(tf)
-                if htf_name:
-                    if (sym, htf_name) not in htf_bias_map:
-                        htf_bias_map[(sym, htf_name)] = compute_ema_bias(data_cache.get((sym, htf_name)))
-                    htf_bias = htf_bias_map[(sym, htf_name)]
-                else:
-                    htf_bias = 0
+                htf_bias = htf_bias_map.get((sym, htf_name), 0) if htf_name else 0
+                if htf_name and (sym, htf_name) not in htf_bias_map:
+                    htf_bias = compute_ema_bias(data_cache.get((sym, htf_name)))
+                    htf_bias_map[(sym, htf_name)] = htf_bias
                 br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
                 sig = evaluate_symbol_timeframe(
                     symbol=sym,
@@ -1448,52 +1304,28 @@ def scan_market_once(
                     df=df,
                     htf_bias=htf_bias,
                     btc_bias=btc_bias,
-                    ml_model=ml_model,
+                    ml_model=ml_model if ml_enabled else None,
                     mkt_breadth=mkt_breadth,
                     btc_ret_6=br6,
                     btc_ret_24=br24,
+                    max_entry_delay_s=entry_delay_cap if tf == "1h" else None,
+                    now_ts=wall_start,
+                    apply_live_filters=True,
                 )
                 if sig is None:
                     continue
-
                 if prev_open is not None:
                     reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
                     if reason is None:
-                        logger.info("Active setup unchanged (awaiting TP1/SL or new ATR move): %s %s %s", sym, tf, sig.direction)
                         continue
                     override_reasons[(sig.symbol, sig.timeframe)] = (reason, prev_open)
-                    logger.info("Override candidate (will replace prior %s): %s %s — %s", prev_open.get("dir"), sym, tf, reason)
-                elif _is_on_cooldown(
-                    state,
-                    sym,
-                    sig.bar_ts,
-                    sig.direction,
-                    tf,
-                    now_ts,
-                    entry_price=sig.entry,
-                    score=sig.score,
-                    setup_type=sig.setup_type,
-                    atr_pct=sig.atr_pct,
-                ) or _is_on_cooldown(
-                    state,
-                    f"{sym}:{tf}",
-                    sig.bar_ts,
-                    sig.direction,
-                    tf,
-                    now_ts,
-                    entry_price=sig.entry,
-                    score=sig.score,
-                    setup_type=sig.setup_type,
-                    atr_pct=sig.atr_pct,
-                ):
-                    logger.info("Duplicate bar skipped: %s %s %s (%s)", sym, tf, sig.direction, sig.bar_ts)
+                elif _is_on_cooldown(state, sym, sig.bar_ts, sig.direction, tf, wall_start):
                     continue
                 sig.btc_1h_bias = _bias_label(btc_1h_bias)
                 stage1_candidates.append(sig)
 
-        # Deduplicate by symbol (keep strongest TF per coin) and take top 14 into Stage 2 live intel scan
         stage1_candidates.sort(
-            key=lambda s: ((s.ml_prob * 100.0 * 0.60) + (s.score * 0.40), s.ml_prob, s.score),
+            key=lambda s: ((s.ml_prob if s.ml_active else s.score / 100.0), s.score),
             reverse=True,
         )
         shortlist: list[TradeSignal] = []
@@ -1505,7 +1337,9 @@ def scan_market_once(
             seen_s1.add(c.symbol)
             if len(shortlist) >= 14:
                 break
+        compute_ms = (time.monotonic() - t_comp) * 1000.0
 
+        t_int = time.monotonic()
         if shortlist or send_heartbeat:
             try:
                 macro = macro_future.result()
@@ -1514,107 +1348,183 @@ def scan_market_once(
                 logger.warning("Macro intel fetch warning: %s", exc)
                 macro = MacroIntel(mkt_breadth_4h_pct=mkt_breadth * 100.0)
 
-    # --- STAGE 2: Real-Time Whale, Orderbook, Basis, Macro & X/News Re-Ranking ---
+    # Stage 2: Fetch LIVE funding_rate + funding_z (re-scores ML!) + informational context
     coin_intel_map: dict[str, CoinDerivatives] = {}
+    funding_map: dict[str, tuple[float | None, float | None, str]] = {}
     if shortlist:
-        with ThreadPoolExecutor(max_workers=min(len(shortlist), 8)) as pool:
-            f_map = {
-                pool.submit(fetch_coin_derivatives, sig.symbol, macro): sig.symbol
-                for sig in shortlist
-            }
-            for fut in as_completed(f_map):
-                sym_key = f_map[fut]
+        with ThreadPoolExecutor(max_workers=min(len(shortlist) * 2, 16)) as pool:
+            f_intel = {pool.submit(fetch_coin_derivatives, sig.symbol, macro): sig.symbol for sig in shortlist}
+            f_fund = {pool.submit(fetch_funding_history_and_z, sig.symbol): sig.symbol for sig in shortlist}
+            for fut in as_completed(f_intel):
+                sk = f_intel[fut]
                 try:
-                    coin_intel_map[sym_key] = fut.result()
+                    coin_intel_map[sk] = fut.result()
                 except Exception as exc:
-                    logger.warning("Intel fetch warning for %s: %s", sym_key, exc)
+                    logger.warning("Intel fetch warning for %s: %s", sk, exc)
+            for fut in as_completed(f_fund):
+                sk = f_fund[fut]
+                try:
+                    funding_map[sk] = fut.result()
+                except Exception as exc:
+                    logger.warning("Funding history fetch warning for %s: %s", sk, exc)
 
-    ranked_stage2: list[tuple[TradeSignal, CoinDerivatives]] = []
+        missing_fund = sum(1 for sig in shortlist if funding_map.get(sig.symbol, (None, None, "none"))[0] is None)
+        if missing_fund > len(shortlist) * 0.5:
+            degraded_reasons.append(f"Funding history missing for {missing_fund}/{len(shortlist)} shortlisted pairs")
+    intel_ms = (time.monotonic() - t_int) * 1000.0
+
+    proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
+    daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
+
+    # Re-score ML with real live funding_rate & funding_z; keep whale/book/news informational ONLY
+    ranked_stage2: list[TradeSignal] = []
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
-        intel_delta, pros, cons = compute_live_intel_adjustment(sig.direction, cd, macro)
-        sig.intel_delta = round(intel_delta, 1)
-        intel_norm = max(0.0, min(100.0, 50.0 + intel_delta * 2.5))
-        sig.conviction_score = round(
-            (sig.ml_prob * 100.0 * 0.50) + (sig.score * 0.35) + (intel_norm * 0.15),
-            2,
-        )
-        sig.funding_rate_pct = cd.funding_pct
+        fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
+        if fr_dec is not None:
+            sig.funding_rate_pct = round(fr_dec * 100.0, 4)
+            sig.funding_z = float(fz_val or 0.0)
+            sig.funding_source = f_src
+        elif cd.funding_pct is not None:
+            sig.funding_rate_pct = cd.funding_pct
+            sig.funding_z = 0.0
+            sig.funding_source = "spot_ref_fallback"
+        if sig._raw_eval is not None and ml_enabled:
+            p_ens, p_lr, p_gb, exp_r, is_act = _score_ml_from_eval(
+                sig._raw_eval,
+                ml_model=ml_model,
+                utc_hour=sig._utc_hour,
+                htf_bias_int=sig._htf_bias_int,
+                btc_bias_int=sig._btc_bias_int,
+                funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0,
+                funding_z=sig.funding_z,
+            )
+            sig.ml_prob, sig.ml_lr_prob, sig.ml_gbdt_prob, sig.expected_r, sig.ml_active = (
+                p_ens, p_lr, p_gb, exp_r, is_act,
+            )
+
+        sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
         sig.notes.extend(analyze_headline_warnings(sig.direction, cd.matched_headlines))
-        sig.ai_thesis = _build_ai_thesis(sig, pros, cons)
+        sig.ai_thesis = _build_ai_thesis(sig, [], [])
         sig.derivatives_block = format_derivatives_block(cd, macro)
+        if sig.funding_rate_pct is not None:
+            sig.derivatives_block += f"\n📡 Fund src: <code>{_html_escape(sig.funding_source)}</code> (z <code>{sig.funding_z:+.2f}</code>)"
+        sig.validation_label = proof["label"] if proof["is_proven"] else "VALIDATION PHASE"
+        sig.proof_closed_n = int(proof["n"])
 
         passed, veto_reason = _passes_stage2_quality_gate(sig, min_ml_prob=champ_eval_th)
         if not passed:
             logger.info("Filtered %s %s %s: %s", sig.symbol, sig.timeframe, sig.direction, veto_reason)
             continue
-        ranked_stage2.append((sig, cd))
+        ranked_stage2.append(sig)
 
-    ranked_stage2.sort(key=lambda pair: (pair[0].conviction_score, pair[0].ml_prob, pair[0].score), reverse=True)
-    selected: list[TradeSignal] = [sig for sig, _ in ranked_stage2[:MAX_ALERTS_PER_SCAN]]
+    ranked_stage2.sort(key=lambda s: (s.conviction_score, s.ml_prob, s.score), reverse=True)
 
+    # Apply portfolio risk controls (0.5% risk, total open risk cap, correlated cap, -3R daily stop, DD throttle)
+    open_pre_tp1_dirs = [str(r.get("dir", "")) for r in active_map.values()]
+    selected: list[TradeSignal] = []
     sent_count = 0
-    for sig in selected:
+    tg_send_ms = 0.0
+    close_to_tg_ms = 0.0
+
+    for sig in ranked_stage2:
+        if len(selected) >= MAX_ALERTS_PER_SCAN:
+            break
         ov = override_reasons.get((sig.symbol, sig.timeframe))
+        dirs_for_gate = list(open_pre_tp1_dirs)
+        if ov is not None:
+            # Replacing the open trade on this symbol frees its own slot
+            prev_d = str(ov[1].get("dir", "")).upper()
+            if prev_d in dirs_for_gate:
+                dirs_for_gate.remove(prev_d)
+        ok_risk, risk_reason, eff_risk = check_portfolio_risk_gate(
+            sig.direction,
+            dirs_for_gate,
+            daily_r,
+            current_dd_pct,
+            cfg=PORTFOLIO_RISK_CFG,
+        )
+        if not ok_risk:
+            logger.info("Risk gate skipped %s %s: %s", sig.symbol, sig.direction, risk_reason)
+            continue
+        sig.risk_pct = round(eff_risk * 100.0, 2)
+        fee_margin_pct = ROUND_TRIP_FEE_RATE * 100.0 * sig.leverage
+        total_risk_with_fee = sig.margin_risk_pct + fee_margin_pct
+        sig.suggested_wallet_margin_pct = round(min(35.0, max(2.0, (sig.risk_pct / total_risk_with_fee) * 100.0)), 0)
+
         if ov is not None:
             ov_reason, prev_rec = ov
             prev_dir = str(prev_rec.get("dir", "")).upper()
             prev_entry = float(prev_rec.get("entry", 0.0))
             prev_dec = _price_decimals(prev_entry) if prev_entry > 0 else _price_decimals(sig.entry)
-            sig.notes.insert(
-                0,
-                f"Replaces prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})",
-            )
+            sig.notes.insert(0, f"Replaces prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})")
 
         card = format_signal_card(sig)
         markup = build_signal_reply_markup(sig.symbol)
         logger.info(
-            "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f%s]: %s %s %s (%s) lev=%dx",
-            sig.grade, sig.score, sig.ml_prob * 100.0, sig.intel_delta, sig.conviction_score,
-            " | REPLACES" if ov is not None else "",
+            "ALERT [%s %d | ML %s | Conv %.1f | Risk %.2f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
+            sig.grade, sig.score, f"{sig.ml_prob * 100:.1f}%" if sig.ml_active else "OFF",
+            sig.conviction_score, sig.risk_pct, " | REPLACES" if ov is not None else "",
             sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
+            sig.funding_rate_pct or 0.0, sig.funding_z, sig.funding_source,
         )
         print("\n" + card + "\n")
 
-        record = {
-            "bar_ts": sig.bar_ts,
-            "dir": sig.direction,
-            "sent_at": now_ts,
-            "date": today_key,
-            "entry": sig.entry,
-            "atr": round(sig.entry * (sig.atr_pct / 100.0), 8),
-            "score": sig.score,
-            "ml_prob": round(sig.ml_prob, 4),
-            "setup": sig.setup_type,
-            "tf": sig.timeframe,
-        }
+        t_tg = time.monotonic()
         sent_ok = send_telegram_alert(token, chat_id, card, reply_markup=markup) if send_telegram else True
+        if send_telegram:
+            tg_send_ms += (time.monotonic() - t_tg) * 1000.0
+            if sent_ok and close_to_tg_ms == 0.0:
+                close_to_tg_ms = max(0.0, (time.time() - hour_floor) * 1000.0)
+
         if sent_ok:
             if ov is not None:
-                _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, now_ts)
-            state[sig.symbol] = record
-            _record_ledger_entry(state, sig, now_ts)
+                _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, wall_start)
+                prev_d = str(ov[1].get("dir", "")).upper()
+                if prev_d in open_pre_tp1_dirs:
+                    open_pre_tp1_dirs.remove(prev_d)
+            state[sig.symbol] = {
+                "bar_ts": sig.bar_ts,
+                "dir": sig.direction,
+                "sent_at": wall_start,
+                "date": today_key,
+                "entry": sig.entry,
+                "atr": round(sig.entry * (sig.atr_pct / 100.0), 8),
+                "score": sig.score,
+                "ml_prob": round(sig.ml_prob, 4),
+                "setup": sig.setup_type,
+                "tf": sig.timeframe,
+            }
+            _record_ledger_entry(state, sig, wall_start)
+            open_pre_tp1_dirs.append(sig.direction)
+            selected.append(sig)
             sent_count += 1
+            state_changed = True
 
+    _send_data_degraded_alert(state, token, chat_id, degraded_reasons, wall_start, send_telegram)
     save_state(state, state_path)
-    elapsed = time.monotonic() - t0
-    avg_rtt = fetch_ms / max(len(data_cache), 1)
+    if state_changed:
+        _flag_ledger_upload_if_needed()
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
     ml_tag = (
         f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
-        if ml_model.loaded
-        else "OFF"
+        if ml_enabled
+        else "RULES_ONLY"
     )
     logger.info(
-        "Scan done in %.2fs (fetch %.0fms, ~%.0fms/chart eff., w=%d/2400) | %d fetched | %d->%d cand | %d sent | Breadth=%.0f%% | BTC 4h=%s 1h=%s | ML=%s",
-        elapsed, fetch_ms, avg_rtt, WEIGHT_TRACKER.peak_1m, len(data_cache), len(stage1_candidates), len(ranked_stage2),
-        sent_count, mkt_breadth * 100.0,
-        _bias_label(btc_bias), _bias_label(btc_1h_bias),
-        ml_tag,
+        "Scan done %.0fms | close->start=%.0fms fetch=%.0fms 1m=%.0fms compute=%.0fms intel=%.0fms tg=%.0fms close->tg=%.0fms w=%d/2400 | "
+        "cov=%d/%d | cand=%d->%d sent=%d | dayR=%+.2fR dd=%.1f%% | proof=%s(%d/200) | ML=%s",
+        elapsed_ms, close_to_start_ms, fetch_ms, ledger_1m_ms, compute_ms, intel_ms, tg_send_ms,
+        close_to_tg_ms, WEIGHT_TRACKER.peak_1m, len(data_cache), len(needed_pairs),
+        len(stage1_candidates), len(ranked_stage2), sent_count, daily_r, current_dd_pct,
+        proof["label"], proof["n"], ml_tag,
     )
 
     if send_heartbeat and not selected:
         date_footer = f"{_format_ist('', None)} · {_active_session_label()}"
+        val_txt = "VALIDATION PHASE" if not proof["is_proven"] else "PROVEN"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
@@ -1622,10 +1532,10 @@ def scan_market_once(
             btc_4h_bias=_bias_label(btc_bias),
             btc_1h_bias=_bias_label(btc_1h_bias),
             scanned_pairs=len(symbols),
-            elapsed_s=elapsed,
+            elapsed_s=elapsed_ms / 1000.0,
             min_score=MIN_PULLBACK_SCORE,
             ist_now=date_footer,
-            live_record=live_record,
+            live_record=f"{live_record} · {val_txt} ({proof['n']}/200) · {DATA_SOURCE_LABEL}" if live_record else f"{val_txt} ({proof['n']}/200) · {DATA_SOURCE_LABEL}",
         )
         print("\n" + msg + "\n")
         if send_telegram:
@@ -1638,8 +1548,11 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     """Build a clearly labeled [SYSTEM VERIFICATION TEST] HTML card without touching state."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
     ml_model = MLMetaRanker.load()
-    ver = str((ml_model.metadata or {}).get("model_version") or "v20261225_0401")
+    ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
+    ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
+    state = load_state(STATE_FILE)
+    proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
     sample = TradeSignal(
         symbol="BTCUSDT",
         timeframe="1h",
@@ -1656,36 +1569,42 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         atr_pct=0.82,
         vol_ratio=1.65,
         funding_rate_pct=0.010,
-        leverage=10,
-        entry=95000.0,
-        entry_low=94805.0,
-        entry_high=95078.0,
-        stop_loss=94100.0,
-        tp1=96350.0,
-        tp2=97250.0,
-        tp3=98150.0,
-        stop_pct=0.95,
-        margin_risk_pct=9.5,
-        tp1_price_pct=1.42,
-        tp2_price_pct=2.37,
-        tp3_price_pct=3.32,
-        tp1_net_margin_pct=13.4,
-        tp2_net_margin_pct=22.9,
-        tp3_net_margin_pct=32.4,
-        suggested_wallet_margin_pct=15.0,
-        approx_liq_price=85975.0,
-        validity_mins=120,
+        leverage=5,
+        entry=49500.0,
+        entry_low=49395.0,
+        entry_high=49540.0,
+        stop_loss=48770.0,
+        tp1=50595.0,
+        tp2=51325.0,
+        tp3=52055.0,
+        stop_pct=1.47,
+        margin_risk_pct=7.4,
+        tp1_price_pct=2.21,
+        tp2_price_pct=3.68,
+        tp3_price_pct=5.15,
+        tp1_net_margin_pct=10.2,
+        tp2_net_margin_pct=17.5,
+        tp3_net_margin_pct=24.9,
+        suggested_wallet_margin_pct=6.0,
+        approx_liq_price=40095.0,
+        validity_mins=60,
         notes=[
             "NOT A LIVE TRADE — formatting & escaping check: <ok> & verified",
-            f"State-aware dedup active (48h lock removed) · ML floor {eval_th * 100:.1f}%",
+            f"ML {'ON ' + ver + f' (th {eval_th * 100:.1f}%)' if ml_enabled else 'OFF (rules-only)'} · 0.5% risk/trade",
         ],
-        ml_prob=0.512,
-        expected_r=0.35,
+        ml_prob=0.520,
+        ml_active=ml_enabled,
+        expected_r=0.22,
         sweep_detected=True,
         mkt_breadth=0.73,
-        ai_thesis=f"Champion {ver} · LR+LightGBM+XGBoost · Pure-NumPy inference",
+        ai_thesis="Spot-parity engine · 1m ledger tracking · shared signal_core",
         vol_24h_usd=1_850_000_000.0,
         regime_label="Trending",
+        funding_z=0.35,
+        funding_source="okx_swap_ref",
+        risk_pct=0.5,
+        validation_label="VALIDATION PHASE" if not proof["is_proven"] else "PROVEN",
+        proof_closed_n=int(proof["n"]),
     )
     header = "🧪 <b>[SYSTEM VERIFICATION TEST — NOT A TRADE]</b>\n"
     card = header + format_signal_card(sample)
@@ -1694,14 +1613,13 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Confluence Signal Scanner v4 for Binance USDⓈ-M Futures & Spot (30m / 1h)"
-    )
+    parser = argparse.ArgumentParser(description="Confluence Signal Scanner v5 (Binance Spot Parity)")
     parser.add_argument("--symbols", nargs="+", default=SIGNAL_SYMBOLS)
     parser.add_argument("--timeframes", nargs="+", default=ACTIVE_TIMEFRAMES)
     parser.add_argument("--heartbeat", action="store_true", help="Send short status ping if 0 setups found")
     parser.add_argument("--no-telegram", action="store_true", help="Print signals without calling Telegram API")
-    parser.add_argument("--send-test-alert", action="store_true", help="Send [SYSTEM VERIFICATION TEST] card and exit without touching state")
+    parser.add_argument("--allow-stale-bar", action="store_true", help="Allow scanning older closed 1h bar (dry-run only)")
+    parser.add_argument("--send-test-alert", action="store_true", help="Send [SYSTEM VERIFICATION TEST] card without touching state")
     parser.add_argument("--state-file", type=Path, default=STATE_FILE)
     return parser.parse_args()
 
@@ -1729,6 +1647,7 @@ def main() -> None:
             send_heartbeat=args.heartbeat,
             token=token,
             chat_id=chat_id,
+            allow_stale_bar=args.allow_stale_bar,
         )
     except Exception as exc:
         logger.exception("Fatal signal_bot error: %s", exc)

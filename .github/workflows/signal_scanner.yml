@@ -1,16 +1,18 @@
-name: Binance Futures Signal Scanner
+name: Binance Signal Scanner
 
 on:
-  # Triggered on the exact minute (:00 and :30) by Cloudflare Worker `binance-signal-cron`
+  # Triggered on the minute (:00 and :30 UTC) by Cloudflare Worker `binance-signal-cron`.
+  # On :00 runs, evaluates fresh closed 1h bars + 1m ledger tracking.
+  # On :30 runs, freshness guard suppresses late 1h entries while updating 1m tracking.
   workflow_dispatch:
     inputs:
       heartbeat:
-        description: "Send short Market Pulse ping if 0 setups found"
+        description: "Send Market Pulse ping if 0 setups qualify"
         required: false
         default: true
         type: boolean
       test_alert:
-        description: "Send [SYSTEM VERIFICATION TEST] HTML card without touching state"
+        description: "Send [SYSTEM VERIFICATION TEST] HTML card without modifying state"
         required: false
         default: false
         type: boolean
@@ -18,6 +20,9 @@ on:
 concurrency:
   group: signal-scanner
   cancel-in-progress: false
+
+permissions:
+  contents: write
 
 jobs:
   scan:
@@ -46,15 +51,30 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --no-cache-dir -r requirements.txt
 
-      - name: Restore signal dedup state
+      - name: Restore signal state cache
+        id: state-cache
         uses: actions/cache@v4
         with:
           path: signal_state.json
-          key: signal-state-v2-${{ github.run_id }}
+          key: signal-state-v3-${{ github.run_id }}
           restore-keys: |
+            signal-state-v3-
             signal-state-v2-
 
-      - name: Run Confluence Signal Engine (v4)
+      - name: Restore durable ledger from GitHub Release if cache missed
+        if: ${{ !inputs.test_alert && steps.state-cache.outputs.cache-hit != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f signal_state.json ]; then
+            if gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null; then
+              echo "Restored durable signal_state.json from signal-ledger release."
+            else
+              echo "No durable ledger release found yet; starting fresh v2 ledger."
+            fi
+          fi
+
+      - name: Run Signal Engine (v5 Spot Parity)
         env:
           HEARTBEAT: ${{ inputs.heartbeat }}
           TEST_ALERT: ${{ inputs.test_alert }}
@@ -69,6 +89,29 @@ jobs:
           else
             .venv/bin/python signal_bot.py
           fi
+
+      - name: Persist durable ledger snapshot to GitHub Release
+        if: ${{ !inputs.test_alert && env.STATE_UPLOAD_NEEDED == '1' && hashFiles('signal_state.json') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view signal-ledger >/dev/null 2>&1; then
+            gh release create signal-ledger --title "Signal Scanner Durable Ledger" --notes "Rolling durable state and closed-trade validation ledger."
+          fi
+          gh release upload signal-ledger signal_state.json --clobber
+
+      - name: Persist auto-rollback model state
+        if: ${{ !inputs.test_alert && env.AUTO_ROLLBACK_PERSIST == '1' }}
+        run: |
+          git add -A ml_weights.json models/registry.json 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "No rollback file changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(ml): persist live drawdown auto-rollback [skip ci]"
+          git push
 
       - name: Alert Telegram on failure
         if: failure()

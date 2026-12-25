@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import random
+import threading
 import zipfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -35,8 +36,19 @@ from logger_setup import setup_logger
 logger = logging.getLogger("binance_futures_bot.data_lake")
 
 VISION_BASE_URL = "https://data.binance.vision/data/futures/um"
+SPOT_VISION_BASE_URL = "https://data.binance.vision/data/spot"
+SPOT_REST_API_URL = "https://data-api.binance.vision"
 DEFAULT_LAKE_DIR = BASE_DIR / "data_lake"
 LAKE_TIMEFRAMES: tuple[str, ...] = ("15m", "1h", "4h")
+METRICS_COLUMNS: tuple[str, ...] = (
+    "timestamp",
+    "sum_open_interest",
+    "sum_open_interest_value",
+    "count_toptrader_long_short_ratio",
+    "sum_toptrader_long_short_ratio",
+    "count_long_short_ratio",
+    "sum_taker_long_short_vol_ratio",
+)
 
 KLINE_COLUMNS: tuple[str, ...] = (
     "timestamp",
@@ -56,6 +68,7 @@ FUNDING_COLUMNS: tuple[str, ...] = (
 )
 
 _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+_BLOCKED_LOCK = threading.Lock()
 _BLOCKED_REST_HOSTS: set[str] = set()
 
 
@@ -110,7 +123,7 @@ def _has_csv_header(first_line: str) -> bool:
 
 
 def parse_vision_kline_zip(raw_bytes: bytes) -> pd.DataFrame:
-    """Parse a Binance Vision monthly/daily Futures kline zip into a clean DataFrame."""
+    """Parse a Binance Vision monthly/daily kline zip into a clean DataFrame."""
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         csv_names = [n for n in zf.namelist() if n.endswith(".csv")]
         if not csv_names:
@@ -204,6 +217,42 @@ def parse_vision_funding_zip(raw_bytes: bytes) -> pd.DataFrame:
     return out
 
 
+def parse_vision_metrics_zip(raw_bytes: bytes) -> pd.DataFrame:
+    """Parse a Binance Vision daily futures/um metrics zip (5m OI, top-trader L/S, taker vol)."""
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        csv_names = [n for n in zf.namelist() if n.endswith(".csv")]
+        if not csv_names:
+            return pd.DataFrame(columns=list(METRICS_COLUMNS))
+        with zf.open(csv_names[0]) as fh:
+            content = fh.read().decode("utf-8", errors="ignore")
+    if not content.strip():
+        return pd.DataFrame(columns=list(METRICS_COLUMNS))
+    raw_df = pd.read_csv(io.StringIO(content), low_memory=False)
+    if raw_df.empty or "create_time" not in raw_df.columns:
+        return pd.DataFrame(columns=list(METRICS_COLUMNS))
+    ts = pd.to_datetime(raw_df["create_time"], utc=True, errors="coerce")
+    if hasattr(ts.dt, "as_unit"):
+        ts = ts.dt.as_unit("ns")
+    out = pd.DataFrame({"timestamp": ts})
+    for col in METRICS_COLUMNS[1:]:
+        out[col] = pd.to_numeric(raw_df.get(col), errors="coerce").astype("float64")
+    # Downsample 5m metrics to 1h (last observation inside each hour) to stay lightweight & aligned
+    out = out.dropna(subset=["timestamp"]).sort_values("timestamp").set_index("timestamp")
+    out = out.resample("1h", label="left", closed="left").last().dropna(how="all").reset_index()
+    return out[list(METRICS_COLUMNS)]
+
+
+def clean_metrics_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame(columns=list(METRICS_COLUMNS))
+    out = df[list(METRICS_COLUMNS)].copy()
+    out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+    if hasattr(out["timestamp"].dt, "as_unit"):
+        out["timestamp"] = out["timestamp"].dt.as_unit("ns")
+    out = out.dropna(subset=["timestamp"]).drop_duplicates(subset=["timestamp"], keep="last").sort_values("timestamp").reset_index(drop=True)
+    return out
+
+
 def clean_klines_df(df: pd.DataFrame, timeframe: str, now_ms: int | None = None) -> pd.DataFrame:
     """Validate, drop unclosed/corrupt rows, deduplicate, and sort ascending."""
     if df is None or df.empty:
@@ -249,10 +298,10 @@ def compute_kline_gaps(df: pd.DataFrame, timeframe: str) -> tuple[int, float]:
     if df is None or len(df) < 2 or timeframe not in TIMEFRAME_TO_MS:
         return 0, 0.0
     tf_ms = TIMEFRAME_TO_MS[timeframe]
-    ts_ms = (pd.to_datetime(df["timestamp"], utc=True).astype("int64") // 1_000_000).to_numpy()
-    # Handle pandas ms-resolution fallback cleanly
-    if ts_ms.max() < 1e10:
-        ts_ms = pd.to_datetime(df["timestamp"], utc=True).astype("int64").to_numpy()
+    ts = pd.to_datetime(df["timestamp"], utc=True)
+    if hasattr(ts.dt, "as_unit"):
+        ts = ts.dt.as_unit("ns")
+    ts_ms = (ts.astype("int64") // 1_000_000).to_numpy()
     diffs = np.diff(np.sort(ts_ms))
     missing = np.maximum(0, (diffs // tf_ms) - 1)
     max_gap_h = float(diffs.max() / 3_600_000.0) if len(diffs) > 0 else 0.0
@@ -316,7 +365,7 @@ class SyncStats:
 
 
 class BinanceVisionDataLake:
-    """Async bulk + incremental 5-year Binance USDⓈ-M Futures Parquet data lake."""
+    """Async bulk + incremental 5-year Binance Vision Parquet data lake (Spot or Futures)."""
 
     def __init__(
         self,
@@ -326,26 +375,36 @@ class BinanceVisionDataLake:
         lookback_years: int = 5,
         concurrency: int = 24,
         use_rest_tail: bool = True,
-        vision_base_url: str = VISION_BASE_URL,
-        rest_base_url: str = PUBLIC_FAPI_URL,
+        vision_base_url: str | None = None,
+        rest_base_url: str | None = None,
+        market: str = "futures",
     ) -> None:
+        self.market = market.lower()
+        if self.market not in ("futures", "spot"):
+            raise ValueError(f"Unsupported market '{market}' (expected 'futures' or 'spot')")
         self.lake_dir = Path(lake_dir)
-        self.klines_dir = self.lake_dir / "klines"
+        self.klines_dir = self.lake_dir / ("spot_klines" if self.market == "spot" else "klines")
         self.funding_dir = self.lake_dir / "funding"
-        self.manifest_path = self.lake_dir / "manifest.json"
+        self.metrics_dir = self.lake_dir / "metrics"
+        self.manifest_path = self.lake_dir / ("spot_manifest.json" if self.market == "spot" else "manifest.json")
         self.symbols = [s.upper() for s in symbols]
         self.timeframes = tuple(timeframes)
         self.lookback_years = max(1, int(lookback_years))
         self.concurrency = max(1, int(concurrency))
         self.use_rest_tail = bool(use_rest_tail)
-        self.vision_base_url = vision_base_url.rstrip("/")
-        self.rest_base_url = rest_base_url.rstrip("/")
+        default_vis = SPOT_VISION_BASE_URL if self.market == "spot" else VISION_BASE_URL
+        default_rest = SPOT_REST_API_URL if self.market == "spot" else PUBLIC_FAPI_URL
+        self.vision_base_url = (vision_base_url or default_vis).rstrip("/")
+        self.rest_base_url = (rest_base_url or default_rest).rstrip("/")
 
     def kline_path(self, symbol: str, timeframe: str) -> Path:
         return self.klines_dir / f"{symbol.upper()}_{timeframe}.parquet"
 
     def funding_path(self, symbol: str) -> Path:
         return self.funding_dir / f"{symbol.upper()}.parquet"
+
+    def metrics_path(self, symbol: str) -> Path:
+        return self.metrics_dir / f"{symbol.upper()}.parquet"
 
     def load_klines(self, symbol: str, timeframe: str) -> pd.DataFrame | None:
         """Load cleaned Parquet klines (deriving `30m` losslessly from `15m`)."""
@@ -370,6 +429,17 @@ class BinanceVisionDataLake:
         try:
             df = pd.read_parquet(path, engine="pyarrow")
             return clean_funding_df(df)
+        except Exception as exc:
+            logger.warning("Failed reading %s: %s", path, exc)
+            return None
+
+    def load_metrics(self, symbol: str) -> pd.DataFrame | None:
+        path = self.metrics_path(symbol.upper())
+        if not path.exists():
+            return None
+        try:
+            df = pd.read_parquet(path, engine="pyarrow")
+            return clean_metrics_df(df)
         except Exception as exc:
             logger.warning("Failed reading %s: %s", path, exc)
             return None
@@ -423,23 +493,26 @@ class BinanceVisionDataLake:
         start_ms: int,
         now_ms: int,
     ) -> pd.DataFrame:
-        if self.rest_base_url in _BLOCKED_REST_HOSTS or not self.use_rest_tail:
+        with _BLOCKED_LOCK:
+            blocked = self.rest_base_url in _BLOCKED_REST_HOSTS
+        if blocked or not self.use_rest_tail:
             return pd.DataFrame(columns=list(KLINE_COLUMNS))
         tf_ms = TIMEFRAME_TO_MS[timeframe]
         cursor = start_ms
         chunks: list[list[Any]] = []
-        for _ in range(10):  # Cap to 10 pages (15,000 bars max) for tail sync
+        is_spot = self.market == "spot"
+        page_limit = 1000 if is_spot else 1500
+        path_ep = "/api/v3/klines" if is_spot else "/fapi/v1/klines"
+        for _ in range(15):
             if cursor + tf_ms > now_ms:
                 break
-            url = (
-                f"{self.rest_base_url}/fapi/v1/klines"
-                f"?symbol={symbol}&interval={timeframe}&startTime={cursor}&limit=1500"
-            )
+            url = f"{self.rest_base_url}{path_ep}?symbol={symbol}&interval={timeframe}&startTime={cursor}&limit={page_limit}"
             try:
                 async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                     WEIGHT_TRACKER.record(resp.headers)
                     if resp.status in (418, 451):
-                        _BLOCKED_REST_HOSTS.add(self.rest_base_url)
+                        with _BLOCKED_LOCK:
+                            _BLOCKED_REST_HOSTS.add(self.rest_base_url)
                         break
                     if resp.status != 200:
                         break
@@ -448,7 +521,7 @@ class BinanceVisionDataLake:
                         break
                     chunks.extend(rows)
                     last_open = int(rows[-1][0])
-                    if last_open <= cursor or len(rows) < 1500:
+                    if last_open <= cursor or len(rows) < page_limit:
                         break
                     cursor = last_open + tf_ms
             except Exception:
@@ -481,14 +554,17 @@ class BinanceVisionDataLake:
         symbol: str,
         start_ms: int,
     ) -> pd.DataFrame:
-        if self.rest_base_url in _BLOCKED_REST_HOSTS or not self.use_rest_tail:
+        with _BLOCKED_LOCK:
+            blocked = PUBLIC_FAPI_URL in _BLOCKED_REST_HOSTS
+        if blocked or not self.use_rest_tail or os.getenv("GITHUB_ACTIONS", "").lower() == "true":
             return pd.DataFrame(columns=list(FUNDING_COLUMNS))
-        url = f"{self.rest_base_url}/fapi/v1/fundingRate?symbol={symbol}&startTime={start_ms}&limit=1000"
+        url = f"{PUBLIC_FAPI_URL}/fapi/v1/fundingRate?symbol={symbol}&startTime={start_ms}&limit=1000"
         try:
             async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
                 WEIGHT_TRACKER.record(resp.headers)
                 if resp.status in (418, 451):
-                    _BLOCKED_REST_HOSTS.add(self.rest_base_url)
+                    with _BLOCKED_LOCK:
+                        _BLOCKED_REST_HOSTS.add(PUBLIC_FAPI_URL)
                     return pd.DataFrame(columns=list(FUNDING_COLUMNS))
                 if resp.status != 200:
                     return pd.DataFrame(columns=list(FUNDING_COLUMNS))
@@ -551,8 +627,9 @@ class BinanceVisionDataLake:
             start_ym = (last_d.year, last_d.month)
         else:
             start_ym = _shift_months(today, -(self.lookback_years * 12))
+        funding_base = VISION_BASE_URL if "data.binance.vision" in self.vision_base_url else self.vision_base_url
         return [
-            f"{self.vision_base_url}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{y:04d}-{m:02d}.zip"
+            f"{funding_base}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{y:04d}-{m:02d}.zip"
             for y, m in _iter_months(start_ym, prev_month_end)
         ]
 
@@ -743,7 +820,8 @@ class BinanceVisionDataLake:
         stats.date_max = max(all_max_dates) if all_max_dates else None
 
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "market": self.market,
             "synced_at": now_dt.isoformat(),
             "lookback_years": self.lookback_years,
             "symbols_requested": len(self.symbols),
@@ -762,7 +840,8 @@ class BinanceVisionDataLake:
         }
         atomic_write_json(manifest, self.manifest_path)
         logger.info(
-            "Data lake synced: %d/%d symbols | %d candles (+%d new) | %d funding (+%d new) | %d gaps | %s -> %s",
+            "Data lake (%s) synced: %d/%d symbols | %d candles (+%d new) | %d funding (+%d new) | %d gaps | %s -> %s",
+            self.market,
             all_synced,
             len(merged_entries),
             all_candles,
@@ -779,15 +858,83 @@ class BinanceVisionDataLake:
         """Synchronous entrypoint wrapping `sync_async()`."""
         return asyncio.run(self.sync_async(now_utc=now_utc))
 
+    async def _sync_symbol_metrics(
+        self,
+        session: aiohttp.ClientSession,
+        sem: asyncio.Semaphore,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        stats: SyncStats,
+    ) -> int:
+        path = self.metrics_path(symbol)
+        existing = self.load_metrics(symbol)
+        frames: list[pd.DataFrame] = []
+        if existing is not None and not existing.empty:
+            frames.append(existing)
+            last_d = existing["timestamp"].iloc[-1].to_pydatetime().astimezone(timezone.utc).date()
+            start_d = max(start_date, last_d)
+        else:
+            start_d = start_date
+        urls = [
+            f"{VISION_BASE_URL}/daily/metrics/{symbol}/{symbol}-metrics-{d.isoformat()}.zip"
+            for d in _iter_days(start_d, end_date)
+        ]
+        if urls:
+            payloads = await asyncio.gather(*(self._fetch_bytes(session, sem, u, stats) for u in urls))
+            for raw in payloads:
+                if not raw:
+                    continue
+                try:
+                    parsed = parse_vision_metrics_zip(raw)
+                    if not parsed.empty:
+                        frames.append(parsed)
+                except Exception as exc:
+                    stats.http_errors += 1
+                    logger.debug("Corrupt metrics zip for %s: %s", symbol, exc)
+        if not frames:
+            return 0
+        merged = clean_metrics_df(pd.concat(frames, ignore_index=True))
+        if not merged.empty:
+            atomic_write_parquet(merged, path)
+            return len(merged)
+        return 0
+
+    async def sync_metrics_async(
+        self,
+        start_date: date | None = None,
+        now_utc: datetime | None = None,
+    ) -> dict[str, int]:
+        """Sync daily futures/um metrics (OI, top-trader L/S, taker vol) resampled to 1h."""
+        now_dt = now_utc or datetime.now(timezone.utc)
+        end_d = now_dt.date() - timedelta(days=1)
+        s_date = start_date or date(2023, 6, 1)
+        stats = SyncStats()
+        out: dict[str, int] = {}
+        connector = aiohttp.TCPConnector(limit=self.concurrency, ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=20)
+        sem = asyncio.Semaphore(self.concurrency)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            for sym in self.symbols:
+                rows = await self._sync_symbol_metrics(session, sem, sym, s_date, end_d, stats)
+                out[sym] = rows
+                logger.info("Metrics %s: %d hourly rows (404s=%d)", sym, rows, stats.http_404_skipped)
+        return out
+
+    def sync_metrics(self, start_date: date | None = None, now_utc: datetime | None = None) -> dict[str, int]:
+        return asyncio.run(self.sync_metrics_async(start_date=start_date, now_utc=now_utc))
+
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Sync 5-year Binance USDⓈ-M Futures Parquet data lake")
+    p = argparse.ArgumentParser(description="Sync 5-year Binance Vision Parquet data lake (Spot or Futures)")
+    p.add_argument("--market", choices=["spot", "futures"], default="spot", help="Kline market source (default: spot)")
     p.add_argument("--years", type=int, default=5, help="Lookback years (default: 5)")
     p.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR, help="Output directory for Parquet lake")
     p.add_argument("--symbols", nargs="+", default=None, help="Override symbol list")
-    p.add_argument("--timeframes", nargs="+", default=list(LAKE_TIMEFRAMES), help="Kline timeframes")
+    p.add_argument("--timeframes", nargs="+", default=["1h", "4h"], help="Kline timeframes")
     p.add_argument("--concurrency", type=int, default=24, help="Max concurrent HTTP downloads")
     p.add_argument("--no-rest-tail", action="store_true", help="Skip REST tail catch-up (Vision zips only)")
+    p.add_argument("--sync-metrics", action="store_true", help="Also sync daily OI/L-S/taker metrics from 2023-06")
     return p.parse_args()
 
 
@@ -801,8 +948,11 @@ def main() -> None:
         lookback_years=args.years,
         concurrency=args.concurrency,
         use_rest_tail=not args.no_rest_tail,
+        market=args.market,
     )
     lake.sync()
+    if args.sync_metrics:
+        lake.sync_metrics()
 
 
 if __name__ == "__main__":
