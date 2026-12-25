@@ -1406,10 +1406,10 @@ class MLMetaRanker:
                     if k in preds and w > 0.0:
                         num += w * preds[k]
                         den += w
-                if den > 0.0:
+                required = {k for k, w in self.ensemble_weights.items() if w > 0.0}
+                if den > 0.0 and required.issubset(preds) and all(np.isfinite(preds[k]) for k in required):
                     preds["ensemble"] = float(num / den)
-            if "ensemble" not in preds and preds:
-                preds["ensemble"] = float(np.mean(list(preds.values())))
+            # Never substitute shadow models for a missing calling component.
             return {k: float(v) for k, v in preds.items()}
 
         p_ens, p_lr, _ = self.predict_components(x_arr)
