@@ -1,22 +1,12 @@
-"""Institutional-Grade Confluence Signal Engine for Binance USDⓈ-M Futures & Spot.
+"""AI/ML Confluence Signal Engine v3 for Binance USDⓈ-M Futures & Spot.
 
-Backtest-validated on 60-day real market data across 10 high-liquidity pairs
-(net of 0.08% round-trip Futures taker fees):
-- Primary: 30m Trend-Pullback Confluence (HTF 4h + BTC beta guard, Score >= 80)
-  -> ~53.8% win rate, 1.80 Profit Factor, +0.375R avg expectancy (H1 PF 2.00 / H2 PF 1.62)
-- Secondary: 1h Trend-Pullback Confluence (HTF 4h + BTC beta guard, Score >= 80)
-  -> ~53.3% win rate, 1.71 Profit Factor, +0.334R avg expectancy (H1 PF 2.11 / H2 PF 1.34)
-- Optional high-bar Breakout: only fires when Confluence Score >= 86 (Grade A/A+)
-
-Key upgrades:
-- Parallel ThreadPoolExecutor fetching (10 pairs scanned in ~5 seconds!)
-- Smart endpoint routing (skips geo-blocked fapi on US GitHub Actions runners)
-- Live Perpetual Funding Rate check (OKX/Binance public) for crowded-trade warnings
-- Structural swing-low/high Stop Loss + ATR buffer (capped <= 10% isolated margin risk)
-- Fee-aware Net R:R Targets (TP1 1.5R, TP2 2.5R, TP3 3.5R) with exact wallet sizing guide
-- BTC-correlation top-N cap (max 2 strongest setups per scan — no spam!)
-- Per-symbol cooldown & deduplication via signal_state.json
-- Clean, tap-to-copy iPhone Telegram UI/UX with IST timestamps
+Features:
+- 30 verified pairs across Binance Spot, Binance USDⓈ-M Futures & OKX SWAP (30m/1h + 4h HTF/BTC)
+- Asyncio + aiohttp concurrent batch kline fetcher (semaphore rate-guarded, ThreadPool fallback)
+- Closed-candle integrity guard (never evaluates forming candles)
+- Pure-NumPy 31-feature ML ensemble (L2 LogReg + shallow GBDT) + live whale/orderbook/basis/macro/X intel
+- 48h per-ticker same-direction lock with flip-only invalidation (LONG <-> SHORT)
+- Atomic state persistence & Telegram HTML cards with Binance Futures / TradingView inline URL buttons
 """
 
 from __future__ import annotations
@@ -25,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import random
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -33,7 +24,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import requests
 
@@ -41,10 +31,12 @@ from config import (
     BASE_DIR,
     MAINTENANCE_MARGIN_RATE,
     PUBLIC_FAPI_URL,
+    SIGNAL_SYMBOLS,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
+    TIMEFRAME_TO_MS,
 )
-from data_fetcher import fetch_futures_klines
+from data_fetcher import fetch_klines_batch
 from indicators import (
     adx,
     atr,
@@ -61,6 +53,7 @@ from logger_setup import setup_logger
 from market_intel import (
     CoinDerivatives,
     MacroIntel,
+    _fmt_compact_usd,
     _html_escape,
     analyze_derivative_warnings,
     analyze_headline_warnings,
@@ -76,16 +69,7 @@ logger = logging.getLogger("binance_futures_bot.signal_bot")
 
 STATE_FILE = BASE_DIR / "signal_state.json"
 IST = timezone(timedelta(hours=5, minutes=30))
-
-# 30 verified high-liquidity pairs active across Binance Spot, Binance USDⓈ-M Futures, and OKX SWAP
-SIGNAL_SYMBOLS: list[str] = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
-    "NEARUSDT", "DOGEUSDT", "TRXUSDT", "ADAUSDT", "SUIUSDT",
-    "UNIUSDT", "LTCUSDT", "LINKUSDT", "AVAXUSDT", "AAVEUSDT",
-    "ARBUSDT", "INJUSDT", "ALGOUSDT", "FETUSDT", "HBARUSDT",
-    "XLMUSDT", "BCHUSDT", "ICPUSDT", "OPUSDT", "FILUSDT",
-    "RENDERUSDT", "DOTUSDT", "TIAUSDT", "APTUSDT", "ATOMUSDT",
-]
+__all__ = ["SIGNAL_SYMBOLS", "ACTIVE_TIMEFRAMES", "TradeSignal", "scan_market_once"]
 
 # Empirically best timeframes (no 5m noise, no 4h slowness; 4h used as HTF confirmation)
 ACTIVE_TIMEFRAMES: list[str] = ["30m", "1h"]
@@ -208,6 +192,8 @@ class TradeSignal:
     intel_delta: float = 0.0
     conviction_score: float = 0.0
     ai_thesis: str = ""
+    vol_24h_usd: float | None = None
+    regime_label: str = ""
 
 
 def _macd_histogram(series: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9) -> pd.Series:
@@ -314,7 +300,21 @@ def evaluate_symbol_timeframe(
     if len(df) < 210:
         return None
 
-    closed = df.iloc[:-1]
+    # Strictly exclude forming candle: drop iloc[-1] unless its close time is already <= now
+    tf_ms = TIMEFRAME_TO_MS.get(timeframe, 1_800_000)
+    last_ts = df["timestamp"].iloc[-1] if "timestamp" in df.columns else None
+    is_last_closed = False
+    if last_ts is not None and pd.notna(last_ts):
+        try:
+            open_ms = int(pd.Timestamp(last_ts).timestamp() * 1000)
+            now_ms = int(time.time() * 1000)
+            # Only treat iloc[-1] as closed for live recent candles (<4h old) when rollover lagged;
+            # historical/synthetic backtest frames always drop iloc[-1] as the simulated live bar.
+            if 0 <= (now_ms - open_ms) < 4 * 3_600_000 and now_ms >= open_ms + tf_ms + 2000:
+                is_last_closed = True
+        except (ValueError, TypeError, OverflowError):
+            is_last_closed = False
+    closed = df if is_last_closed else df.iloc[:-1]
     live_price = float(df["close"].iloc[-1])
 
     close = closed["close"]
@@ -605,7 +605,7 @@ def evaluate_symbol_timeframe(
     expected_r = 0.0
     if ml_model is not None and ml_model.loaded:
         try:
-            utc_hour = int(pd.to_datetime(bar_ts, utc=True).hour)
+            utc_hour = int(closed["timestamp"].iloc[i].hour)
         except Exception:
             utc_hour = datetime.now(timezone.utc).hour
         feat_vec = extract_feature_vector(
@@ -651,6 +651,22 @@ def evaluate_symbol_timeframe(
         ml_gbdt_prob = round(p_gb, 3) if p_gb is not None else None
         fee_r = (entry * ROUND_TRIP_FEE_RATE) / stop_dist if stop_dist > 0 else 0.08
         expected_r = round(ml_model.expected_value_r(ml_prob, fee_r=fee_r), 3)
+
+    # Zero-cost 24h quote volume & concise market regime label
+    bars_24h = max(1, int(86_400_000 / tf_ms))
+    vol_24h_usd: float | None = None
+    if "quote_volume" in closed.columns and len(closed) >= bars_24h:
+        qv = pd.to_numeric(closed["quote_volume"].iloc[-bars_24h:], errors="coerce").sum()
+        if pd.notna(qv) and qv > 0:
+            vol_24h_usd = float(qv)
+    if atr_med_v > 0 and (atr_v / atr_med_v) >= 2.0:
+        regime_label = "High Vol"
+    elif adx_v >= 24.0:
+        regime_label = "Trending"
+    elif adx_v <= 18.0 or er_v < 0.20:
+        regime_label = "Chop"
+    else:
+        regime_label = "Mixed"
 
     return TradeSignal(
         symbol=symbol,
@@ -698,6 +714,8 @@ def evaluate_symbol_timeframe(
         efficiency_ratio=round(er_v, 2),
         mkt_breadth=round(mkt_breadth, 2),
         taker_delta_1=round(td1_v, 2),
+        vol_24h_usd=vol_24h_usd,
+        regime_label=regime_label,
     )
 
 
@@ -746,6 +764,19 @@ def _ml_edge_badge(prob: float) -> str:
     return "⚠️ Low Edge"
 
 
+def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
+    """Build 1-tap Telegram inline URL buttons for Binance Futures & TradingView perp chart."""
+    sym = symbol.upper().replace("/", "").replace(":USDT", "")
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "📈 Binance Futures", "url": f"https://www.binance.com/en/futures/{sym}"},
+                {"text": "📊 TradingView", "url": f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}.P"},
+            ]
+        ]
+    }
+
+
 def format_signal_card(s: TradeSignal) -> str:
     """Render a crisp, zero-wrap, tap-to-copy iPhone Telegram trade card."""
     dec = _price_decimals(s.entry)
@@ -773,6 +804,7 @@ def format_signal_card(s: TradeSignal) -> str:
     else:
         grade_note = ""
 
+    regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
     ml_badge = _ml_edge_badge(s.ml_prob)
     ml_line = (
@@ -783,24 +815,25 @@ def format_signal_card(s: TradeSignal) -> str:
     skip_pct = max(0.3, min(0.8, round(s.atr_pct * 0.5, 1)))
     valid_str = _format_validity(s.validity_mins)
     plan_line = _build_dynamic_plan(s)
+    v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
 
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}]\n"
-        f"{s.setup_type} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
+        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📍 <b>ENTRY</b>  <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
         f"    Now: <code>{_fmt_price(s.entry, dec)}</code>\n"
         f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
-        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  (+{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  (+{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (+{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  (1.5R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
+        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  (2.5R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (3.5R | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
         f"{thesis_line}"
         f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({grade_risk:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 4H <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
-        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>\n"
+        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
         f"{warn_block}\n\n"
         f"💡 {plan_line}\n"
@@ -823,14 +856,16 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
     if len(state) > 300:
         meta_keys = {k: v for k, v in state.items() if k.startswith("__")}
         other_items = [(k, v) for k, v in state.items() if not k.startswith("__")]
-        # Keep most recently sent ticker cooldown records and ALWAYS preserve __ledger__/__daily__
+        # Keep most recently sent ticker cooldown records and ALWAYS preserve __ledger__
         other_items.sort(
             key=lambda kv: float(kv[1].get("sent_at", 0.0)) if isinstance(kv[1], dict) else 0.0
         )
         kept = dict(other_items[-max(1, 300 - len(meta_keys)):])
         kept.update(meta_keys)
         state = kept
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    tmp_path = path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 _TG_SESSION: requests.Session | None = None
@@ -847,40 +882,50 @@ def _get_tg_session() -> requests.Session:
     return _TG_SESSION
 
 
-def send_telegram_alert(token: str, chat_id: str, text: str) -> bool:
+def send_telegram_alert(
+    token: str,
+    chat_id: str,
+    text: str,
+    reply_markup: dict[str, Any] | None = None,
+    max_retries: int = 2,
+) -> bool:
     if not token or not chat_id:
         logger.warning("TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not set; printing signal only.")
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    try:
-        resp = _get_tg_session().post(
-            url,
-            json={
-                "chat_id": chat_id,
-                "text": text[:4000],
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=12,
-        )
-        if resp.status_code != 200:
+    payload: dict[str, Any] = {
+        "chat_id": chat_id,
+        "text": text[:4000],
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            resp = _get_tg_session().post(url, json=payload, timeout=12)
+            if resp.status_code == 200:
+                return True
+            if resp.status_code == 429 and attempt < max_retries:
+                try:
+                    retry_after = float(resp.json().get("parameters", {}).get("retry_after", 2.0))
+                except (ValueError, TypeError):
+                    retry_after = 2.0
+                time.sleep(min(10.0, max(0.5, retry_after)))
+                continue
+            if resp.status_code >= 500 and attempt < max_retries:
+                time.sleep(1.0 * random.uniform(0.5, 1.0))
+                continue
             logger.error("Telegram API HTTP %d: %s", resp.status_code, resp.text[:250])
             return False
-        return True
-    except requests.RequestException as exc:
-        logger.error("Telegram send error: %s", exc)
-        return False
-
-
-def _get_daily_count(state: dict[str, Any], today_key: str) -> int:
-    rec = state.get("__daily__")
-    if isinstance(rec, dict) and rec.get("date") == today_key:
-        return int(rec.get("count", 0))
-    return 0
-
-
-def _bump_daily_count(state: dict[str, Any], today_key: str, count: int) -> None:
-    state["__daily__"] = {"date": today_key, "count": count}
+        except requests.RequestException as exc:
+            if attempt < max_retries:
+                time.sleep(0.8 * random.uniform(0.5, 1.0))
+                continue
+            logger.error("Telegram send error: %s", exc)
+            return False
+    return False
 
 
 def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int, int]:
@@ -1236,37 +1281,21 @@ def scan_market_once(
                 needed_pairs.add((sym, htf))
     needed_pairs.add(("BTCUSDT", "4h"))
 
-    data_cache: dict[tuple[str, str], pd.DataFrame] = {}
-
-    def _fetch(pair: tuple[str, str]) -> tuple[tuple[str, str], pd.DataFrame | None]:
-        sym, tf = pair
-        try:
-            df = fetch_futures_klines(
-                symbol=sym,
-                interval=tf,
-                days=LOOKBACK_DAYS.get(tf, 20),
-                base_url=PUBLIC_FAPI_URL,
-                use_cache=False,
-            )
-            return pair, df
-        except Exception as exc:
-            logger.warning("Fetch failed %s %s: %s", sym, tf, exc)
-            return pair, None
-
-    # Launch macro/TradFi/stablecoin/ETH-BTC fetch CONCURRENTLY with all 90 kline fetches
+    # Launch macro/TradFi/stablecoin/ETH-BTC fetch CONCURRENTLY with asyncio+aiohttp batch kline fetch
     # so macro intel finishes in 0ms extra wall-clock time on the critical path.
     macro: MacroIntel | None = None
-    with ThreadPoolExecutor(max_workers=31) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         macro_future = pool.submit(fetch_macro_intel)
-        kline_futures = [pool.submit(_fetch, p) for p in needed_pairs]
-        for fut in as_completed(kline_futures):
-            pair, df = fut.result()
-            if df is not None and not df.empty:
-                data_cache[pair] = df
+        data_cache = fetch_klines_batch(
+            pairs=sorted(needed_pairs),
+            lookback_days=LOOKBACK_DAYS,
+            base_url=PUBLIC_FAPI_URL,
+            max_concurrency=25,
+        )
 
         fetch_ms = (time.monotonic() - t0) * 1000.0
         live_record = _update_live_ledger(state, data_cache, now_ts)
-        active_map, active_risk, total_open = _get_live_position_map(state)
+        active_map, active_risk, _total_open = _get_live_position_map(state)
         available_slots: int | None = (
             max(0, MAX_ACTIVE_LIVE_ORDERS - active_risk)
             if MAX_ACTIVE_LIVE_ORDERS > 0
@@ -1286,13 +1315,15 @@ def scan_market_once(
             if prev_24h > 0:
                 btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
 
-        # Zero-cost cross-sectional market breadth (% of universe bullish on 4H) & BTC returns
+        # Zero-cost cross-sectional market breadth (% of universe bullish on 4H) & cached HTF bias
+        htf_bias_map: dict[tuple[str, str], int] = {}
         bull_4h = 0
         total_4h = 0
         for sym in symbols:
             h_df = data_cache.get((sym, "4h"))
             if h_df is not None and len(h_df) >= 55:
                 b = compute_ema_bias(h_df)
+                htf_bias_map[(sym, "4h")] = b
                 total_4h += 1
                 if b > 0:
                     bull_4h += 1
@@ -1311,7 +1342,12 @@ def scan_market_once(
                 if df is None:
                     continue
                 htf_name = HTF_MAP.get(tf)
-                htf_bias = compute_ema_bias(data_cache.get((sym, htf_name))) if htf_name else 0
+                if htf_name:
+                    if (sym, htf_name) not in htf_bias_map:
+                        htf_bias_map[(sym, htf_name)] = compute_ema_bias(data_cache.get((sym, htf_name)))
+                    htf_bias = htf_bias_map[(sym, htf_name)]
+                else:
+                    htf_bias = 0
                 br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
                 sig = evaluate_symbol_timeframe(
                     symbol=sym,
@@ -1370,7 +1406,6 @@ def scan_market_once(
         for c in stage1_candidates:
             if c.symbol in seen_s1:
                 continue
-            # When portfolio is full (10/10), still allow overrides that replace an existing slot
             if available_slots == 0 and (c.symbol, c.timeframe) not in override_reasons:
                 continue
             shortlist.append(c)
@@ -1393,7 +1428,6 @@ def scan_market_once(
                 macro = MacroIntel(mkt_breadth_4h_pct=mkt_breadth * 100.0)
 
     # --- STAGE 2: Real-Time Whale, Orderbook, Basis, Macro & X/News Re-Ranking ---
-    daily_count = _get_daily_count(state, today_key)
     coin_intel_map: dict[str, CoinDerivatives] = {}
     if shortlist:
         with ThreadPoolExecutor(max_workers=min(len(shortlist), 8)) as pool:
@@ -1458,6 +1492,7 @@ def scan_market_once(
         sig.daily_slot = ""
 
         card = format_signal_card(sig)
+        markup = build_signal_reply_markup(sig.symbol)
         logger.info(
             "ALERT [%s %d | ML %.1f%% | Intel %+.1f | Conv %.1f%s]: %s %s %s (%s) lev=%dx",
             sig.grade, sig.score, sig.ml_prob * 100.0, sig.intel_delta, sig.conviction_score,
@@ -1476,19 +1511,13 @@ def scan_market_once(
             "setup": sig.setup_type,
             "tf": sig.timeframe,
         }
-        sent_ok = send_telegram_alert(token, chat_id, card) if send_telegram else True
+        sent_ok = send_telegram_alert(token, chat_id, card, reply_markup=markup) if send_telegram else True
         if sent_ok:
             if ov is not None:
-                inv_n = _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, now_ts)
-                active_risk = max(0, active_risk - inv_n)
-                total_open = max(0, total_open - inv_n)
+                _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, now_ts)
             state[sig.symbol] = record
             _record_ledger_entry(state, sig, now_ts)
-            active_risk += 1
-            total_open += 1
-            daily_count += 1
             sent_count += 1
-            _bump_daily_count(state, today_key, daily_count)
 
     save_state(state, state_path)
     elapsed = time.monotonic() - t0

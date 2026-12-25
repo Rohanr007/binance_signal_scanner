@@ -469,7 +469,7 @@ class MLMetaRanker:
         return p_lr
 
     def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.08) -> float:
-        """Conservative Expected Value in R-multiples assuming 50% booked at TP1, BE stop."""
+        """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""
         avg_win_r = 0.5 * tp1_r + 0.5 * (tp2_r * 0.5)
         return (p_win * avg_win_r) - ((1.0 - p_win) * 1.0) - fee_r
 

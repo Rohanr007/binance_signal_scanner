@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 import pandas as pd
@@ -12,12 +12,20 @@ from indicators import adx, atr, bollinger_bands, donchian_channel, ema, rsi, sm
 from regime import MarketRegime, MarketRegimeDetector, RegimeConfig
 
 
+def _timestamps_to_ns(ts_series: pd.Series) -> np.ndarray:
+    """Normalize UTC timestamps to int64 nanoseconds across pandas ms/ns dtypes."""
+    dt = pd.to_datetime(ts_series, utc=True)
+    if hasattr(dt.dt, "as_unit"):
+        return dt.dt.as_unit("ns").astype("int64").to_numpy()
+    return dt.astype("int64").to_numpy()
+
+
 def _align_htf_trend(df: pd.DataFrame, htf_df: pd.DataFrame | None, fast: int = 20, slow: int = 50) -> pd.Series:
     """Align higher-timeframe EMA trend bias onto df index without lookahead."""
     if htf_df is None or htf_df.empty or "timestamp" not in df.columns or "timestamp" not in htf_df.columns:
         return pd.Series(0, index=df.index, dtype="int8")
 
-    htf = htf_df[["timestamp", "close"]].copy().sort_values("timestamp")
+    htf = htf_df[["timestamp", "close"]].drop_duplicates(subset=["timestamp"]).sort_values("timestamp").copy()
     htf["htf_ema_fast"] = ema(htf["close"], fast)
     htf["htf_ema_slow"] = ema(htf["close"], slow)
     htf["htf_bias"] = np.where(
@@ -27,21 +35,17 @@ def _align_htf_trend(df: pd.DataFrame, htf_df: pd.DataFrame | None, fast: int = 
     )
     # Shift by 1 closed HTF bar so execution TF only sees completed HTF candle
     htf["htf_bias"] = htf["htf_bias"].shift(1).fillna(0).astype("int8")
+    htf["_ts"] = _timestamps_to_ns(htf["timestamp"])
 
-    base = df[["timestamp"]].copy().sort_values("timestamp")
-    merged = pd.merge_asof(
-        base,
-        htf[["timestamp", "htf_bias"]],
-        on="timestamp",
-        direction="backward",
-    )
-    merged.index = base.index
-    return merged["htf_bias"].reindex(df.index).fillna(0).astype("int8")
+    base = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(len(df))}).sort_values("_ts")
+    merged = pd.merge_asof(base, htf[["_ts", "htf_bias"]], on="_ts", direction="backward")
+    vals = merged.sort_values("_pos")["htf_bias"].fillna(0).to_numpy(dtype="int8")
+    return pd.Series(vals, index=df.index, dtype="int8")
 
 
 class BaseStrategy(ABC):
     name: str = "base"
-    default_params: dict[str, Any] = {}
+    default_params: ClassVar[dict[str, Any]] = {}
 
     def __init__(self, params: dict[str, Any] | None = None) -> None:
         self.params = {**self.default_params, **(params or {})}
@@ -57,7 +61,7 @@ class TrendFollowingStrategy(BaseStrategy):
     """Multi-timeframe EMA (20/50/200) + ADX trend filter + ATR trailing stop."""
 
     name = "trend_following"
-    default_params: dict[str, Any] = {
+    default_params: ClassVar[dict[str, Any]] = {
         "ema_fast": 20,
         "ema_mid": 50,
         "ema_slow": 200,
@@ -135,7 +139,7 @@ class MeanReversionStrategy(BaseStrategy):
     """Bollinger Bands + RSI oversold/overbought reversal, active only in ranging ADX."""
 
     name = "mean_reversion"
-    default_params: dict[str, Any] = {
+    default_params: ClassVar[dict[str, Any]] = {
         "bb_period": 20,
         "bb_std": 2.0,
         "rsi_period": 14,
@@ -189,7 +193,7 @@ class BreakoutMomentumStrategy(BaseStrategy):
     """Donchian Channel breakout with volume confirmation and ATR trailing stop."""
 
     name = "breakout_momentum"
-    default_params: dict[str, Any] = {
+    default_params: ClassVar[dict[str, Any]] = {
         "donchian_period": 20,
         "exit_period": 10,
         "volume_period": 20,
@@ -241,7 +245,7 @@ class RegimeAdaptiveHybridStrategy(BaseStrategy):
     """Switches between Trend-Following and Mean Reversion based on ADX & volatility regime."""
 
     name = "regime_adaptive_hybrid"
-    default_params: dict[str, Any] = {
+    default_params: ClassVar[dict[str, Any]] = {
         "ema_fast": 20,
         "ema_mid": 50,
         "ema_slow": 200,

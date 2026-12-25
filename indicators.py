@@ -54,14 +54,17 @@ def adx(df: pd.DataFrame, period: int = 14) -> tuple[pd.Series, pd.Series, pd.Se
     plus_di = 100.0 * (_wilder_rma(plus_dm, period) / atr_val)
     minus_di = 100.0 * (_wilder_rma(minus_dm, period) / atr_val)
 
-    di_sum = (plus_di + minus_di).replace(0.0, np.nan)
-    dx = 100.0 * (plus_di - minus_di).abs() / di_sum
-    adx_val = _wilder_rma(dx.fillna(0.0), period)
+    di_sum = plus_di + minus_di
+    dx = (100.0 * (plus_di - minus_di).abs() / di_sum.replace(0.0, np.nan))
+    # Leave leading warmup NaNs intact so Wilder's RMA is not biased toward 0;
+    # only fill 0.0 when both DIs are computed and literally equal to 0 (flat market).
+    dx = dx.where(di_sum != 0.0, 0.0)
+    adx_val = _wilder_rma(dx, period)
     return adx_val, plus_di, minus_di
 
 
 def rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    """Relative Strength Index (Wilder smoothing)."""
+    """Relative Strength Index (Wilder smoothing; handles 100/0/50 edge cases and warmup NaNs)."""
     delta = series.diff()
     gain = delta.clip(lower=0.0)
     loss = (-delta).clip(lower=0.0)
@@ -71,13 +74,16 @@ def rsi(series: pd.Series, period: int = 14) -> pd.Series:
 
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi_val = 100.0 - (100.0 / (1.0 + rs))
-    return rsi_val.fillna(50.0).where(series.notna(), np.nan)
+    # Pure rally (avg_loss == 0, avg_gain > 0) -> 100.0; flat (both == 0) -> 50.0; warmup stays NaN
+    rsi_val = rsi_val.where(~((avg_loss == 0.0) & (avg_gain > 0.0)), 100.0)
+    rsi_val = rsi_val.where(~((avg_loss == 0.0) & (avg_gain == 0.0)), 50.0)
+    return rsi_val.where(series.notna() & avg_gain.notna() & avg_loss.notna(), np.nan)
 
 
 def bollinger_bands(
     series: pd.Series, period: int = 20, std_dev: float = 2.0
 ) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
-    """Bollinger Bands: (upper, middle, lower, bandwidth)."""
+    """Bollinger Bands using population std (ddof=0, matching TradingView/TA-Lib)."""
     mid = sma(series, period)
     std = series.rolling(window=period, min_periods=period).std(ddof=0)
     upper = mid + std_dev * std
@@ -97,8 +103,9 @@ def donchian_channel(
 
 
 def realized_volatility(series: pd.Series, period: int = 20) -> pd.Series:
-    """Rolling standard deviation of log returns."""
-    log_ret = np.log(series / series.shift(1))
+    """Rolling population std dev of log returns (guarded against non-positive prices)."""
+    pos = series.where(series > 0.0, np.nan)
+    log_ret = np.log(pos / pos.shift(1))
     return log_ret.rolling(window=period, min_periods=period).std(ddof=0)
 
 

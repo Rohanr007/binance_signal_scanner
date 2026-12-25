@@ -27,10 +27,19 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
 
-      - name: Install lightweight dependencies
-        run: pip install "numpy>=1.26.0,<3.0.0" "pandas>=2.1.0,<3.0.0" "requests>=2.31.0,<3.0.0" "python-dotenv>=1.0.0"
+      - name: Cache Python virtualenv
+        id: venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: scanner-venv-py312-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies (cache miss only)
+        if: steps.venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install --no-cache-dir -r requirements.txt
 
       - name: Restore signal cooldown state
         uses: actions/cache@v4
@@ -40,14 +49,15 @@ jobs:
           restore-keys: |
             signal-state-v2-
 
-      - name: Run Confluence Signal Engine (v2)
+      - name: Run Confluence Signal Engine (v3)
         env:
+          HEARTBEAT: ${{ inputs.heartbeat }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINGLASS_API_KEY: ${{ secrets.COINGLASS_API_KEY }}
         run: |
-          if [ "${{ github.event.inputs.heartbeat }}" = "true" ]; then
-            python3 signal_bot.py --heartbeat
+          if [ "$HEARTBEAT" = "true" ]; then
+            .venv/bin/python signal_bot.py --heartbeat
           else
-            python3 signal_bot.py
+            .venv/bin/python signal_bot.py
           fi

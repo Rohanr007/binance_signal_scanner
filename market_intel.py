@@ -27,7 +27,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
 from urllib.parse import quote_plus
 
 import requests
@@ -47,8 +46,18 @@ _INTEL_TL = threading.local()
 def _get_session() -> requests.Session:
     s = getattr(_INTEL_TL, "session", None)
     if s is None:
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+
+        retry = Retry(
+            total=1,
+            backoff_factor=0.35,
+            status_forcelist=(429, 502, 503, 504),
+            allowed_methods=("GET",),
+            respect_retry_after_header=True,
+        )
         s = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
         s.mount("https://", adapter)
         s.headers.update(HTTP_HEADERS)
         _INTEL_TL.session = s

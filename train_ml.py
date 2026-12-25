@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from config import PUBLIC_FAPI_URL
+from config import PUBLIC_FAPI_URL, SIGNAL_SYMBOLS as TRAIN_SYMBOLS
 from data_fetcher import fetch_futures_klines
 from indicators import (
     adx,
@@ -46,15 +46,6 @@ from ml_ranker import (
 )
 
 logger = logging.getLogger("binance_futures_bot.train_ml")
-
-TRAIN_SYMBOLS: list[str] = [
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
-    "NEARUSDT", "DOGEUSDT", "TRXUSDT", "ADAUSDT", "SUIUSDT",
-    "UNIUSDT", "LTCUSDT", "LINKUSDT", "AVAXUSDT", "AAVEUSDT",
-    "ARBUSDT", "INJUSDT", "ALGOUSDT", "FETUSDT", "HBARUSDT",
-    "XLMUSDT", "BCHUSDT", "ICPUSDT", "OPUSDT", "FILUSDT",
-    "RENDERUSDT", "DOTUSDT", "TIAUSDT", "APTUSDT", "ATOMUSDT",
-]
 TIMEFRAMES: list[str] = ["30m", "1h"]
 LOOKBACK_DAYS: int = 90
 FEE_RT: float = 0.0008  # 0.08% round-trip taker fee
@@ -200,16 +191,11 @@ def _build_samples_for_pair(
         long_sweep = (float(np.min(lows[max(0, i - 3):i + 1])) < prior_low_15) and (closes[i] > prior_low_15)
         short_sweep = (float(np.max(highs[max(0, i - 3):i + 1])) > prior_high_15) and (closes[i] < prior_high_15)
 
-        bw_prev = bb_bw_a[i - 1] if (i >= 1 and np.isfinite(bb_bw_a[i - 1])) else bb_bw_a[i]
-        squeeze_on = np.isfinite(bb_avg_a[i]) and bb_avg_a[i] > 0 and (bw_prev < 0.78 * bb_avg_a[i]) and (bb_bw_a[i] > bw_prev)
-
-        # 4 symmetric setup families
+        # 3 OOS-proven symmetric setup families
         pb_l = (lows[i] <= e20[i] * 1.002) and (closes[i] > e20[i]) and (closes[i] > opens[i]) and (e20[i] > e50[i])
         pb_s = (highs[i] >= e20[i] * 0.998) and (closes[i] < e20[i]) and (closes[i] < opens[i]) and (e20[i] < e50[i])
         bo_l = np.isfinite(dc_u[i]) and (closes[i] > dc_u[i]) and (vr >= 1.25) and (e20[i] > e50[i])
         bo_s = np.isfinite(dc_l[i]) and (closes[i] < dc_l[i]) and (vr >= 1.25) and (e20[i] < e50[i])
-        sq_l = squeeze_on and (closes[i] > opens[i]) and (closes[i] > e20[i]) and (vr >= 1.25)
-        sq_s = squeeze_on and (closes[i] < opens[i]) and (closes[i] < e20[i]) and (vr >= 1.25)
         sw_l = long_sweep and (closes[i] > opens[i]) and (lower_wick >= 0.35 or rsi_a[i] < 48.0) and (td1_a[i] >= -0.05)
         sw_s = short_sweep and (closes[i] < opens[i]) and (upper_wick >= 0.35 or rsi_a[i] > 52.0) and (td1_a[i] <= 0.05)
 
@@ -516,7 +502,7 @@ def train_and_validate(days: int = LOOKBACK_DAYS, save_path: Path = WEIGHTS_PATH
         _print_stats(f"{st} (>=0.48)", r_te[(s_te == st) & (p_te_ens >= 0.48)])
         _print_stats(f"{st} (>=0.50)", r_te[(s_te == st) & (p_te_ens >= 0.50)])
 
-    pairs = sorted(zip(FEATURE_NAMES, oos_lr.weights), key=lambda kv: abs(kv[1]), reverse=True)
+    pairs = sorted(zip(FEATURE_NAMES, oos_lr.weights, strict=True), key=lambda kv: abs(kv[1]), reverse=True)
     print("\nTop learned LogReg features (v3):")
     for name, w in pairs[:12]:
         print(f"  {name:18s}: {w:+.4f}")
