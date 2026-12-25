@@ -764,12 +764,16 @@ def _ml_agreement_line(s: TradeSignal) -> str:
     parts: list[str] = []
     for k in base_keys:
         v = float(s.model_preds[k])
+        if not math.isfinite(v):
+            continue
         short = MODEL_DISPLAY_NAMES.get(k, k[:3].upper())
         if s.ml_task == "regression":
             cv = 0.0 if abs(v) < 0.005 else v
             parts.append(f"{short} {cv:+.2f}")
         else:
             parts.append(f"{short} {v * 100:.0f}%")
+    if not parts:
+        return ""
     icon = "✅" if agree_lbl.startswith("Agree") else ("⚖️" if agree_lbl.startswith("Split") else "🤝")
     return f"{icon} <b>{_html_escape(agree_lbl)}</b> · <code>{' | '.join(parts)}</code>\n"
 
@@ -792,12 +796,13 @@ def format_signal_card(s: TradeSignal) -> str:
     spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
     date_str = _format_ist(s.bar_ts, s.timeframe)
     session_str = _active_session_label()
-    warn_block = ("\n⚠️ " + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
+    context_block = ("\n" + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
+    elif s.funding_rate_pct is not None and math.isfinite(s.funding_rate_pct):
+        intel_section = f"💸 Fund <code>{s.funding_rate_pct:+.3f}%</code>"
     else:
-        fund_str = f"{s.funding_rate_pct:+.3f}%" if s.funding_rate_pct is not None else "N/A"
-        intel_section = f"💸 Fund <code>{fund_str}</code> (z <code>{s.funding_z:+.2f}</code>)"
+        intel_section = ""
 
     regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
@@ -813,17 +818,22 @@ def format_signal_card(s: TradeSignal) -> str:
     tf_lo = s.timeframe.lower()
     tf_badge = "4H SWING" if tf_lo == "4h" else ("1H+4H" if tf_lo == "1h+4h" else s.timeframe.upper())
     htf_lbl = "1D" if tf_lo == "4h" else "4H"
+    stop_distance = abs(s.entry - s.stop_loss)
+    def target_r(target: float) -> str:
+        if not math.isfinite(stop_distance) or stop_distance <= 0 or not math.isfinite(target):
+            return "—"
+        return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {tf_badge}</b>  [<b>{s.grade}</b> · {s.score}]\n"
         f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>\n"
         f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
         f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
-        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({DEFAULT_TP1_R:.1f}R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({DEFAULT_TP2_R:.1f}R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({DEFAULT_TP3_R:.1f}R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({target_r(s.tp1)} | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
+        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({target_r(s.tp2)} | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({target_r(s.tp3)} ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
         f"{agree_line}"
@@ -832,7 +842,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
-        f"{warn_block}"
+        f"{context_block}"
         f"{plan_block}\n"
         f"⏳ Valid {valid_str} · No chase &gt;{skip_pct:.1f}%\n"
         f"📅 {date_str} · {session_str}"
@@ -1239,11 +1249,12 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "setup": sig.setup_type,
         "grade": sig.grade,
         "score": sig.score,
-        "ml_prob": round(sig.ml_prob, 4),
+        "ml_prob": float(sig.ml_prob) if math.isfinite(sig.ml_prob) else None,
+        "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
         "model_version": sig.model_version,
         "active_model": sig.model_label,
-        "model_preds": {k: round(float(v), 4) for k, v in (sig.model_preds or {}).items()},
+        "model_preds": {k: float(v) for k, v in (sig.model_preds or {}).items() if math.isfinite(float(v))},
         "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
         "rule_vetoed": bool(sig.rule_vetoed),
         "bar_ts": sig.bar_ts,
@@ -1719,6 +1730,8 @@ def scan_market_once(
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
         if fr_dec is None or fz_val is None or not all(math.isfinite(float(v)) for v in (fr_dec, fz_val)):
             sig.ml_active = False
+            sig.ml_prob = float("nan")
+            sig.expected_r = float("nan")
             sig.model_preds = {}
             sig.model_gates = {}
             if _record_shadow_entry(state, sig, wall_start, "missing_funding_features"):
