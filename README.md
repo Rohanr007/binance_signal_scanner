@@ -1,6 +1,22 @@
 # Binance Signal Scanner v6 (Dual-Timeframe 1H + 4H, Spot-Parity Engine)
 
-> **Production hardening (review branch):** The live eligibility contract is finite, funding-aware predicted Net-R strictly greater than zero, plus any higher DEV-selected threshold. Rules-only, invalid/missing models, missing funding history, and non-positive predictions are excluded from entry alerts. PSI reference profiles use the same frozen model, reject incomplete/non-finite data, and include maximum individual-feature drift. Historical metrics below describe the previous policy; they must not be interpreted as results of this branch until an independent backtest completes.
+> **Production hardening:** The live eligibility contract is finite, funding-aware predicted Net-R strictly greater than zero, plus any higher DEV-selected threshold. Rules-only, invalid/missing models, missing funding history, and non-positive predictions are excluded from entry alerts. PSI reference profiles use the same frozen model, reject incomplete/non-finite data, and include maximum individual-feature drift. Archived metrics describe previous policies; the extended-history evaluation below is a separate experiment.
+
+## Latest extended-history evaluation — 2026-12-25
+
+Data: 30/30 pairs, 2,205,620 spot candles, 193,653 funding records, 1,449 reported gaps; archive range 2017-08-17 to 2026-12-25 (individual listings differ). [Reproducible run](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/51825497233).
+
+| Holdout metric | Retained Champion | Challenger |
+|---|---:|---:|
+| Trades | 1,021 | 926 |
+| Win rate | 46.9% | 46.8% |
+| Profit factor | 1.19 | 1.20 |
+| Mean Net-R | +0.104 | +0.107 |
+| Sharpe | 1.75 | 1.68 |
+| Portfolio max DD | 11.9% | 12.14% |
+
+Challenger rejected: drawdown above 12%, max feature PSI 0.827 above 0.50, and inadequate improvement. TCN's holdout score is exploratory, not a promotion criterion. Limit-fill selection, spot/perpetual parity, missing historical funding, exact shadow identity and live drift coverage still require separate validation. No new weights promoted. The scan schedule is not a persistent WebSocket connection.
+
 
 
 Public signal scanner triggered at `:00` and `:30` UTC by the `binance-signal-cron` Cloudflare Worker into GitHub Actions, with zero embedded credentials or private execution code.
@@ -10,8 +26,8 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 - **Dual-Timeframe (`1H` + `4H SWING` + `1H+4H`):** Runs both `1h` (`4h` HTF/BTC bias) and standalone `4h` (`1d` HTF/BTC bias resampled strictly from complete 6-bar closed `4h` UTC days — **zero extra REST calls**, `cov=60/60`, `w=122/2400`).
   - Aligned same-symbol `1h` + `4h` setups merge into a single **`1H+4H`** confluence card (`1h` execution plan, single `0.50%` risk slot).
   - Conflicting directions suppress the lower-conviction timeframe (logged in `__shadow_ledger__` as `tf_conflict`).
-- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, `gate=-0.05222R`); all other models run in shadow inside `__shadow_ledger__`.
-- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🔴 Low Edge`), and live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`). No static validation-phase line is displayed.
+- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, legacy artifact threshold `-0.05222R`, overridden by strict `>0R` live policy); all other models run in shadow inside `__shadow_ledger__`.
+- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🟡 Positive Edge`), and live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`). No static validation-phase line is displayed.
 - **Entry & Exit Plan (`signal_core.py`):**
   - Resting **`-0.50 ATR` limit entry** (`1h` fill window on `1H`/`1H+4H`, `4h` fill window on `4H SWING`; canceled as `UNFILLED` at `0.0R` if missed)
   - Shared stop (`1.8x ATR` / structural) and target plan: `50%` @ `TP1 (1.5R)` (SL moves to breakeven on the **next** bar only), `50%` @ `TP2 (2.5R)`, `TP3 (3.5R ref)`, market-close expiry net of fees, slippage, and accrued `8h` funding (`48h` on `1H`/`1H+4H`, `192h [8d]` on `4H SWING`)
