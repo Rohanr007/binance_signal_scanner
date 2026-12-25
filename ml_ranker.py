@@ -1214,7 +1214,8 @@ class MLMetaRanker:
         ew: dict[str, float] = {}
         if ensemble_weights:
             for k, v in ensemble_weights.items():
-                if k in available and float(v) > 0.0:
+                # Keep required components even if an artifact is incomplete; inference fails closed.
+                if float(v) > 0.0:
                     ew[k] = float(v)
         elif self.is_regression:
             if self.gbdt is not None and self.gbdt_weight > 0.0:
