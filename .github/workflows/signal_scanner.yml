@@ -69,3 +69,23 @@ jobs:
           else
             .venv/bin/python signal_bot.py
           fi
+
+      - name: Alert Telegram on failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WF_NAME: ${{ github.workflow }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets unset; skipping failure alert."
+            exit 0
+          fi
+          SAFE_WF=$(printf '%s' "$WF_NAME" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+          MSG=$'🚨 <b>SIGNAL SCANNER FAILED</b>\nWorkflow: <code>'"${SAFE_WF}"$'</code>\n<a href="'"${RUN_URL}"$'">Open failed run logs</a>'
+          curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" \
+            --data-urlencode "text=${MSG}" >/dev/null || echo "Warning: failure alert send failed."
