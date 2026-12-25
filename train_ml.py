@@ -1172,6 +1172,7 @@ def train_and_validate(
 
     # Load live & shadow outcome scoreboard before evaluating Challenger
     live_shadow_board: dict[str, dict[str, Any]] = {}
+    st_raw: dict[str, Any] = {}
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
@@ -1419,13 +1420,17 @@ def train_and_validate(
         min_oos_trades=max(30, min(120, int(len(X_te) * 0.02))),
     )
     shadow_check_key = active_model_name if active_model_name in BASE_MODEL_ORDER else "ensemble"
+    fingerprint = oos_challenger.model_fingerprints().get(shadow_check_key)
+    exact_shadow_board = compute_live_shadow_scoreboard(st_raw, exact_model=(shadow_check_key, fingerprint)) if fingerprint else {}
+    if champ_eval_model is not None:
+        gcfg.require_exact_shadow = True
     decision: GateDecision = evaluate_promotion_gate(
         champion_metrics=champion_oos,
         challenger_metrics=challenger_oos,
         psi_stats=psi_stats,
         wf_positive_frac=wf_pos_frac,
         config=gcfg,
-        shadow_scoreboard=live_shadow_board,
+        shadow_scoreboard=exact_shadow_board,
         candidate_model=shadow_check_key,
     )
 
@@ -1486,6 +1491,8 @@ def train_and_validate(
         "timeframes": list(TIMEFRAMES),
         "live_timeframe_breakdown": live_tf_board,
         "live_shadow_scoreboard": live_shadow_board,
+        "exact_candidate_shadow_scoreboard": exact_shadow_board,
+        "candidate_fingerprint": fingerprint,
         "psi": psi_stats,
         "clamp_notes": clamp_notes,
         "params": clamped_params,
