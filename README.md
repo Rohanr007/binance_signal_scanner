@@ -6,7 +6,7 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 ## Active Production Mode
 - **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, `gate=-0.05222R`); all other models run in shadow inside `__shadow_ledger__`.
 - **Telegram Card Fields:** Displays direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🔴 Low Edge`), and live 5-model agreement line.
-- **Market Parity:** Live scans and historical training both use **Binance Spot** (`1h` signals, `4h` HTF & BTC bias, `1000`-bar single-call snapshot for full `EMA(200)` / `RSI_z(100)` convergence). `30m` entries are disabled until validated independently.
+- **Market Parity:** Live scans and historical training both use **Binance Spot** (`1h` signals, `4h` HTF & BTC bias, `1000`-bar single-call snapshot for full `EMA(200)` / `RSI_z(100)` convergence). `1h` stays active after benchmarking `5m`, `15m`, `30m`, `1h`, `2h`, `4h`, and `1d` (table below).
 - **Entry & Exit Plan (`signal_core.py`):**
   - Resting **`-0.50 ATR` limit entry** (`1h` fill window; canceled as `UNFILLED` at `0.0R` if missed)
   - Shared stop (`1.8x ATR` / structural) and target plan: `50%` @ `TP1 (1.5R)` (SL moves to breakeven on the **next** bar only), `50%` @ `TP2 (2.5R)`, `TP3 (3.5R ref)`, `48h` market-close expiry net of fees, slippage, and accrued `8h` funding
@@ -27,7 +27,7 @@ Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, real
 
 | Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD | Return |
 |---|---:|---:|---:|---|---:|---:|---:|---:|
-| Pre-audit legacy `v20261225_0401` *(invalid, contaminated)* | 150 | 51.3% | +0.172R | — | 1.35 | 1.16 | 19.9% | — |
+| Pre-audit legacy `v20261225_0401` *(invalid — removed)* | 150 | 51.3% | +0.172R | — | 1.35 | 1.16 | 19.9% | — |
 | Market-open rules baseline (post-fix) | 1,512 | 42.3% | -0.045R | [-0.110, +0.019] | 0.93 | -1.04 | 29.4% | — |
 | `-0.50 ATR` limit rules-only | 1,188 | 44.3% | +0.043R | [-0.030, +0.117] | 1.075 | +0.848 | 15.96% | +17.48% |
 | `-0.50 ATR` limit Linear Ridge *(shadow)* | 940 | 42.8% | +0.014R | [-0.069, +0.097] | 1.024 | +0.243 | 17.77% | -0.71% |
@@ -38,6 +38,20 @@ Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, real
 | `-0.50 ATR` limit `ens_lgb_xgb` *(challenger, retained)* | 938 | 43.9% | +0.040R | [-0.043, +0.122] | 1.068 | +0.700 | 16.04% | +19.14% |
 | **`-0.50 ATR` limit LGB+XGB Net-R `v20261225_0929` *(active)*** | **915** | **44.5%** | **+0.048R** | **[-0.036, +0.131]** | **1.083** | **+0.851** | **14.94%** | **+23.03%** |
 
+## 7-Timeframe Benchmark (`2025-10-18 → 2026-12-24` Holdout, `-0.50 ATR` Limit)
+Same 30 Spot pairs, fees + slippage + `8h` funding, `0.5%` risk + portfolio caps:
+
+| TF (Hold) | Cost/Trade | News/Spike AvgR | Rules Ret (DD) | `ens_lgb_xgb` HO AvgR | `ens_lgb_xgb` Ret (DD) | DEV `cvQ50` |
+|---|---:|---:|---:|---:|---:|---:|
+| `5m` (`12h`) | `0.162R` | `-0.139R` | `-86.7%` (`88.5%`) | `-0.130R` | `-78.8%` (`82.2%`) | `-0.062R` |
+| `15m` (`48h`) | `0.110R` | `-0.083R` | `-47.5%` (`50.1%`) | `-0.059R` | `-32.1%` (`45.5%`) | `+0.004R` |
+| `30m` (`48h`) | `0.080R` | `-0.021R` | `+4.3%` (`22.5%`) | `+0.002R` | `-3.6%` (`24.0%`) | `+0.021R` |
+| **`1h` (`48h`, live)** | **`0.061R`** | **`+0.056R`** | **`+36.4%` (`16.1%`)** | **`+0.058R`** | **`+30.3%` (`15.8%`)** | **`+0.069R`** |
+| `2h` (`96h`) | `0.042R` | `+0.141R` | `+17.7%` (`9.9%`) | `+0.171R` | `+31.5%` (`8.5%`) | `+0.002R` |
+| `4h` (`8d`) | `0.033R` | `+0.225R` | `+24.0%` (`9.4%`) | `+0.147R` | `+18.2%` (`7.7%`) | `-0.105R` |
+| `1d` (`21d`) | `0.028R` | `-0.435R` | `-7.5%` (`11.1%`) | `-0.159R` | `-7.0%` (`8.7%`) | `-0.239R` |
+
+- **`1h` remains live:** Over the full 5 years (`2021–2026`), `1h` beat both `2h` and `4h` on raw expectancy (`-0.020R` vs. `-0.031R` / `-0.045R`) and walk-forward CV (`+0.069R` vs. `+0.002R` / `-0.105R`). `2h` and `4h` excelled specifically in the 2026 trending window and are retained as future swing research candidates.
 - Active Champion (`v20261225_0929`, `96 KB` schema-v6 pure-NumPy export with refreshed shadow models `linear`, `mlp`, `tcn`): `LightGBM-Reg` (`50%`) + `XGBoost-Reg` (`50%`) predicting Net-R expectancy (`gate = -0.05222R`, DEV-CV `q50`, `4/4` positive folds). Shadow-only models run live on every setup without altering live trade decisions.
 - Calendar-aligned rule-vs-ML ablation (`2025-10-18` holdout cutoff): standard rule filters (`ens_lgb_xgb +0.0760R`, `Ret +29.37%`) outperformed relaxing filters (`+0.0437R`, `Ret +16.00%`); rule-vetoed setups are tracked in `__shadow_ledger__` to validate continuously live.
 - All live intelligence (`OI`, `L/S`, `Whales`, `Book`, `Basis`, `Taker Buy`, `Liqs`, `F&G`, `BTC.D`, `DXY`, `VIX`, `𝕏`/RSS) is displayed on every card; live `funding_rate` + `funding_z` feed directly into model scoring. Unproven manual score vetoes remain disabled.
@@ -45,8 +59,8 @@ Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, real
 
 ## Reliability & Alerting
 - Telegram alerts fire on workflow failure (`if: failure()`), stale or degraded Spot candle coverage (`DATA DEGRADED`), and weekly model promotion/retention/scoreboard/rollback events.
-
 - Scan runs emit stage-by-stage timing logs (`close->start`, `fetch`, `1m`, `compute`, `intel`, `tg`, `close->tg`, API weight usage).
+
 
 ## Rollback
 Baseline tag before this audit: `pre-audit-20261225-0530`.
