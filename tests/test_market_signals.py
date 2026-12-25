@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from market_signals import (FEATURES, features, outcomes, entry_action, spot_exit, event_id,
-    telegram_card, DeliveryClaims, deliver_once, FundingIndex, fit, confluence)
+    telegram_card, DeliveryClaims, deliver_once, FundingIndex, fit, confluence, combined_candidates, PaperSpotPosition, paper_spot_exit)
 
 def candles(periods=240,tf="1h"):
     t=pd.date_range("2024-01-01",periods=periods,freq=tf, tz="UTC")
@@ -65,6 +65,20 @@ class TestMarkets(unittest.TestCase):
             msg,buttons=telegram_card("futures","BTCUSDT",action,"4h",price=100,edge=.1,stop=stop)
             self.assertIn(action,msg); self.assertIn("/futures/",buttons["inline_keyboard"][0][0]["url"])
         self.assertEqual(confluence("1h",1,.03),"1H+4H trend")
+
+    def test_true_confluence_and_independent_exit(self):
+        base={"market":"spot","symbol":"BTCUSDT","decision":"2024-01-01T04:00:00Z","side":1,"edge":.1}
+        aligned=combined_candidates([dict(base,tf="1h"),dict(base,tf="4h",edge=.2)])
+        self.assertEqual(len(aligned),1)
+        self.assertEqual(aligned[0]["label"],"1H+4H")
+        self.assertEqual(combined_candidates([dict(base,tf="1h"),dict(base,tf="4h",edge=-.1)])[0]["label"],"1H")
+        pos=PaperSpotPosition("paper-1","BTCUSDT","2024-01-01T01:00:00Z","2024-01-01T04:00:00Z",101,100)
+        b=candles(600)
+        b.loc[2,"low"]=99
+        exit=paper_spot_exit(pos,b)
+        self.assertEqual(exit["action"],"SELL")
+        self.assertEqual(exit["reason"],"protective_stop")
+        self.assertEqual(exit["position_id"],"paper-1")
 
     def test_durable_claims_cross_instance_and_market(self):
         t="2025-01-01T01:00:00Z"

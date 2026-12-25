@@ -30,6 +30,7 @@ def evaluate(rows, cutoff):
         hold.loc[mask,"edge"]=model.predict(hold.loc[mask,list(FEATURES)])
     eligible=hold[np.isfinite(hold.edge)&(hold.edge>0)]
     # Chronological portfolio: one open position, select strongest causal prediction at same bar.
+    aligned=eligible.groupby(["symbol","decision","side"]).tf.nunique()
     picked=[]; busy=None
     for row in eligible.sort_values(["decision","edge","symbol","tf"],ascending=[True,False,True,True]).itertuples():
         if busy is not None and row.decision<busy: continue
@@ -48,6 +49,7 @@ def evaluate(rows, cutoff):
     return {"routed_replay_events":events,"training_rows":len(train),"holdout_rows":len(hold),"eligible_rows":len(eligible),"models":models,
         "portfolio":report_metrics(picked),
         "by_tf":{tf:report_metrics([row for row in picked if row.tf==tf]) for tf in ("1h","4h")},
+        "independent_1h_4h_confirmed":report_metrics([row for row in picked if aligned.get((row.symbol,row.decision,row.side),0)==2]),
         "by_side":{str(side):report_metrics([row for row in picked if row.side==side]) for side in (-1,1)},
         "1h_4h_trend_aligned":report_metrics([row for row in picked if confluence(row.tf,row.side,row.htf_gap)=="1H+4H trend"]),
         "first_decision":str(hold.decision.min()),"last_decision":str(hold.decision.max())}

@@ -49,6 +49,8 @@ def features(bars: pd.DataFrame, higher: pd.DataFrame, tf: str, funding: pd.Data
     b["volume_ratio"] = b.volume / b.volume.rolling(20).mean() - 1
     h["htf_gap"] = h.close.ewm(span=12, adjust=False).mean()/h.close.ewm(span=26, adjust=False).mean()-1
     h.loc[h.index<26,"htf_gap"] = np.nan
+    h_gap=h.timestamp.diff().ne(pd.Timedelta(hours=4))
+    h.loc[h_gap.rolling(26,min_periods=26).sum().fillna(1)>0,"htf_gap"]=np.nan
     h["htf_decision"] = h.decision
     b = pd.merge_asof(b,h[["htf_decision","htf_gap"]],left_on="decision",right_on="htf_decision",direction="backward",tolerance=pd.Timedelta(hours=4))
     b.loc[b.index<26,list(FEATURES[:-2])] = np.nan
@@ -196,3 +198,56 @@ def deliver_once(store: DeliveryClaims, key: str, card: tuple[str,dict], send) -
     if send(*card) is not True: return "needs_reconciliation"
     store.delivered(key)
     return "delivered"
+
+def combined_candidates(candidates: list[dict]) -> list[dict]:
+    """Select one market/symbol setup per decision. True confluence requires
+    separate positive predictions for both timeframes and the same direction."""
+    groups={}
+    for c in candidates:
+        if not allowed_entry(float(c["edge"])): continue
+        if not entry_action(c["market"],int(c["side"]),float(c["edge"])): continue
+        key=(c["market"],c["symbol"],pd.Timestamp(c["decision"]).tz_convert("UTC"))
+        groups.setdefault(key,[]).append(c)
+    result=[]
+    for rows in groups.values():
+        top=max(rows,key=lambda r:(r["edge"], r["tf"]=="4h"))
+        aligned={r["tf"] for r in rows if r["side"]==top["side"]}
+        result.append(dict(top, label="1H+4H" if aligned=={"1h","4h"} else top["tf"].upper()))
+    return result
+
+@dataclass(frozen=True)
+class PaperSpotPosition:
+    """An explicitly acknowledged simulated fill, never a real balance."""
+    position_id: str
+    symbol: str
+    filled_at: str
+    expires_at: str
+    entry: float
+    stop: float
+
+    def __post_init__(self):
+        start,end=pd.Timestamp(self.filled_at),pd.Timestamp(self.expires_at)
+        if not self.position_id or not self.symbol.isalnum() or start.tzinfo is None or end.tzinfo is None or end<=start:
+            raise ValueError("invalid paper position")
+        if not all(math.isfinite(v) for v in (self.entry,self.stop)) or not 0<self.stop<self.entry:
+            raise ValueError("invalid paper prices")
+
+def paper_spot_exit(position: PaperSpotPosition, bars: pd.DataFrame) -> dict|None:
+    """Find earliest observed protective/time exit without accepting any ML input.
+    Only fully observed bars at or after simulated fill are used; gap risk is flagged
+    by caller, and the price is explicitly a reference rather than a fill."""
+    b=_bars(bars,"1h")
+    start,end=pd.Timestamp(position.filled_at),pd.Timestamp(position.expires_at)
+    observed=b[b.timestamp>=start]
+    if observed.empty: return None
+    expected=start.ceil("1h")
+    if observed.timestamp.iloc[0]!=expected or observed.timestamp.diff().dropna().ne(pd.Timedelta(hours=1)).any():
+        raise ValueError("paper position candle coverage gap; exit requires reconciliation")
+    for bar in observed.itertuples():
+        reason="protective_stop" if bar.low<=position.stop else ("time_exit" if bar.decision>=end else None)
+        if reason:
+            price=min(float(bar.open),position.stop) if reason=="protective_stop" else float(bar.close)
+            key=event_id("spot",position.symbol,"SELL","1h",str(bar.decision),position.position_id)
+            return {"id":key,"action":"SELL","market":"spot","symbol":position.symbol,"decision":str(bar.decision),
+                    "reason":reason,"price":price,"position_id":position.position_id}
+    return None

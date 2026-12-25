@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import requests
 import pandas as pd
 import numpy as np
-from market_signals import TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR
+from market_signals import TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR, combined_candidates, PaperSpotPosition, paper_spot_exit
 
 BASE={"spot":"https://data-api.binance.vision","futures":"https://fapi.binance.com"}
 
@@ -29,7 +29,7 @@ def scan(market,symbol,models,now):
     if market=="futures":
         raw=get_public(market,"/fapi/v1/fundingRate",{"symbol":symbol,"limit":100})
         funding=pd.DataFrame([{"calc_time":pd.to_datetime(r["fundingTime"],unit="ms",utc=True),"last_funding_rate":float(r["fundingRate"])} for r in raw])
-    report=[]
+    report=[]; candidates=[]
     for tf in ("1h","4h"):
         b=closed_bars(market,symbol,tf,now) if tf=="1h" else h
         f=features(b,h,tf,funding,market).iloc[-1]
@@ -43,22 +43,38 @@ def scan(market,symbol,models,now):
             action=entry_action(market,side,edge)
             candidate={"side":side,"net_r":edge,"eligible":bool(action)}
             if action:
+                if 0 <= (pd.Timestamp(now)-f.decision).total_seconds() <= 300:
+                    candidates.append({"market":market,"symbol":symbol,"side":side,"edge":edge,"tf":tf,"decision":str(f.decision)})
                 # Shadow reference only, not a filled position or an actionable alert.
                 price=float(f.close); stop=price-side*RISK_ATR*float(f.atr_pct)*price
                 card,_=telegram_card(market,symbol,action,confluence(tf,side,float(f.htf_gap)),price=price,edge=edge,stop=stop)
                 candidate["preview_only"]=card
             row["predictions"].append(candidate)
         report.append(row)
-    return report
+    return {"bars":report,"selected":combined_candidates(candidates)}
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); args=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); p.add_argument("--paper-positions",type=Path,help="Optional explicit paper-fill JSON array; never actual balances"); args=p.parse_args()
     research=json.loads(args.report.read_text()); result={}
     for market in BASE:
         try:
             result[market]={"status":"ok","bars":scan(market,"BTCUSDT",research["markets"][market]["folds"][-1]["models"],datetime.now(timezone.utc))}
         except Exception as e:
             result[market]={"status":"unavailable","reason":str(e)[:200]}
+    if args.paper_positions:
+        exits=[]
+        for payload in json.loads(args.paper_positions.read_text()):
+            try:
+                pos=PaperSpotPosition(**payload)
+                b=closed_bars("spot",pos.symbol,"1h",datetime.now(timezone.utc))
+                event=paper_spot_exit(pos,b)
+                if event:
+                    telegram_card("spot",pos.symbol,"SELL","1h",price=event["price"],position_id=pos.position_id,reason=event["reason"])
+                    exits.append(event)
+            except Exception as e:
+                exits.append({"status":"unavailable","reason":str(e)[:200]})
+        # Exit previews run independently of either model or new-entry gates.
+        result["paper_exits"]={"status":"ok" if all(x.get("status")!="unavailable" for x in exits) else "unavailable","bars":exits}
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False))
     # Never print candidate prices or signals in CI logs.
     print(json.dumps({m:{k:v for k,v in r.items() if k!="bars"} for m,r in result.items()}))
