@@ -429,10 +429,10 @@ def _score_all_ml_models(
     gates: dict[str, bool] = {}
     for k, v in preds.items():
         th_k = float(ml_model.model_thresholds.get(k, default_th))
-        gates[k] = bool(v >= th_k)
+        gates[k] = bool(math.isfinite(v) and math.isfinite(th_k) and (v > 0.0 if ml_model.is_regression else True) and v >= th_k)
     agree = compute_model_agreement(preds, is_regression=ml_model.is_regression, thresholds=ml_model.model_thresholds)
     if ml_model.is_regression:
-        pred_r = float(preds.get(ml_model.active_model_name, preds.get("ensemble", float("nan"))))
+        pred_r = float(preds.get(ml_model.active_model_name, float("nan")))
         return {
             "ml_prob": pred_r, "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
             "expected_r": pred_r, "ml_active": True, "ml_task": "regression",
