@@ -78,20 +78,6 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True))
 
 
-@dataclass(frozen=True)
-class SetupSpec:
-    direction: str          # "LONG" or "SHORT"
-    d_sign: int             # +1 or -1
-    setup_type: str         # "Trend Pullback", "Volume Breakout", "Liquidity Sweep"
-    stop_dist: float
-    sl: float
-    tp1: float
-    tp2: float
-    tp3: float
-    sr_room_r: float
-    sweep_detected: bool
-
-
 def compute_indicator_frame(df: pd.DataFrame) -> dict[str, np.ndarray]:
     """Compute vectorized causal indicator arrays shared between training and live scanner."""
     close_s, high_s, low_s, open_s, vol_s = df["close"], df["high"], df["low"], df["open"], df["volume"]
@@ -217,21 +203,6 @@ def compute_stop_and_targets(
     room_dist = (res_60 - entry) if d == 1.0 else (entry - sup_60)
     sr_room_r = max(0.0, room_dist / stop_dist) if stop_dist > 0 else 3.0
     return stop_dist, sl, tp1, tp2, tp3, sr_room_r
-
-
-def compute_trade_cost_r(
-    entry: float,
-    stop_dist: float,
-    *,
-    entry_cost_rate: float = ENTRY_TAKER_COST,
-    exit_cost_rate: float = STOP_TAKER_COST,
-    funding_sum: float = 0.0,
-    d_sign: int = 1,
-) -> float:
-    """Compute total round-trip fee + slippage + funding cost in R units."""
-    if stop_dist <= 0 or entry <= 0:
-        return 0.0
-    return ((entry * (entry_cost_rate + exit_cost_rate)) + (d_sign * funding_sum * entry)) / stop_dist
 
 
 def compute_market_exit_r(

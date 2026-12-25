@@ -381,36 +381,6 @@ def _build_ml_features_from_eval(
     )
 
 
-def _score_ml_from_eval(
-    raw: dict[str, Any],
-    *,
-    ml_model: MLMetaRanker | None,
-    utc_hour: int,
-    htf_bias_int: int,
-    btc_bias_int: int,
-    funding_rate_8h: float,
-    funding_z: float,
-    seq_feats: Any = None,
-) -> tuple[float, float | None, float | None, float, bool]:
-    if ml_model is None or not ml_model.loaded or ml_model.metadata.get("ml_enabled") is False:
-        return 0.50, None, None, 0.0, False
-    feat_vec = _build_ml_features_from_eval(
-        raw,
-        utc_hour=utc_hour,
-        htf_bias_int=htf_bias_int,
-        btc_bias_int=btc_bias_int,
-        funding_rate_8h=funding_rate_8h,
-        funding_z=funding_z,
-    )
-    if ml_model.is_regression:
-        pred_r = ml_model.predict_expected_r(feat_vec, seq=seq_feats)
-        return round(pred_r, 4), None, None, round(pred_r, 3), True
-    p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
-    fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
-    exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
-    return round(p_ens, 4), round(p_lr, 4), (round(p_gb, 4) if p_gb is not None else None), round(exp_r, 3), True
-
-
 def _score_all_ml_models(
     raw: dict[str, Any],
     *,
@@ -501,27 +471,31 @@ def evaluate_symbol_timeframe(
     max_entry_delay_s: int | None = None,
     now_ts: float | None = None,
     apply_live_filters: bool = False,
+    precomputed: tuple[pd.DataFrame, dict[str, Any]] | None = None,
 ) -> TradeSignal | None:
     """Score the latest CLOSED candle using canonical `signal_core.evaluate_bar_signal`."""
-    if len(df) < 210:
-        return None
-    closed = _resolve_closed_frame(df, timeframe)
-    if len(closed) < 205:
-        return None
     tf_ms = TIMEFRAME_TO_MS.get(timeframe, 3_600_000)
-    bar_open_ts_obj = closed["timestamp"].iloc[-1]
-    if max_entry_delay_s is not None and pd.notna(bar_open_ts_obj):
-        try:
-            bar_close_ts = float(pd.Timestamp(bar_open_ts_obj).timestamp()) + (tf_ms / 1000.0)
-            ref_now = time.time() if now_ts is None else now_ts
-            delay_s = ref_now - bar_close_ts
-            if delay_s > max_entry_delay_s:
-                logger.debug("Skipped late %s %s bar (closed %.0fs ago > %ds)", symbol, timeframe, delay_s, max_entry_delay_s)
-                return None
-        except (ValueError, TypeError, OverflowError):
-            pass
-
-    ind = compute_indicator_frame(closed)
+    if precomputed is not None:
+        closed, ind = precomputed
+        bar_open_ts_obj = closed["timestamp"].iloc[-1]
+    else:
+        if len(df) < 210:
+            return None
+        closed = _resolve_closed_frame(df, timeframe)
+        if len(closed) < 205:
+            return None
+        bar_open_ts_obj = closed["timestamp"].iloc[-1]
+        if max_entry_delay_s is not None and pd.notna(bar_open_ts_obj):
+            try:
+                bar_close_ts = float(pd.Timestamp(bar_open_ts_obj).timestamp()) + (tf_ms / 1000.0)
+                ref_now = time.time() if now_ts is None else now_ts
+                delay_s = ref_now - bar_close_ts
+                if delay_s > max_entry_delay_s:
+                    logger.debug("Skipped late %s %s bar (closed %.0fs ago > %ds)", symbol, timeframe, delay_s, max_entry_delay_s)
+                    return None
+            except (ValueError, TypeError, OverflowError):
+                pass
+        ind = compute_indicator_frame(closed)
     i = len(closed) - 1
     live_price = float(df["close"].iloc[-1])
     raw = evaluate_bar_signal(
@@ -723,10 +697,7 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
         return f"Close prior order first · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
     if "crowded" in joined_notes:
         return f"Crowded funding · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
-    return (
-        f"Exit plan: {tp1_w_pct}% @ TP1 ({DEFAULT_TP1_R:.1f}R, SL→BE next bar) · "
-        f"{rem_w_pct}% @ TP2 ({DEFAULT_TP2_R:.1f}R) · {DEFAULT_MAX_HOLD_BARS}h exp"
-    )
+    return ""
 
 
 def _format_validity(mins: int) -> str:
@@ -825,16 +796,11 @@ def format_signal_card(s: TradeSignal) -> str:
     valid_str = _format_validity(s.validity_mins)
     plan_line = _build_dynamic_plan(s)
     v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
-    if s.grade == "C+":
-        grade_note = " · Micro"
-    elif s.grade in ("B", "B+"):
-        grade_note = " · Reduced"
-    else:
-        grade_note = ""
+    plan_block = f"\n\n💡 {plan_line}" if plan_line else "\n"
 
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}]\n"
-        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
+        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
         f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
@@ -851,9 +817,9 @@ def format_signal_card(s: TradeSignal) -> str:
         f"📊 4H <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
-        f"{warn_block}\n\n"
-        f"💡 {plan_line}\n"
-        f"⏳ Limit valid {valid_str} · Cancel if unfilled · No chase &gt;{skip_pct:.1f}%\n"
+        f"{warn_block}"
+        f"{plan_block}\n"
+        f"⏳ Valid {valid_str} · No chase &gt;{skip_pct:.1f}%\n"
         f"📅 {date_str} · {session_str}"
     )
 
@@ -1422,8 +1388,14 @@ def scan_market_once(
                     since_1m[s_u] = st
 
     macro: MacroIntel | None = None
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        macro_future = pool.submit(fetch_macro_intel)
+    in_fresh_1h_window = (wall_start - hour_floor) <= MAX_ENTRY_DELAY_SECONDS
+    need_macro_prefetch = (
+        send_heartbeat or allow_stale_bar or in_fresh_1h_window or any(tf != "1h" for tf in timeframes)
+    )
+    discard_macro = False
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        macro_future = pool.submit(fetch_macro_intel) if need_macro_prefetch else None
         f_1m = pool.submit(fetch_1m_klines_batch, since_1m) if since_1m else None
         data_cache = fetch_klines_batch(
             pairs=sorted(needed_pairs),
@@ -1437,12 +1409,19 @@ def scan_market_once(
 
         t_led = time.monotonic()
         bars_1m = f_1m.result() if f_1m is not None else {}
-        prev_open_live = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
-        prev_open_sh = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+
+        def _led_snap(key: str) -> list[tuple[str, bool, bool]]:
+            rows = state.get(key)
+            if not isinstance(rows, list):
+                return []
+            return [
+                (str(r.get("status", "OPEN")), bool(r.get("filled", False)), bool(r.get("hit_tp1", False)))
+                for r in rows if isinstance(r, dict)
+            ]
+
+        prev_snap = (_led_snap("__ledger__"), _led_snap("__shadow_ledger__"))
         live_record = _update_live_ledger(state, data_cache, wall_start, bars_1m_by_symbol=bars_1m)
-        post_open_live = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
-        post_open_sh = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
-        if post_open_live != prev_open_live or post_open_sh != prev_open_sh:
+        if (_led_snap("__ledger__"), _led_snap("__shadow_ledger__")) != prev_snap:
             state_changed = True
         ledger_1m_ms = (time.monotonic() - t_led) * 1000.0
 
@@ -1503,7 +1482,7 @@ def scan_market_once(
         mkt_breadth = (bull_4h / total_4h) if total_4h > 0 else 0.5
         btc_ret_map = {tf: _compute_btc_returns(data_cache.get(("BTCUSDT", tf))) for tf in timeframes}
 
-        # Stage 1: canonical signal_core evaluation (no late 1h entries!)
+        # Stage 1: canonical signal_core evaluation (no late 1h entries; single indicator pass!)
         stage1_candidates: list[TradeSignal] = []
         rule_vetoed_shadow: list[TradeSignal] = []
         override_reasons: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
@@ -1514,8 +1493,21 @@ def scan_market_once(
             prev_open = active_map.get(sym.upper())
             for tf in timeframes:
                 df = data_cache.get((sym, tf))
-                if df is None:
+                if df is None or len(df) < 210:
                     continue
+                closed = _resolve_closed_frame(df, tf)
+                if len(closed) < 205:
+                    continue
+                if tf == "1h" and entry_delay_cap is not None:
+                    bar_open_ts_obj = closed["timestamp"].iloc[-1]
+                    if pd.notna(bar_open_ts_obj):
+                        try:
+                            bar_close_ts = float(pd.Timestamp(bar_open_ts_obj).timestamp()) + (TIMEFRAME_TO_MS.get(tf, 3_600_000) / 1000.0)
+                            if (wall_start - bar_close_ts) > entry_delay_cap:
+                                continue
+                        except (ValueError, TypeError, OverflowError):
+                            pass
+                pre = (closed, compute_indicator_frame(closed))
                 htf_name = HTF_MAP.get(tf)
                 htf_bias = htf_bias_map.get((sym, htf_name), 0) if htf_name else 0
                 if htf_name and (sym, htf_name) not in htf_bias_map:
@@ -1535,9 +1527,10 @@ def scan_market_once(
                     max_entry_delay_s=entry_delay_cap if tf == "1h" else None,
                     now_ts=wall_start,
                     apply_live_filters=True,
+                    precomputed=pre,
                 )
                 if sig is None:
-                    # Shadow-track up to 4 rule-vetoed fresh candidates for live rule_pass vs rule_vetoed comparison
+                    # Shadow-track up to 4 rule-vetoed fresh candidates reusing precomputed indicators
                     if len(rule_vetoed_shadow) < 4:
                         sh_sig = evaluate_symbol_timeframe(
                             symbol=sym,
@@ -1552,6 +1545,7 @@ def scan_market_once(
                             max_entry_delay_s=entry_delay_cap if tf == "1h" else None,
                             now_ts=wall_start,
                             apply_live_filters=False,
+                            precomputed=pre,
                         )
                         if sh_sig is not None:
                             sh_sig.rule_vetoed = True
@@ -1585,11 +1579,15 @@ def scan_market_once(
         t_int = time.monotonic()
         if shortlist or send_heartbeat:
             try:
-                macro = macro_future.result()
+                macro = macro_future.result(timeout=6.0) if macro_future is not None else fetch_macro_intel()
                 macro.mkt_breadth_4h_pct = mkt_breadth * 100.0
             except Exception as exc:
                 logger.warning("Macro intel fetch warning: %s", exc)
                 macro = MacroIntel(mkt_breadth_4h_pct=mkt_breadth * 100.0)
+        elif macro_future is not None:
+            discard_macro = True
+    finally:
+        pool.shutdown(wait=not discard_macro, cancel_futures=discard_macro)
 
     # Record rule-vetoed shadow candidates (no extra HTTP calls needed)
     for sh_v in rule_vetoed_shadow:
@@ -1797,7 +1795,6 @@ def scan_market_once(
 
     if send_heartbeat and not selected:
         date_footer = f"{_format_ist('', None)} · {_active_session_label()}"
-        val_txt = "VALIDATION PHASE" if not proof["is_proven"] else "PROVEN"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
             btc_price=btc_price,
@@ -1808,7 +1805,7 @@ def scan_market_once(
             elapsed_s=elapsed_ms / 1000.0,
             min_score=MIN_PULLBACK_SCORE,
             ist_now=date_footer,
-            live_record=f"{live_record} · {val_txt} ({proof['n']}/200) · {DATA_SOURCE_LABEL}" if live_record else f"{val_txt} ({proof['n']}/200) · {DATA_SOURCE_LABEL}",
+            live_record=live_record,
         )
         print("\n" + msg + "\n")
         if send_telegram:
@@ -1826,16 +1823,14 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
     lbl = ml_model.active_components_label() if ml_enabled else "OFF"
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
-    state = load_state(STATE_FILE)
-    proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
     avail = ml_model.available_base_models()
     sample_pool = {"linear": 0.012, "lgbm": 0.024, "xgb": 0.018, "mlp": 0.009, "tcn": -0.006}
     sample_preds = {k: sample_pool[k] for k in avail if k in sample_pool}
     sample_agree = str(compute_model_agreement(sample_preds, is_regression=ml_is_reg).get("label", "")) if sample_preds else ""
     ml_note = (
-        f"ML ON {ver} {lbl} Net-R (gate {eval_th:+.3f}R, shadow={','.join(avail)})"
+        f"ML ON {ver} {lbl} Net-R · gate {eval_th:+.3f}R · shadow={','.join(avail)}"
         if ml_is_reg
-        else (f"ML ON {ver} (th {eval_th * 100:.1f}%)" if ml_enabled else "ML OFF (rules-only)")
+        else (f"ML ON {ver} · th {eval_th * 100:.1f}%" if ml_enabled else "ML OFF")
     )
     sample = TradeSignal(
         symbol="BTCUSDT",
@@ -1873,8 +1868,8 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         approx_liq_price=40095.0,
         validity_mins=60,
         notes=[
-            "NOT A LIVE TRADE — formatting & escaping check: <ok> & verified",
-            f"{ml_note} · 0.5% risk/trade",
+            "Synthetic test preview: <ok> & verified",
+            f"{ml_note} · 0.50% risk",
         ],
         ml_prob=0.021 if ml_is_reg else 0.520,
         ml_active=ml_enabled,
@@ -1886,14 +1881,12 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         model_agreement=sample_agree if ml_is_reg else "",
         sweep_detected=True,
         mkt_breadth=0.73,
-        ai_thesis="Spot-parity engine · 1m ledger tracking · shared signal_core",
+        ai_thesis="",
         vol_24h_usd=1_850_000_000.0,
         regime_label="Trending",
         funding_z=0.35,
         funding_source="okx_swap_ref",
         risk_pct=0.5,
-        validation_label="VALIDATION PHASE" if not proof["is_proven"] else "PROVEN",
-        proof_closed_n=int(proof["n"]),
     )
     header = "🧪 <b>[SYSTEM VERIFICATION TEST — NOT A TRADE]</b>\n"
     card = header + format_signal_card(sample)
