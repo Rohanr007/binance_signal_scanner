@@ -1,0 +1,47 @@
+name: Dedicated market research (no alerts)
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths:
+      - 'market_signals.py'
+      - 'market_research.py'
+      - 'market_shadow.py'
+      - 'tests/test_market_signals.py'
+      - '.github/workflows/market_research.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dedicated-market-research-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  research:
+    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-ml.txt pytest
+      - run: python -m pytest -q tests
+      - name: Download independent public spot and futures archives
+        run: |
+          python data_lake.py --market spot --years 2 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 12 --backfill
+          python data_lake.py --market futures --years 2 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 12 --backfill
+      - name: Walk-forward research (no production weights)
+        run: python market_research.py
+      - name: Verify distinct live public feeds (no messages)
+        run: python market_shadow.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dedicated-market-research
+          path: |
+            market_research.json
+            market_shadow.json
+          if-no-files-found: warn
+          retention-days: 14
