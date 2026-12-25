@@ -994,7 +994,7 @@ def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
 
 
 def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, float]:
-    """Return (utc_day_realized_r, current_drawdown_pct_at_0.5pct_risk)."""
+    """Return realized UTC-day R and equity drawdown using recorded risk and exit order."""
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return 0.0, 0.0
@@ -1002,10 +1002,10 @@ def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, fl
     daily_r = 0.0
     eq = 1.0
     peak = 1.0
-    risk_frac = PORTFOLIO_RISK_CFG.risk_per_trade_pct
-    for rec in ledger:
-        if not isinstance(rec, dict):
-            continue
+    resolved = sorted((rec for rec in ledger if isinstance(rec, dict)), key=lambda rec: float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0))
+    for rec in resolved:
+        default_risk = PORTFOLIO_RISK_CFG.risk_per_trade_4h_pct if rec.get("tf") == "4h" else PORTFOLIO_RISK_CFG.risk_per_trade_pct
+        risk_frac = float(rec.get("risk_pct", default_risk * 100.0)) / 100.0
         if rec.get("status", "OPEN") in ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"):
             r_val = float(rec.get("r", 0.0) or 0.0)
             eq = max(0.01, eq * (1.0 + r_val * risk_frac))
@@ -1717,6 +1717,13 @@ def scan_market_once(
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
+        if fr_dec is None or fz_val is None or not all(math.isfinite(float(v)) for v in (fr_dec, fz_val)):
+            sig.ml_active = False
+            sig.model_preds = {}
+            sig.model_gates = {}
+            if _record_shadow_entry(state, sig, wall_start, "missing_funding_features"):
+                state_changed = True
+            continue
         if fr_dec is not None:
             sig.funding_rate_pct = round(fr_dec * 100.0, 4)
             sig.funding_z = float(fz_val or 0.0)
