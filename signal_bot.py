@@ -230,6 +230,7 @@ class TradeSignal:
     model_label: str = ""
     model_preds: dict[str, float] | None = None
     model_gates: dict[str, bool] | None = None
+    model_fingerprints: dict[str, str] | None = None
     model_agreement: str = ""
     rule_vetoed: bool = False
     sweep_detected: bool = False
@@ -1253,6 +1254,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
         "model_version": sig.model_version,
+        "model_fingerprints": sig.model_fingerprints or {},
         "active_model": sig.model_label,
         "model_preds": {k: float(v) for k, v in (sig.model_preds or {}).items() if math.isfinite(float(v))},
         "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
@@ -1538,6 +1540,7 @@ def scan_market_once(
             send_telegram_alert(token, chat_id, rb_msg)
 
         ml_model = MLMetaRanker.load()
+        model_fingerprints = ml_model.model_fingerprints()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         champ_eval_th = float(
             (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
@@ -1755,6 +1758,7 @@ def scan_market_once(
             sig.model_label = ml_out["model_label"]
             sig.model_preds = ml_out["model_preds"]
             sig.model_gates = ml_out["model_gates"]
+            sig.model_fingerprints = model_fingerprints
             sig.model_agreement = ml_out["model_agreement"]
 
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
