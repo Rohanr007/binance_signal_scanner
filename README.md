@@ -1,6 +1,6 @@
 # Binance Futures & Spot — AI/ML Confluence Signal Scanner (v4)
 
-Public, secret-free signal scanner triggered on the exact minute (`:00` / `:30` UTC) by the `binance-signal-cron` Cloudflare Worker into GitHub Actions.
+Signal scanner triggered on the exact minute (`:00` / `:30` UTC) by the `binance-signal-cron` Cloudflare Worker into GitHub Actions.
 Uses endpoints (`data.binance.vision`, `fapi.binance.com` / `data-api.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
 
 ## Architecture
