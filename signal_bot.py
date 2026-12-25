@@ -615,13 +615,18 @@ def evaluate_symbol_timeframe(
 
 def _build_dynamic_plan(s: TradeSignal) -> str:
     joined_notes = " ".join(s.notes).lower()
+    tp1_w_pct = round(DEFAULT_TP1_WEIGHT * 100)
+    rem_w_pct = 100 - tp1_w_pct
     if "risk headline" in joined_notes:
         return "Event risk headline — verify manually before entry"
     if "invalidates prior" in joined_notes or "replaces prior" in joined_notes:
-        return "Close prior order first · 50% @ TP1 (SL→BE next bar), 50% @ TP2"
+        return f"Close prior order first · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
     if "crowded" in joined_notes:
-        return "Crowded funding · 50% @ TP1 (SL→BE next bar), 50% @ TP2"
-    return "Exit plan: 50% @ TP1 (1.5R, SL→BE next bar) · 50% @ TP2 (2.5R) · 48h exp"
+        return f"Crowded funding · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
+    return (
+        f"Exit plan: {tp1_w_pct}% @ TP1 ({DEFAULT_TP1_R:.1f}R, SL→BE next bar) · "
+        f"{rem_w_pct}% @ TP2 ({DEFAULT_TP2_R:.1f}R) · {DEFAULT_MAX_HOLD_BARS}h exp"
+    )
 
 
 def _format_validity(mins: int) -> str:
@@ -630,12 +635,36 @@ def _format_validity(mins: int) -> str:
     return f"{mins}m"
 
 
+# Dynamic conviction thresholds aligned with live Net-R DEV-CV deciles
+# (p60≈0.00R, p70≈+0.024R, p80≈+0.053R) and classification probability bands.
+ML_HIGH_CONF_R: float = 0.05
+ML_MED_EDGE_R: float = 0.01
+ML_HIGH_CONF_PROB: float = 0.58
+ML_MED_EDGE_PROB: float = 0.50
+
+
+def _ml_conviction_label(s: TradeSignal) -> str:
+    if s.ml_task == "regression":
+        if s.expected_r >= ML_HIGH_CONF_R:
+            return "🟢 High Confidence"
+        if s.expected_r >= ML_MED_EDGE_R:
+            return "🟡 Medium Edge"
+        return "🔴 Low Edge"
+    if s.ml_prob >= ML_HIGH_CONF_PROB:
+        return "🟢 High Confidence"
+    if s.ml_prob >= ML_MED_EDGE_PROB:
+        return "🟡 Medium Edge"
+    return "🔴 Low Edge"
+
+
 def _ml_status_badge(s: TradeSignal) -> str:
     if not s.ml_active:
         return "Rules-only (ML off)"
+    clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
+    conv = _ml_conviction_label(s)
     if s.ml_task == "regression":
-        return f"E[R] <code>{s.expected_r:+.2f}R</code> (LGB+XGB Net-R)"
-    return f"<code>{s.ml_prob * 100:.1f}%</code> (<code>{s.expected_r:+.2f}R</code>)"
+        return f"E[R] <code>{clean_r:+.3f}R</code> · {conv} (LGB+XGB Net-R)"
+    return f"<code>{s.ml_prob * 100:.1f}%</code> (<code>{clean_r:+.3f}R</code>) · {conv}"
 
 
 def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
@@ -671,7 +700,6 @@ def format_signal_card(s: TradeSignal) -> str:
     valid_str = _format_validity(s.validity_mins)
     plan_line = _build_dynamic_plan(s)
     v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
-    val_badge = f"⚠️ <b>{_html_escape(s.validation_label)}</b> ({s.proof_closed_n}/200 closed)" if s.validation_label != "PROVEN" else f"✅ <b>PROVEN</b> ({s.proof_closed_n} closed)"
     if s.grade == "C+":
         grade_note = " · Micro"
     elif s.grade in ("B", "B+"):
@@ -682,15 +710,14 @@ def format_signal_card(s: TradeSignal) -> str:
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {s.timeframe}</b>  [<b>{s.grade}</b> · {s.score}]\n"
         f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}{grade_note}\n"
-        f"{val_badge} · {DATA_SOURCE_LABEL}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-0.50 ATR pullback)\n"
+        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
         f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
         f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
-        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  (1.5R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  (2.5R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  (3.5R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({DEFAULT_TP1_R:.1f}R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
+        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({DEFAULT_TP2_R:.1f}R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({DEFAULT_TP3_R:.1f}R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
         f"{thesis_line}"
