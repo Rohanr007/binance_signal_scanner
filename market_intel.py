@@ -1334,9 +1334,13 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
     """Crisp, iPhone-width HTML block with whale/retail L/S, book depth, basis, macro & ticker X/news."""
     lines: list[str] = []
 
-    oi_part = f"OI <code>{_fmt_compact_usd(cd.oi_usd)}</code>{_oi_tag(cd.oi_4h_pct)}"
-    ls_part = f"L/S <code>{cd.ls_ratio:.2f}</code>" if cd.ls_ratio is not None else "L/S <code>N/A</code>"
-    lines.append(f"🧲 {oi_part} · {ls_part}")
+    positioning = []
+    if cd.oi_usd is not None and cd.oi_usd > 0:
+        positioning.append(f"OI <code>{_fmt_compact_usd(cd.oi_usd)}</code>{_oi_tag(cd.oi_4h_pct)}")
+    if cd.ls_ratio is not None and cd.ls_ratio > 0:
+        positioning.append(f"L/S <code>{cd.ls_ratio:.2f}</code>")
+    if positioning:
+        lines.append("🧲 " + " · ".join(positioning))
 
     smart_parts: list[str] = []
     if cd.top_pos_ls is not None:
