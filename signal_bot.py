@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -431,10 +432,10 @@ def _score_all_ml_models(
         gates[k] = bool(v >= th_k)
     agree = compute_model_agreement(preds, is_regression=ml_model.is_regression, thresholds=ml_model.model_thresholds)
     if ml_model.is_regression:
-        pred_r = float(preds.get(ml_model.active_model_name, preds.get("ensemble", 0.0)))
+        pred_r = float(preds.get(ml_model.active_model_name, preds.get("ensemble", float("nan"))))
         return {
-            "ml_prob": round(pred_r, 4), "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
-            "expected_r": round(pred_r, 3), "ml_active": True, "ml_task": "regression",
+            "ml_prob": pred_r, "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
+            "expected_r": pred_r, "ml_active": True, "ml_task": "regression",
             "model_version": ver, "model_label": label, "model_preds": preds,
             "model_gates": gates, "model_agreement": str(agree.get("label", "")),
         }
@@ -444,7 +445,7 @@ def _score_all_ml_models(
     return {
         "ml_prob": round(p_ens, 4), "ml_lr_prob": round(p_lr, 4),
         "ml_gbdt_prob": round(p_gb, 4) if p_gb is not None else None,
-        "expected_r": round(exp_r, 3), "ml_active": True, "ml_task": "classification",
+        "expected_r": float(exp_r), "ml_active": True, "ml_task": "classification",
         "model_version": ver, "model_label": label, "model_preds": preds,
         "model_gates": gates, "model_agreement": str(agree.get("label", "")),
     }
@@ -730,7 +731,7 @@ def _ml_conviction_label(s: TradeSignal) -> str:
             return "🟢 High Confidence"
         if s.expected_r >= ML_MED_EDGE_R:
             return "🟡 Medium Edge"
-        return "🔴 Low Edge"
+        return "🟡 Positive Edge" if s.expected_r > 0 else "🔴 Low Edge"
     if s.ml_prob >= ML_HIGH_CONF_PROB:
         return "🟢 High Confidence"
     if s.ml_prob >= ML_MED_EDGE_PROB:
@@ -742,11 +743,12 @@ def _ml_status_badge(s: TradeSignal) -> str:
     if not s.ml_active:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
+    edge_display = "<0.001R" if 0.0 < s.expected_r < 0.0005 else f"{clean_r:+.3f}R"
     conv = _ml_conviction_label(s)
     ver_part = f"<code>{_html_escape(s.model_version)}</code> · " if s.model_version else ""
     lbl = _html_escape(s.model_label) if s.model_label else "LGB+XGB"
     if s.ml_task == "regression":
-        return f"{ver_part}E[R] <code>{clean_r:+.3f}R</code> · {conv} ({lbl} Net-R)"
+        return f"{ver_part}E[R] <code>{_html_escape(edge_display)}</code> · {conv} ({lbl} Net-R)"
     return f"{ver_part}<code>{s.ml_prob * 100:.1f}%</code> (<code>{clean_r:+.3f}R</code>) · {conv}"
 
 
@@ -1353,7 +1355,14 @@ def _passes_stage2_quality_gate(
     atr_cap = HIGH_VOL_ATR_PCT_CAP.get(sig.timeframe, 2.0) * 1.4
     if sig.atr_pct > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
-    if sig.ml_active and sig.ml_prob < min_ml_prob:
+    # Fail closed: only a finite, positive, funding-aware Net-R can issue a live alert.
+    if not sig.ml_active or sig.ml_task != "regression":
+        return False, "ml_unavailable_or_not_net_r"
+    if not all(math.isfinite(float(v)) for v in (sig.ml_prob, sig.expected_r, min_ml_prob)):
+        return False, "invalid_ml_edge"
+    if sig.ml_prob <= 0.0 or sig.expected_r <= 0.0:
+        return False, "non_positive_edge"
+    if sig.ml_prob < max(0.0, min_ml_prob):
         if sig.ml_task == "regression":
             return False, f"ML E[R] {sig.ml_prob:+.3f}R < gate {min_ml_prob:+.3f}R"
         return False, f"ML {sig.ml_prob * 100.0:.1f}% < threshold {min_ml_prob * 100.0:.1f}%"
@@ -1522,6 +1531,8 @@ def scan_market_once(
         champ_eval_th = float(
             (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
         ) if ml_enabled else 0.0
+        if ml_enabled and ml_model.is_regression and math.isfinite(champ_eval_th):
+            champ_eval_th = max(0.0, champ_eval_th)
 
         t_comp = time.monotonic()
         active_map, _active_risk, _total_open = _get_live_position_map(state)
