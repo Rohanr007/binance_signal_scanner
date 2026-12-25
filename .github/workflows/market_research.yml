@@ -3,12 +3,14 @@ on:
   pull_request:
     types: [opened, reopened, synchronize]
     paths:
-      - 'market_signals.py'
-      - 'market_research.py'
-      - 'market_shadow.py'
-      - 'tests/test_market_signals.py'
+      - 'market_*.py'
+      - 'delivery_claims.py'
+      - 'tests/test_market*.py'
+      - 'tests/test_delivery_claims.py'
       - '.github/workflows/market_research.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
 permissions:
   contents: read
 concurrency:
@@ -18,7 +20,7 @@ jobs:
   research:
     if: github.repository == 'Rohanr007/binance_signal_scanner'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,13 +30,15 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-ml.txt pytest
       - run: python -m pytest -q tests
-      - name: Download independent public spot and futures archives
+      - name: Download native public archives only (no REST tail contamination)
         run: |
-          python data_lake.py --market spot --years 2 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 12 --backfill
-          python data_lake.py --market futures --years 2 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 12 --backfill
-      - name: Walk-forward research (no production weights)
-        run: python market_research.py
-      - name: Verify distinct live public feeds (no messages)
+          python data_lake.py --market spot --years 6 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 8 --no-rest-tail
+          python data_lake.py --market futures --years 6 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 8 --no-rest-tail
+      - name: Walk-forward and fixed-cutoff research (no promotion)
+        run: python market_research.py --freeze-cutoff 2026-12-26T00:00:00Z
+      - name: Probe live market and archive parity without alerts
+        id: parity
+        continue-on-error: true
         run: python market_shadow.py
       - uses: actions/upload-artifact@v4
         if: always()
@@ -44,4 +48,29 @@ jobs:
             market_research.json
             market_shadow.json
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 7
+      - name: Expose native-feed failure separately from historical research
+        if: always() && steps.parity.outcome == 'failure'
+        run: |
+          echo "::warning::Native parity unavailable. No candidate may be promoted."
+          echo "Native feed parity FAILED — research only; deployment blocked." >> "$GITHUB_STEP_SUMMARY"
+  native-parity:
+    needs: research
+    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dedicated-market-research
+      - name: Require both native feeds
+        run: |
+          python - <<'PY'
+          import json
+          with open('market_shadow.json') as f:
+              result = json.load(f)
+          for market in ('spot','futures'):
+              print(market, result[market]['status'])
+          if any(result[market]['status'] != 'ok' for market in ('spot','futures')):
+              raise SystemExit('Native market parity failed; keep incumbent')
+          PY

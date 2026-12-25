@@ -85,6 +85,10 @@ class TestMarkets(unittest.TestCase):
         key=event_id("spot","BTCUSDT","BUY","1h",t)
         self.assertEqual(key,event_id("spot","btcusdt","BUY","1H","2025-01-01T06:30:00+05:30"))
         self.assertNotEqual(key,event_id("futures","BTCUSDT","LONG","1h",t))
+        self.assertEqual(key,event_id("spot","BTCUSDT","BUY","4h",t))
+        self.assertEqual(event_id("futures","BTCUSDT","LONG","1h",t),event_id("futures","BTCUSDT","SHORT","4h",t))
+        self.assertEqual(event_id("spot","BTCUSDT","SELL","1h",t,position_id=key),
+                         event_id("spot","BTCUSDT","SELL","4h","2025-01-01T04:00:00Z",position_id=key))
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/"outbox.db"; DeliveryClaims(path)
             with ThreadPoolExecutor(max_workers=8) as pool:

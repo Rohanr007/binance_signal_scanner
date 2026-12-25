@@ -3,8 +3,10 @@ import argparse
 from dataclasses import asdict
 from pathlib import Path
 import json
+import hashlib
 import numpy as np
 import pandas as pd
+from market_validation import drift
 from data_lake import BinanceVisionDataLake
 from market_signals import FEATURES, COSTS, features, outcomes, fit, allowed_entry, confluence, entry_action, spot_exit, event_id, telegram_card
 
@@ -21,13 +23,14 @@ def report_metrics(rows):
 
 def evaluate(rows, cutoff):
     train=rows[rows.end<cutoff]; hold=rows[rows.decision>=cutoff].copy()
-    models={}
+    models={}; drift_reports={}
     hold["edge"]=np.nan
     for (tf,side),r in train.groupby(["tf","side"]):
         if len(r)<200: continue
         model=fit(r); models[f"{tf}:{side}"]=asdict(model)
         mask=(hold.tf==tf)&(hold.side==side)
         hold.loc[mask,"edge"]=model.predict(hold.loc[mask,list(FEATURES)])
+        drift_reports[f"{tf}:{side}"]=drift(r,hold.loc[mask],model)
     eligible=hold[np.isfinite(hold.edge)&(hold.edge>0)]
     # Chronological portfolio: one open position, select strongest causal prediction at same bar.
     aligned=eligible.groupby(["symbol","decision","side"]).tf.nunique()
@@ -46,7 +49,7 @@ def evaluate(rows, cutoff):
             event_id("spot",row.symbol,action,row.tf,str(row.end),position_id=key)
             telegram_card("spot",row.symbol,action,row.tf,price=row.exit_px,position_id=key,reason=row.reason)
             events[action]=events.get(action,0)+1
-    return {"routed_replay_events":events,"training_rows":len(train),"holdout_rows":len(hold),"eligible_rows":len(eligible),"models":models,
+    return {"routed_replay_events":events,"training_rows":len(train),"holdout_rows":len(hold),"eligible_rows":len(eligible),"models":models,"drift":drift_reports,
         "portfolio":report_metrics(picked),
         "by_tf":{tf:report_metrics([row for row in picked if row.tf==tf]) for tf in ("1h","4h")},
         "independent_1h_4h_confirmed":report_metrics([row for row in picked if aligned.get((row.symbol,row.decision,row.side),0)==2]),
@@ -55,7 +58,7 @@ def evaluate(rows, cutoff):
         "first_decision":str(hold.decision.min()),"last_decision":str(hold.decision.max())}
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); p.add_argument("--output",type=Path,default=Path("market_research.json")); args=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); p.add_argument("--output",type=Path,default=Path("market_research.json")); p.add_argument("--freeze-cutoff", default="2026-12-26T00:00:00Z"); args=p.parse_args()
     result={"status":"research_only","cost_assumptions":COSTS,"markets":{}}
     for market in ("spot","futures"):
         lake=BinanceVisionDataLake(lake_dir=args.lake_dir,symbols=args.symbols,market=market)
@@ -72,6 +75,7 @@ def main():
                 if not out.empty: records.append(out)
         if not records: raise RuntimeError(f"No usable {market} data")
         rows=pd.concat(records,ignore_index=True)
+        rows=rows[rows.decision>=pd.Timestamp("2021-12-01T00:00:00Z")].copy()
         start,end=rows.decision.min(),rows.decision.max()
         # Fixed chronological partitions; no holdout parameter selection.
         folds=[]
@@ -80,7 +84,20 @@ def main():
             # Bound first fold to next split, preventing repeated holdout periods.
             upper=start+(end-start)*.80 if frac==.60 else end+pd.Timedelta(seconds=1)
             folds.append({"cutoff":str(cutoff),**evaluate(rows[(rows.decision<upper)&(rows.end<=upper)],cutoff)})
-        result["markets"][market]={"coverage":coverage,"folds":folds}
+        freeze=pd.Timestamp(args.freeze_cutoff)
+        frozen=evaluate(rows,freeze)
+        frozen["cutoff"]=str(freeze)
+        frozen["model_sha256"]=hashlib.sha256(json.dumps(frozen["models"],sort_keys=True,allow_nan=False).encode()).hexdigest()
+        required={f"{tf}:{side}" for tf in ("1h","4h") for side in ((1,) if market=="spot" else (1,-1))}
+        gate=all(set(f["models"])==required and f["portfolio"]["n"]>=100
+                 and f["portfolio"]["net_r"]>0 and (f["portfolio"]["pf"] or 0)>1
+                 and all(v["pass"] for v in f["drift"].values())
+                 and all(f["by_side"][str(side)]["n"]>=30 and f["by_side"][str(side)]["net_r"]>0
+                         for side in ((1,) if market=="spot" else (1,-1)))
+                 for f in folds)
+        result["markets"][market]={"coverage":coverage,"folds":folds,"frozen":frozen,
+                                   "historical_gate_pass":gate,
+                                   "promotion_allowed":False}
         for i,fold in enumerate(folds):
             print(market,"fold",i+1,json.dumps({k:v for k,v in fold.items() if k!="models"},allow_nan=False),flush=True)
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")

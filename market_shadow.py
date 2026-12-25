@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import requests
 import pandas as pd
 import numpy as np
+from market_validation import archive_parity
+from data_lake import BinanceVisionDataLake
 from market_signals import TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR, combined_candidates, PaperSpotPosition, paper_spot_exit
 
 BASE={"spot":"https://data-api.binance.vision","futures":"https://fapi.binance.com"}
@@ -23,7 +25,7 @@ def closed_bars(market,symbol,tf,now):
     if not rows or int(rows[-1][6])!=now_ms//step*step-1: raise RuntimeError(f"{market} {tf}: stale candle")
     return pd.DataFrame([{"timestamp":pd.to_datetime(r[0],unit="ms",utc=True),"open":float(r[1]),"high":float(r[2]),"low":float(r[3]),"close":float(r[4]),"volume":float(r[5])} for r in rows])
 
-def scan(market,symbol,models,now):
+def scan(market,symbol,models,now,lake):
     h=closed_bars(market,symbol,"4h",now)
     funding=None
     if market=="futures":
@@ -32,10 +34,11 @@ def scan(market,symbol,models,now):
     report=[]; candidates=[]
     for tf in ("1h","4h"):
         b=closed_bars(market,symbol,tf,now) if tf=="1h" else h
+        parity=archive_parity(b,lake.load_klines(symbol,tf),tf)
         f=features(b,h,tf,funding,market).iloc[-1]
         x=f[list(FEATURES)].to_numpy(float)
         if not np.isfinite(x).all(): raise RuntimeError(f"{market} {tf}: invalid model input")
-        row={"market":market,"symbol":symbol,"tf":tf,"close":float(f.close),"decision":str(f.decision),"predictions":[]}
+        row={"market":market,"symbol":symbol,"tf":tf,"close":float(f.close),"decision":str(f.decision),"predictions":[],"archive_parity":parity}
         for key,m in models.items():
             t,side=key.split(":"); side=int(side)
             if t!=tf: continue
@@ -43,22 +46,36 @@ def scan(market,symbol,models,now):
             action=entry_action(market,side,edge)
             candidate={"side":side,"net_r":edge,"eligible":bool(action)}
             if action:
-                if 0 <= (pd.Timestamp(now)-f.decision).total_seconds() <= 300:
+                if 0 <= (pd.Timestamp(now)-f.decision).total_seconds() <= TF_H[tf]*3600:
                     candidates.append({"market":market,"symbol":symbol,"side":side,"edge":edge,"tf":tf,"decision":str(f.decision)})
                 # Shadow reference only, not a filled position or an actionable alert.
                 price=float(f.close); stop=price-side*RISK_ATR*float(f.atr_pct)*price
                 card,_=telegram_card(market,symbol,action,confluence(tf,side,float(f.htf_gap)),price=price,edge=edge,stop=stop)
-                candidate["preview_only"]=card
+                candidate["route_rendered"]=bool(card)
             row["predictions"].append(candidate)
         report.append(row)
-    return {"bars":report,"selected":combined_candidates(candidates)}
+    return {"bars":report,"shadow_only_selected":combined_candidates(candidates)}
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); p.add_argument("--paper-positions",type=Path,help="Optional explicit paper-fill JSON array; never actual balances"); args=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); p.add_argument("--paper-positions",type=Path,help="Optional explicit paper-fill JSON array; never actual balances"); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); args=p.parse_args()
     research=json.loads(args.report.read_text()); result={}
     for market in BASE:
         try:
-            result[market]={"status":"ok","bars":scan(market,"BTCUSDT",research["markets"][market]["folds"][-1]["models"],datetime.now(timezone.utc))}
+            frozen=research["markets"][market]["frozen"]
+            models=frozen["models"]
+            required={f"{tf}:{side}" for tf in ("1h","4h") for side in ((1,) if market=="spot" else (1,-1))}
+            if set(models)!=required: raise RuntimeError("incomplete frozen models")
+            lake=BinanceVisionDataLake(lake_dir=args.lake_dir,symbols=args.symbols,market=market)
+            now=datetime.now(timezone.utc)
+            results={}
+            for symbol in args.symbols:
+                try:
+                    results[symbol]={"status":"ok","research":scan(market,symbol,models,now,lake)}
+                except Exception as e:
+                    results[symbol]={"status":"unavailable","reason":str(e)[:200]}
+            result[market]={"status":"ok" if all(r["status"]=="ok" for r in results.values()) else "unavailable",
+                            "model_sha256":frozen["model_sha256"],"bars":results,
+                            "summary":{s:{"status":v["status"],"reason":v.get("reason")} for s,v in results.items()}}
         except Exception as e:
             result[market]={"status":"unavailable","reason":str(e)[:200]}
     if args.paper_positions:

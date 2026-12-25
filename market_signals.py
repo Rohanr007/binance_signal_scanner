@@ -155,7 +155,11 @@ def event_id(market: str, symbol: str, action: str, timeframe: str, bar: str, po
     if action=="SELL" and not position_id: raise ValueError("spot sell requires tracked position")
     stamp=pd.Timestamp(bar)
     if stamp.tzinfo is None: raise ValueError("event time must be timezone-aware")
-    key=[market,symbol.upper(),action,timeframe.upper(),stamp.tz_convert("UTC").isoformat(),position_id]
+    # Canonical identity follows the selection policy: one entry per market,
+    # symbol and closed decision regardless of timeframe or revised direction;
+    # one protective exit per tracked position regardless of retry timestamp.
+    key=([market,symbol.upper(),"exit",position_id] if action=="SELL"
+         else [market,symbol.upper(),"entry",stamp.tz_convert("UTC").isoformat()])
     return hashlib.sha256(json.dumps(key,separators=(",",":")).encode()).hexdigest()
 
 class DeliveryClaims:
@@ -195,8 +199,11 @@ def telegram_card(market: str, symbol: str, action: str, tf: str, *, price: floa
 def deliver_once(store: DeliveryClaims, key: str, card: tuple[str,dict], send) -> str:
     """Inject a Telegram-only sender. Claim before side effect; never retry ambiguous delivery."""
     if not store.claim(key): return "duplicate"
-    if send(*card) is not True: return "needs_reconciliation"
-    store.delivered(key)
+    try:
+        if send(*card) is not True: return "needs_reconciliation"
+        store.delivered(key)
+    except Exception:
+        return "needs_reconciliation"
     return "delivered"
 
 def combined_candidates(candidates: list[dict]) -> list[dict]:
