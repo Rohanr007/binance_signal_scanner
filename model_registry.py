@@ -269,6 +269,7 @@ class GateConfig:
     max_pred_psi: float = 0.20
     max_mean_feature_psi: float = 0.25
     min_wf_positive_frac: float = 0.50
+    min_shadow_trades: int = 20
 
 
 @dataclass
@@ -277,6 +278,7 @@ class GateDecision:
     reasons: list[str] = field(default_factory=list)
     deltas: dict[str, float] = field(default_factory=dict)
     summary: str = ""
+    shadow_status: str = "no_data"
 
 
 def _beats_by_pct(challenger_val: float, champion_val: float, gain_pct: float) -> bool:
@@ -286,18 +288,131 @@ def _beats_by_pct(challenger_val: float, champion_val: float, gain_pct: float) -
     return challenger_val >= champion_val + max(0.05, abs(champion_val) * (gain_pct / 100.0))
 
 
+def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Aggregate resolved live & shadow outcomes separately for every model and baseline.
+
+    Reads both `__ledger__` (alerted live calls) and `__shadow_ledger__` (non-alerted
+    shadow candidates, including those filtered by ML gate or rule vetoes). Deduplicates
+    by `(sym, bar_ts, dir)` so each signal is counted once.
+    """
+    if not isinstance(state, dict):
+        return {}
+    closed_statuses = ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED")
+    seen: set[tuple[str, str, str]] = set()
+    combined: list[tuple[bool, dict[str, Any]]] = []
+    for is_live, key in ((True, "__ledger__"), (False, "__shadow_ledger__")):
+        rows = state.get(key)
+        if not isinstance(rows, list):
+            continue
+        for rec in rows:
+            if not isinstance(rec, dict) or rec.get("status", "OPEN") not in closed_statuses:
+                continue
+            dedup = (str(rec.get("sym", "")).upper(), str(rec.get("bar_ts", "")), str(rec.get("dir", "")).upper())
+            if dedup[1] and dedup in seen:
+                continue
+            if dedup[1]:
+                seen.add(dedup)
+            combined.append((is_live, rec))
+
+    if not combined:
+        return {}
+
+    def _summarize(rs: list[float], preds: list[float] | None = None, scored_n: int = 0) -> dict[str, Any]:
+        n = len(rs)
+        if n == 0:
+            out: dict[str, Any] = {
+                "scored_n": scored_n, "taken_n": 0, "win_rate_pct": 0.0,
+                "avg_r": 0.0, "total_r": 0.0, "profit_factor": 0.0, "max_dd_r": 0.0,
+            }
+        else:
+            arr = np.asarray(rs, dtype=np.float64)
+            wins = arr[arr > 0]
+            losses = np.abs(arr[arr < 0])
+            pf = min(9.99, float(wins.sum() / losses.sum())) if losses.sum() > 1e-9 else (9.99 if wins.sum() > 0 else 0.0)
+            cum = np.cumsum(arr)
+            peak = np.maximum.accumulate(np.concatenate(([0.0], cum)))[1:]
+            dd_r = float(np.max(peak - cum)) if len(cum) else 0.0
+            out = {
+                "scored_n": scored_n or n,
+                "taken_n": n,
+                "win_rate_pct": round(float(len(wins) / n * 100.0), 1),
+                "avg_r": round(float(np.mean(arr)), 4),
+                "total_r": round(float(np.sum(arr)), 2),
+                "profit_factor": round(pf, 3),
+                "max_dd_r": round(dd_r, 2),
+            }
+        if preds is not None and len(preds) >= 5:
+            pa = np.asarray(preds, dtype=np.float64)
+            ra = np.asarray(rs, dtype=np.float64)
+            out["corr_r"] = round(float(np.corrcoef(pa, ra)[0, 1]), 3) if (np.std(pa) > 1e-12 and np.std(ra) > 1e-12) else 0.0
+            out["rmse_r"] = round(float(np.sqrt(np.mean((pa - ra) ** 2))), 3)
+        return out
+
+    live_rs = [float(r.get("r", 0.0)) for is_l, r in combined if is_l]
+    rules_rs = [float(r.get("r", 0.0)) for _, r in combined]
+    scoreboard: dict[str, dict[str, Any]] = {
+        "live": _summarize(live_rs, scored_n=len(live_rs)),
+        "rules_all": _summarize(rules_rs, scored_n=len(rules_rs)),
+    }
+
+    # Filter-mode tracker: candidates that passed static rule vetoes vs rule-vetoed ones
+    rule_pass_rs = [float(r.get("r", 0.0)) for _, r in combined if not r.get("rule_vetoed", False)]
+    rule_veto_rs = [float(r.get("r", 0.0)) for _, r in combined if r.get("rule_vetoed", False)]
+    if rule_veto_rs:
+        scoreboard["rule_pass"] = _summarize(rule_pass_rs, scored_n=len(rule_pass_rs))
+        scoreboard["rule_vetoed"] = _summarize(rule_veto_rs, scored_n=len(rule_veto_rs))
+
+    model_names: set[str] = set()
+    for _, rec in combined:
+        mp = rec.get("model_preds")
+        if isinstance(mp, dict):
+            model_names.update(str(k) for k in mp.keys())
+
+    for mname in sorted(model_names):
+        all_p: list[float] = []
+        all_r: list[float] = []
+        taken_r: list[float] = []
+        for _, rec in combined:
+            mp = rec.get("model_preds")
+            if not isinstance(mp, dict) or mname not in mp:
+                continue
+            pv = float(mp[mname])
+            rv = float(rec.get("r", 0.0))
+            all_p.append(pv)
+            all_r.append(rv)
+            mg = rec.get("model_gates")
+            if isinstance(mg, dict) and mname in mg:
+                took = bool(mg[mname])
+            else:
+                took = pv > 0.0
+            if took:
+                taken_r.append(rv)
+        entry = _summarize(taken_r, scored_n=len(all_r))
+        if len(all_p) >= 5:
+            pa = np.asarray(all_p, dtype=np.float64)
+            ra = np.asarray(all_r, dtype=np.float64)
+            entry["corr_r"] = round(float(np.corrcoef(pa, ra)[0, 1]), 3) if (np.std(pa) > 1e-12 and np.std(ra) > 1e-12) else 0.0
+            entry["rmse_r"] = round(float(np.sqrt(np.mean((pa - ra) ** 2))), 3)
+        scoreboard[mname] = entry
+    return scoreboard
+
+
 def evaluate_promotion_gate(
     champion_metrics: dict[str, Any] | None,
     challenger_metrics: dict[str, Any],
     psi_stats: dict[str, float] | None = None,
     wf_positive_frac: float = 1.0,
     config: GateConfig | None = None,
+    *,
+    shadow_scoreboard: dict[str, dict[str, Any]] | None = None,
+    candidate_model: str | None = None,
 ) -> GateDecision:
-    """Strict anti-strategy-rot gate comparing Challenger vs. current Champion."""
+    """Strict anti-strategy-rot gate comparing Challenger vs. current Champion (+ live shadow check)."""
     cfg = config or GateConfig()
     psi = psi_stats or {"pred_psi": 0.0, "mean_feature_psi": 0.0, "max_feature_psi": 0.0}
     reasons: list[str] = []
     deltas: dict[str, float] = {}
+    shadow_status = "no_data"
 
     ch_trades = int(challenger_metrics.get("trades", 0))
     ch_sharpe = float(challenger_metrics.get("sharpe", 0.0))
@@ -359,13 +474,36 @@ def evaluate_promotion_gate(
                 f"Bootstrap Challenger lacks positive OOS edge (Sharpe {ch_sharpe:.2f}, PF {ch_pf:.2f})"
             )
 
+    # 6. Live shadow-vs-live confirmation (when sufficient resolved live shadow trades exist)
+    if shadow_scoreboard and candidate_model:
+        live_s = shadow_scoreboard.get("live") or {}
+        cand_s = shadow_scoreboard.get(candidate_model) or {}
+        live_n = int(live_s.get("taken_n", 0))
+        cand_n = int(cand_s.get("taken_n", 0))
+        if live_n >= cfg.min_shadow_trades and cand_n >= cfg.min_shadow_trades:
+            live_avg = float(live_s.get("avg_r", 0.0))
+            cand_avg = float(cand_s.get("avg_r", 0.0))
+            live_pf = float(live_s.get("profit_factor", 0.0))
+            cand_pf = float(cand_s.get("profit_factor", 0.0))
+            deltas["shadow_avg_r_delta"] = round(cand_avg - live_avg, 4)
+            if cand_avg < live_avg and cand_pf < live_pf:
+                shadow_status = f"failed ({cand_n} vs {live_n})"
+                reasons.append(
+                    f"Shadow {candidate_model} trails live ({cand_avg:+.3f}R/PF {cand_pf:.2f} vs "
+                    f"{live_avg:+.3f}R/PF {live_pf:.2f} over {cand_n}/{live_n} trades)"
+                )
+            else:
+                shadow_status = f"passed ({cand_n} vs {live_n})"
+        else:
+            shadow_status = f"insufficient ({min(live_n, cand_n)}/{cfg.min_shadow_trades})"
+
     promoted = len(reasons) == 0
     summary = (
         "NEW CHAMPION PROMOTED"
         if promoted
         else f"CHAMPION RETAINED ({'; '.join(reasons[:2])})"
     )
-    return GateDecision(promoted=promoted, reasons=reasons, deltas=deltas, summary=summary)
+    return GateDecision(promoted=promoted, reasons=reasons, deltas=deltas, summary=summary, shadow_status=shadow_status)
 
 
 def load_registry(registry_path: Path = REGISTRY_PATH) -> dict[str, Any]:

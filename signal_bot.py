@@ -59,7 +59,14 @@ from market_intel import (
     format_derivatives_block,
     format_macro_heartbeat,
 )
-from ml_ranker import MLMetaRanker, extract_feature_vector
+from ml_ranker import (
+    BASE_MODEL_ORDER,
+    MODEL_DISPLAY_NAMES,
+    MLMetaRanker,
+    compute_model_agreement,
+    extract_feature_vector,
+    extract_sequence_features,
+)
 from model_registry import check_live_drawdown_rollback
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -161,6 +168,8 @@ PORTFOLIO_RISK_CFG = PortfolioRiskConfig(
 MAX_MARGIN_RISK_PCT: float = 10.0
 TARGET_WALLET_RISK_PCT: float = 0.5
 MAX_ALERTS_PER_SCAN: int = 5
+MAX_SHADOW_OPEN: int = 40
+MAX_SHADOW_RESOLVED: int = 200
 DEFAULT_MIN_ML_PROB: float = 0.50
 NEW_SETUP_MIN_ATR_MOVE: float = 1.50
 NEW_SETUP_MIN_PCT_MOVE: float = 1.50
@@ -212,6 +221,12 @@ class TradeSignal:
     ml_active: bool = False
     ml_task: str = "classification"
     expected_r: float = 0.0
+    model_version: str = ""
+    model_label: str = ""
+    model_preds: dict[str, float] | None = None
+    model_gates: dict[str, bool] | None = None
+    model_agreement: str = ""
+    rule_vetoed: bool = False
     sweep_detected: bool = False
     rs_btc_24: float = 0.0
     sr_room_r: float = 3.0
@@ -230,6 +245,7 @@ class TradeSignal:
     validation_label: str = "VALIDATION PHASE"
     proof_closed_n: int = 0
     _raw_eval: dict[str, Any] | None = None
+    _seq_feats: Any = None
     _utc_hour: int = 0
     _htf_bias_int: int = 0
     _btc_bias_int: int = 0
@@ -313,19 +329,16 @@ def recommend_leverage(
     return 5
 
 
-def _score_ml_from_eval(
+def _build_ml_features_from_eval(
     raw: dict[str, Any],
     *,
-    ml_model: MLMetaRanker | None,
     utc_hour: int,
     htf_bias_int: int,
     btc_bias_int: int,
     funding_rate_8h: float,
     funding_z: float,
-) -> tuple[float, float | None, float | None, float, bool]:
-    if ml_model is None or not ml_model.loaded or ml_model.metadata.get("ml_enabled") is False:
-        return 0.50, None, None, 0.0, False
-    feat_vec = extract_feature_vector(
+) -> Any:
+    return extract_feature_vector(
         direction=raw["direction"],
         close=raw["close"],
         open_=raw["open"],
@@ -366,13 +379,92 @@ def _score_ml_from_eval(
         funding_rate_8h=funding_rate_8h,
         funding_z=funding_z,
     )
+
+
+def _score_ml_from_eval(
+    raw: dict[str, Any],
+    *,
+    ml_model: MLMetaRanker | None,
+    utc_hour: int,
+    htf_bias_int: int,
+    btc_bias_int: int,
+    funding_rate_8h: float,
+    funding_z: float,
+    seq_feats: Any = None,
+) -> tuple[float, float | None, float | None, float, bool]:
+    if ml_model is None or not ml_model.loaded or ml_model.metadata.get("ml_enabled") is False:
+        return 0.50, None, None, 0.0, False
+    feat_vec = _build_ml_features_from_eval(
+        raw,
+        utc_hour=utc_hour,
+        htf_bias_int=htf_bias_int,
+        btc_bias_int=btc_bias_int,
+        funding_rate_8h=funding_rate_8h,
+        funding_z=funding_z,
+    )
     if ml_model.is_regression:
-        pred_r = ml_model.predict_expected_r(feat_vec)
+        pred_r = ml_model.predict_expected_r(feat_vec, seq=seq_feats)
         return round(pred_r, 4), None, None, round(pred_r, 3), True
     p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
     fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
     exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
     return round(p_ens, 4), round(p_lr, 4), (round(p_gb, 4) if p_gb is not None else None), round(exp_r, 3), True
+
+
+def _score_all_ml_models(
+    raw: dict[str, Any],
+    *,
+    ml_model: MLMetaRanker | None,
+    utc_hour: int,
+    htf_bias_int: int,
+    btc_bias_int: int,
+    funding_rate_8h: float,
+    funding_z: float,
+    seq_feats: Any = None,
+) -> dict[str, Any]:
+    """Run every loaded active + shadow model on one candidate setup."""
+    if ml_model is None or not ml_model.loaded or ml_model.metadata.get("ml_enabled") is False:
+        return {
+            "ml_prob": 0.50, "ml_lr_prob": None, "ml_gbdt_prob": None, "expected_r": 0.0,
+            "ml_active": False, "ml_task": "classification", "model_version": "",
+            "model_label": "OFF", "model_preds": {}, "model_gates": {}, "model_agreement": "",
+        }
+    feat_vec = _build_ml_features_from_eval(
+        raw,
+        utc_hour=utc_hour,
+        htf_bias_int=htf_bias_int,
+        btc_bias_int=btc_bias_int,
+        funding_rate_8h=funding_rate_8h,
+        funding_z=funding_z,
+    )
+    preds = ml_model.predict_all_models(feat_vec, seq=seq_feats)
+    meta = ml_model.metadata or {}
+    ver = str(meta.get("model_version") or "untrained")
+    label = ml_model.active_components_label()
+    default_th = float(meta.get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB))
+    gates: dict[str, bool] = {}
+    for k, v in preds.items():
+        th_k = float(ml_model.model_thresholds.get(k, default_th))
+        gates[k] = bool(v >= th_k)
+    agree = compute_model_agreement(preds, is_regression=ml_model.is_regression, thresholds=ml_model.model_thresholds)
+    if ml_model.is_regression:
+        pred_r = float(preds.get(ml_model.active_model_name, preds.get("ensemble", 0.0)))
+        return {
+            "ml_prob": round(pred_r, 4), "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
+            "expected_r": round(pred_r, 3), "ml_active": True, "ml_task": "regression",
+            "model_version": ver, "model_label": label, "model_preds": preds,
+            "model_gates": gates, "model_agreement": str(agree.get("label", "")),
+        }
+    p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
+    fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
+    exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
+    return {
+        "ml_prob": round(p_ens, 4), "ml_lr_prob": round(p_lr, 4),
+        "ml_gbdt_prob": round(p_gb, 4) if p_gb is not None else None,
+        "expected_r": round(exp_r, 3), "ml_active": True, "ml_task": "classification",
+        "model_version": ver, "model_label": label, "model_preds": preds,
+        "model_gates": gates, "model_agreement": str(agree.get("label", "")),
+    }
 
 
 def _resolve_closed_frame(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
@@ -536,8 +628,9 @@ def evaluate_symbol_timeframe(
         utc_hour = int(pd.Timestamp(bar_open_ts_obj).hour)
     except Exception:
         utc_hour = datetime.now(timezone.utc).hour
+    seq_feats = extract_sequence_features(ind, i, raw["direction"])
     funding_rate_8h_v = (float(funding_rate_pct) / 100.0) if funding_rate_pct is not None else 0.0
-    ml_prob, ml_lr_prob, ml_gbdt_prob, expected_r, ml_active = _score_ml_from_eval(
+    ml_out = _score_all_ml_models(
         raw,
         ml_model=ml_model,
         utc_hour=utc_hour,
@@ -545,6 +638,7 @@ def evaluate_symbol_timeframe(
         btc_bias_int=btc_bias,
         funding_rate_8h=funding_rate_8h_v,
         funding_z=funding_z,
+        seq_feats=seq_feats,
     )
 
     bars_24h = max(1, int(86_400_000 / tf_ms))
@@ -589,12 +683,17 @@ def evaluate_symbol_timeframe(
         approx_liq_price=approx_liq,
         validity_mins=VALIDITY_MINUTES.get(timeframe, 60),
         notes=notes,
-        ml_prob=ml_prob,
-        ml_lr_prob=ml_lr_prob,
-        ml_gbdt_prob=ml_gbdt_prob,
-        ml_active=ml_active,
-        ml_task="regression" if (ml_active and ml_model is not None and ml_model.is_regression) else "classification",
-        expected_r=expected_r,
+        ml_prob=ml_out["ml_prob"],
+        ml_lr_prob=ml_out["ml_lr_prob"],
+        ml_gbdt_prob=ml_out["ml_gbdt_prob"],
+        ml_active=ml_out["ml_active"],
+        ml_task=ml_out["ml_task"],
+        expected_r=ml_out["expected_r"],
+        model_version=ml_out["model_version"],
+        model_label=ml_out["model_label"],
+        model_preds=ml_out["model_preds"],
+        model_gates=ml_out["model_gates"],
+        model_agreement=ml_out["model_agreement"],
         sweep_detected=raw["sweep_detected"],
         rs_btc_24=round(raw["rs_btc_24"], 2),
         sr_room_r=round(raw["sr_room_r"], 1),
@@ -607,6 +706,7 @@ def evaluate_symbol_timeframe(
         funding_z=round(funding_z, 3),
         risk_pct=target_risk,
         _raw_eval=raw,
+        _seq_feats=seq_feats,
         _utc_hour=utc_hour,
         _htf_bias_int=htf_bias,
         _btc_bias_int=btc_bias,
@@ -662,9 +762,33 @@ def _ml_status_badge(s: TradeSignal) -> str:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
     conv = _ml_conviction_label(s)
+    ver_part = f"<code>{_html_escape(s.model_version)}</code> · " if s.model_version else ""
+    lbl = _html_escape(s.model_label) if s.model_label else "LGB+XGB"
     if s.ml_task == "regression":
-        return f"E[R] <code>{clean_r:+.3f}R</code> · {conv} (LGB+XGB Net-R)"
-    return f"<code>{s.ml_prob * 100:.1f}%</code> (<code>{clean_r:+.3f}R</code>) · {conv}"
+        return f"{ver_part}E[R] <code>{clean_r:+.3f}R</code> · {conv} ({lbl} Net-R)"
+    return f"{ver_part}<code>{s.ml_prob * 100:.1f}%</code> (<code>{clean_r:+.3f}R</code>) · {conv}"
+
+
+def _ml_agreement_line(s: TradeSignal) -> str:
+    if not s.ml_active or not s.model_preds:
+        return ""
+    base_keys = [k for k in BASE_MODEL_ORDER if k in s.model_preds]
+    if len(base_keys) < 2:
+        return ""
+    agree_lbl = s.model_agreement or str(
+        compute_model_agreement(s.model_preds, is_regression=(s.ml_task == "regression")).get("label", "")
+    )
+    parts: list[str] = []
+    for k in base_keys:
+        v = float(s.model_preds[k])
+        short = MODEL_DISPLAY_NAMES.get(k, k[:3].upper())
+        if s.ml_task == "regression":
+            cv = 0.0 if abs(v) < 0.005 else v
+            parts.append(f"{short} {cv:+.2f}")
+        else:
+            parts.append(f"{short} {v * 100:.0f}%")
+    icon = "✅" if agree_lbl.startswith("Agree") else ("⚖️" if agree_lbl.startswith("Split") else "🤝")
+    return f"{icon} <b>{_html_escape(agree_lbl)}</b> · <code>{' | '.join(parts)}</code>\n"
 
 
 def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
@@ -695,6 +819,7 @@ def format_signal_card(s: TradeSignal) -> str:
     regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
     ml_line = f"🤖 <b>ML</b> {_ml_status_badge(s)}{sweep_tag}\n"
+    agree_line = _ml_agreement_line(s)
     thesis_line = f"🧠 {_html_escape(s.ai_thesis)}\n" if s.ai_thesis else ""
     skip_pct = max(0.4, min(1.5, round(s.atr_pct * 0.75, 1)))
     valid_str = _format_validity(s.validity_mins)
@@ -720,6 +845,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({DEFAULT_TP3_R:.1f}R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
+        f"{agree_line}"
         f"{thesis_line}"
         f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({s.risk_pct:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 4H <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
@@ -1036,6 +1162,49 @@ def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 250) -> list
     ]
 
 
+def _prune_shadow_ledger(
+    shadow_ledger: list[dict[str, Any]],
+    max_open: int = MAX_SHADOW_OPEN,
+    max_resolved: int = MAX_SHADOW_RESOLVED,
+) -> list[dict[str, Any]]:
+    open_rows = [r for r in shadow_ledger if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN"]
+    closed_rows = [r for r in shadow_ledger if isinstance(r, dict) and r.get("status", "OPEN") != "OPEN"]
+    return open_rows[-max_open:] + closed_rows[-max_resolved:]
+
+
+def _replay_ledger_list(
+    ledger: list[dict[str, Any]],
+    data_cache: dict[tuple[str, str], pd.DataFrame],
+    now_ts: float,
+    bars_1m_by_symbol: dict[str, pd.DataFrame] | None = None,
+) -> bool:
+    changed = False
+    for rec in ledger:
+        if not isinstance(rec, dict) or rec.get("status", "OPEN") != "OPEN":
+            continue
+        prev_st = rec.get("status", "OPEN")
+        sym = str(rec.get("sym", "")).upper()
+        tf = str(rec.get("tf", "1h"))
+        if bars_1m_by_symbol and sym in bars_1m_by_symbol:
+            bars_df = bars_1m_by_symbol[sym]
+        else:
+            bars_df = data_cache.get((sym, tf))
+            if bars_df is None:
+                bars_df = data_cache.get((sym, "1h"))
+        replay_open_signal_bars(
+            rec,
+            bars_df,
+            now_ts,
+            expiry_seconds=DEFAULT_MAX_HOLD_BARS * 3600,
+            tp1_r=DEFAULT_TP1_R,
+            tp2_r=DEFAULT_TP2_R,
+            tp1_weight=DEFAULT_TP1_WEIGHT,
+        )
+        if rec.get("status", "OPEN") != prev_st:
+            changed = True
+    return changed
+
+
 def _update_live_ledger(
     state: dict[str, Any],
     data_cache: dict[tuple[str, str], pd.DataFrame],
@@ -1043,35 +1212,22 @@ def _update_live_ledger(
     *,
     bars_1m_by_symbol: dict[str, pd.DataFrame] | None = None,
 ) -> str:
-    """Resolve OPEN signals honestly using 1m candles (fallback to TF bars if 1m absent)."""
+    """Resolve OPEN live and shadow signals honestly using 1m candles (fallback to TF bars)."""
+    shadow_ledger = state.get("__shadow_ledger__")
+    if isinstance(shadow_ledger, list) and shadow_ledger:
+        _replay_ledger_list(shadow_ledger, data_cache, now_ts, bars_1m_by_symbol=bars_1m_by_symbol)
+        state["__shadow_ledger__"] = _prune_shadow_ledger(shadow_ledger)
+
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return ""
+    _replay_ledger_list(ledger, data_cache, now_ts, bars_1m_by_symbol=bars_1m_by_symbol)
+
     wins = losses = invalidated = expired = 0
     total_r = 0.0
     for rec in ledger:
         if not isinstance(rec, dict):
             continue
-        if rec.get("status", "OPEN") == "OPEN":
-            sym = str(rec.get("sym", "")).upper()
-            tf = str(rec.get("tf", "1h"))
-            bars_df = None
-            if bars_1m_by_symbol and sym in bars_1m_by_symbol:
-                bars_df = bars_1m_by_symbol[sym]
-            else:
-                bars_df = data_cache.get((sym, tf))
-                if bars_df is None:
-                    bars_df = data_cache.get((sym, "1h"))
-            replay_open_signal_bars(
-                rec,
-                bars_df,
-                now_ts,
-                expiry_seconds=DEFAULT_MAX_HOLD_BARS * 3600,
-                tp1_r=DEFAULT_TP1_R,
-                tp2_r=DEFAULT_TP2_R,
-                tp1_weight=DEFAULT_TP1_WEIGHT,
-            )
-
         st = rec.get("status", "OPEN")
         if st in ("WIN1", "WIN2"):
             wins += 1
@@ -1094,11 +1250,8 @@ def _update_live_ledger(
     return f"{wins}W/{losses}L{exp_txt}{inv_txt} ({total_r:+.1f}R)"
 
 
-def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float) -> None:
-    ledger = state.get("__ledger__")
-    if not isinstance(ledger, list):
-        ledger = []
-    ledger.append({
+def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = "") -> dict[str, Any]:
+    rec: dict[str, Any] = {
         "sym": sig.symbol,
         "tf": sig.timeframe,
         "dir": sig.direction,
@@ -1107,6 +1260,11 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
         "score": sig.score,
         "ml_prob": round(sig.ml_prob, 4),
         "ml_active": sig.ml_active,
+        "model_version": sig.model_version,
+        "active_model": sig.model_label,
+        "model_preds": {k: round(float(v), 4) for k, v in (sig.model_preds or {}).items()},
+        "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
+        "rule_vetoed": bool(sig.rule_vetoed),
         "bar_ts": sig.bar_ts,
         "atr": round(sig.entry * (sig.atr_pct / 100.0), 8),
         "entry": round(sig.entry, 6),
@@ -1123,8 +1281,34 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float)
         "status": "OPEN",
         "hit_tp1": False,
         "r": 0.0,
-    })
+    }
+    if shadow_reason:
+        rec["shadow_reason"] = shadow_reason
+    return rec
+
+
+def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float) -> None:
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        ledger = []
+    ledger.append(_build_ledger_dict(sig, now_ts))
     state["__ledger__"] = _prune_ledger(ledger)
+
+
+def _record_shadow_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float, reason: str) -> bool:
+    """Record non-alerted candidate (ML-filtered, risk-skipped, or rule-vetoed) for shadow scoring."""
+    shadow = state.get("__shadow_ledger__")
+    if not isinstance(shadow, list):
+        shadow = []
+    key = (sig.symbol.upper(), sig.bar_ts, sig.direction.upper())
+    for row in shadow:
+        if isinstance(row, dict) and (
+            str(row.get("sym", "")).upper(), str(row.get("bar_ts", "")), str(row.get("dir", "")).upper()
+        ) == key:
+            return False
+    shadow.append(_build_ledger_dict(sig, now_ts, shadow_reason=reason))
+    state["__shadow_ledger__"] = _prune_shadow_ledger(shadow)
+    return True
 
 
 def _build_ai_thesis(sig: TradeSignal, pros: list[str], cons: list[str]) -> str:
@@ -1227,14 +1411,15 @@ def scan_market_once(
     needed_pairs.add(("BTCUSDT", "4h"))
     needed_pairs.add(("BTCUSDT", "1h"))
 
-    # Collect earliest OPEN signal timestamp per symbol for 1m replay
+    # Collect earliest OPEN signal timestamp per symbol across live AND shadow ledgers for 1m replay
     since_1m: dict[str, float] = {}
-    for rec in state.get("__ledger__", []):
-        if isinstance(rec, dict) and rec.get("status", "OPEN") == "OPEN":
-            s_u = str(rec.get("sym", "")).upper()
-            st = float(rec.get("sent_at", wall_start))
-            if s_u and (s_u not in since_1m or st < since_1m[s_u]):
-                since_1m[s_u] = st
+    for led_key in ("__ledger__", "__shadow_ledger__"):
+        for rec in state.get(led_key, []):
+            if isinstance(rec, dict) and rec.get("status", "OPEN") == "OPEN":
+                s_u = str(rec.get("sym", "")).upper()
+                st = float(rec.get("sent_at", wall_start))
+                if s_u and (s_u not in since_1m or st < since_1m[s_u]):
+                    since_1m[s_u] = st
 
     macro: MacroIntel | None = None
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -1252,10 +1437,12 @@ def scan_market_once(
 
         t_led = time.monotonic()
         bars_1m = f_1m.result() if f_1m is not None else {}
-        prev_open_count = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        prev_open_live = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        prev_open_sh = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
         live_record = _update_live_ledger(state, data_cache, wall_start, bars_1m_by_symbol=bars_1m)
-        post_open_count = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
-        if post_open_count != prev_open_count:
+        post_open_live = sum(1 for r in state.get("__ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        post_open_sh = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
+        if post_open_live != prev_open_live or post_open_sh != prev_open_sh:
             state_changed = True
         ledger_1m_ms = (time.monotonic() - t_led) * 1000.0
 
@@ -1288,7 +1475,7 @@ def scan_market_once(
         ml_model = MLMetaRanker.load()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         champ_eval_th = float(
-            (ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB)
+            (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
         ) if ml_enabled else 0.0
 
         t_comp = time.monotonic()
@@ -1318,6 +1505,7 @@ def scan_market_once(
 
         # Stage 1: canonical signal_core evaluation (no late 1h entries!)
         stage1_candidates: list[TradeSignal] = []
+        rule_vetoed_shadow: list[TradeSignal] = []
         override_reasons: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         today_key = _ist_date_key(wall_start)
         entry_delay_cap = None if allow_stale_bar else MAX_ENTRY_DELAY_SECONDS
@@ -1349,6 +1537,25 @@ def scan_market_once(
                     apply_live_filters=True,
                 )
                 if sig is None:
+                    # Shadow-track up to 4 rule-vetoed fresh candidates for live rule_pass vs rule_vetoed comparison
+                    if len(rule_vetoed_shadow) < 4:
+                        sh_sig = evaluate_symbol_timeframe(
+                            symbol=sym,
+                            timeframe=tf,
+                            df=df,
+                            htf_bias=htf_bias,
+                            btc_bias=btc_bias,
+                            ml_model=ml_model if ml_enabled else None,
+                            mkt_breadth=mkt_breadth,
+                            btc_ret_6=br6,
+                            btc_ret_24=br24,
+                            max_entry_delay_s=entry_delay_cap if tf == "1h" else None,
+                            now_ts=wall_start,
+                            apply_live_filters=False,
+                        )
+                        if sh_sig is not None:
+                            sh_sig.rule_vetoed = True
+                            rule_vetoed_shadow.append(sh_sig)
                     continue
                 if prev_open is not None:
                     reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
@@ -1384,7 +1591,12 @@ def scan_market_once(
                 logger.warning("Macro intel fetch warning: %s", exc)
                 macro = MacroIntel(mkt_breadth_4h_pct=mkt_breadth * 100.0)
 
-    # Stage 2: Fetch LIVE funding_rate + funding_z (re-scores ML!) + informational context
+    # Record rule-vetoed shadow candidates (no extra HTTP calls needed)
+    for sh_v in rule_vetoed_shadow:
+        if _record_shadow_entry(state, sh_v, wall_start, "rule_vetoed"):
+            state_changed = True
+
+    # Stage 2: Fetch LIVE funding_rate + funding_z (re-scores ALL models!) + informational context
     coin_intel_map: dict[str, CoinDerivatives] = {}
     funding_map: dict[str, tuple[float | None, float | None, str]] = {}
     if shortlist:
@@ -1412,7 +1624,7 @@ def scan_market_once(
     proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
     daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
 
-    # Re-score ML with real live funding_rate & funding_z; keep whale/book/news informational ONLY
+    # Re-score ALL active + shadow models with real live funding_rate & funding_z
     ranked_stage2: list[TradeSignal] = []
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
@@ -1426,7 +1638,7 @@ def scan_market_once(
             sig.funding_z = 0.0
             sig.funding_source = "spot_ref_fallback"
         if sig._raw_eval is not None and ml_enabled:
-            p_ens, p_lr, p_gb, exp_r, is_act = _score_ml_from_eval(
+            ml_out = _score_all_ml_models(
                 sig._raw_eval,
                 ml_model=ml_model,
                 utc_hour=sig._utc_hour,
@@ -1434,11 +1646,19 @@ def scan_market_once(
                 btc_bias_int=sig._btc_bias_int,
                 funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0,
                 funding_z=sig.funding_z,
+                seq_feats=sig._seq_feats,
             )
-            sig.ml_prob, sig.ml_lr_prob, sig.ml_gbdt_prob, sig.expected_r, sig.ml_active = (
-                p_ens, p_lr, p_gb, exp_r, is_act,
-            )
-            sig.ml_task = "regression" if (is_act and ml_model.is_regression) else "classification"
+            sig.ml_prob = ml_out["ml_prob"]
+            sig.ml_lr_prob = ml_out["ml_lr_prob"]
+            sig.ml_gbdt_prob = ml_out["ml_gbdt_prob"]
+            sig.expected_r = ml_out["expected_r"]
+            sig.ml_active = ml_out["ml_active"]
+            sig.ml_task = ml_out["ml_task"]
+            sig.model_version = ml_out["model_version"]
+            sig.model_label = ml_out["model_label"]
+            sig.model_preds = ml_out["model_preds"]
+            sig.model_gates = ml_out["model_gates"]
+            sig.model_agreement = ml_out["model_agreement"]
 
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
@@ -1453,6 +1673,8 @@ def scan_market_once(
         passed, veto_reason = _passes_stage2_quality_gate(sig, min_ml_prob=champ_eval_th)
         if not passed:
             logger.info("Filtered %s %s %s: %s", sig.symbol, sig.timeframe, sig.direction, veto_reason)
+            if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
+                state_changed = True
             continue
         ranked_stage2.append(sig)
 
@@ -1467,7 +1689,9 @@ def scan_market_once(
 
     for sig in ranked_stage2:
         if len(selected) >= MAX_ALERTS_PER_SCAN:
-            break
+            if _record_shadow_entry(state, sig, wall_start, "max_alerts_cap"):
+                state_changed = True
+            continue
         ov = override_reasons.get((sig.symbol, sig.timeframe))
         dirs_for_gate = list(open_pre_tp1_dirs)
         if ov is not None:
@@ -1484,6 +1708,8 @@ def scan_market_once(
         )
         if not ok_risk:
             logger.info("Risk gate skipped %s %s: %s", sig.symbol, sig.direction, risk_reason)
+            if _record_shadow_entry(state, sig, wall_start, f"risk_gate:{risk_reason}"):
+                state_changed = True
             continue
         sig.risk_pct = round(eff_risk * 100.0, 2)
         fee_margin_pct = ROUND_TRIP_FEE_RATE * 100.0 * sig.leverage
@@ -1505,9 +1731,10 @@ def scan_market_once(
             else "OFF"
         )
         logger.info(
-            "ALERT [%s %d | ML %s | Conv %.1f | Risk %.2f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
-            sig.grade, sig.score, ml_log_val,
-            sig.conviction_score, sig.risk_pct, " | REPLACES" if ov is not None else "",
+            "ALERT [%s %d | %s %s | ML %s | %s | Risk %.2f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
+            sig.grade, sig.score, sig.model_version or "v?", sig.model_label or "?",
+            ml_log_val, sig.model_agreement or "-",
+            sig.risk_pct, " | REPLACES" if ov is not None else "",
             sig.direction, sig.symbol, sig.timeframe, sig.setup_type, sig.leverage,
             sig.funding_rate_pct or 0.0, sig.funding_z, sig.funding_source,
         )
@@ -1551,18 +1778,21 @@ def scan_market_once(
 
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if ml_enabled and ml_model.is_regression:
-        ml_tag = f"NETR(lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},gate={champ_eval_th:+.3f}R)"
+        avail_tag = ",".join(ml_model.available_base_models())
+        ver_tag = str((ml_model.metadata or {}).get("model_version") or "?")
+        ml_tag = f"NETR({ver_tag},active={ml_model.active_components_label()},shadow={avail_tag},gate={champ_eval_th:+.3f}R)"
     elif ml_enabled:
         ml_tag = f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
     else:
         ml_tag = "RULES_ONLY"
+    sh_open_n = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
     logger.info(
         "Scan done %.0fms | close->start=%.0fms fetch=%.0fms 1m=%.0fms compute=%.0fms intel=%.0fms tg=%.0fms close->tg=%.0fms w=%d/2400 | "
-        "cov=%d/%d | cand=%d->%d sent=%d | dayR=%+.2fR dd=%.1f%% | proof=%s(%d/200) | ML=%s",
+        "cov=%d/%d | cand=%d->%d sent=%d shOpen=%d vetoSh=%d | dayR=%+.2fR dd=%.1f%% | proof=%s(%d/200) | ML=%s",
         elapsed_ms, close_to_start_ms, fetch_ms, ledger_1m_ms, compute_ms, intel_ms, tg_send_ms,
         close_to_tg_ms, WEIGHT_TRACKER.peak_1m, len(data_cache), len(needed_pairs),
-        len(stage1_candidates), len(ranked_stage2), sent_count, daily_r, current_dd_pct,
-        proof["label"], proof["n"], ml_tag,
+        len(stage1_candidates), len(ranked_stage2), sent_count, sh_open_n, len(rule_vetoed_shadow),
+        daily_r, current_dd_pct, proof["label"], proof["n"], ml_tag,
     )
 
     if send_heartbeat and not selected:
@@ -1594,11 +1824,16 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
     ml_is_reg = ml_enabled and ml_model.is_regression
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
+    lbl = ml_model.active_components_label() if ml_enabled else "OFF"
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
     state = load_state(STATE_FILE)
     proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
+    avail = ml_model.available_base_models()
+    sample_pool = {"linear": 0.012, "lgbm": 0.024, "xgb": 0.018, "mlp": 0.009, "tcn": -0.006}
+    sample_preds = {k: sample_pool[k] for k in avail if k in sample_pool}
+    sample_agree = str(compute_model_agreement(sample_preds, is_regression=ml_is_reg).get("label", "")) if sample_preds else ""
     ml_note = (
-        f"ML ON {ver} LGB+XGB Net-R (gate {eval_th:+.3f}R)"
+        f"ML ON {ver} {lbl} Net-R (gate {eval_th:+.3f}R, shadow={','.join(avail)})"
         if ml_is_reg
         else (f"ML ON {ver} (th {eval_th * 100:.1f}%)" if ml_enabled else "ML OFF (rules-only)")
     )
@@ -1645,6 +1880,10 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         ml_active=ml_enabled,
         ml_task="regression" if ml_is_reg else "classification",
         expected_r=0.021 if ml_is_reg else 0.22,
+        model_version=ver if ml_enabled else "",
+        model_label=lbl,
+        model_preds=sample_preds if ml_is_reg else None,
+        model_agreement=sample_agree if ml_is_reg else "",
         sweep_detected=True,
         mkt_breadth=0.73,
         ai_thesis="Spot-parity engine · 1m ledger tracking · shared signal_core",

@@ -1,17 +1,18 @@
-"""5-year Binance Spot walk-forward trainer with shared `signal_core` & uncontaminated holdout.
+"""5-year Binance Spot weekly multi-model Net-R trainer (Linear, LightGBM, XGBoost, MLP, 1D TCN).
 
 Guarantees:
   - Uses Binance Spot (`market="spot"`, `spot_klines/`) identically to the live scanner,
     plus Binance Vision `funding/` for historical perpetual funding cost & feature context.
   - Routes 100% of indicator, entry, filter, stop/target, exit, and cost logic through
     `signal_core.py` (no duplicate simulator, no same-bar TP1->TP2 bug).
-  - Never compares models on data either trained on: stores DEV-only `eval_weights.json`
-    and compares Champion vs Challenger strictly past `max(train_end_ts) + 48h embargo`.
-  - Runs realistic portfolio simulation with all live limits (`0.5%` risk/trade, max total
-    open risk `2.5%`, max correlated same-direction `1.5%`, `-3R` daily stop, DD throttle)
-    and reports 95% confidence intervals by setup, coin, direction, and month.
+  - Trains all 5 viable model families (Ridge Linear, LightGBM, XGBoost, MLP, 1D TCN) in
+    Net-R regression mode every weekly cycle; picks the best single model or ensemble
+    strictly on DEV purged walk-forward CV.
+  - Never switches automatically to rules-only: keeps `ml_enabled=True` and flags clearly
+    inside the weekly Telegram scoreboard if ML trails the rules baseline.
+  - Never compares models on data either trained on: compares Champion vs Challenger
+    strictly past `max(train_end_ts) + 48h embargo`, plus live shadow confirmation.
   - Never overwrites private `best_config.json`.
-  - Disables ML cleanly (`ml_enabled=False`) if no model beats rules-only on unseen holdout.
 """
 
 from __future__ import annotations
@@ -43,15 +44,21 @@ from data_lake import DEFAULT_LAKE_DIR, BinanceVisionDataLake
 from indicators import ema
 from logger_setup import setup_logger
 from ml_ranker import (
+    BASE_MODEL_ORDER,
     FEATURE_NAMES,
+    MODEL_DISPLAY_NAMES,
     WEIGHTS_PATH,
     MLMetaRanker,
     PureNumpyGBDT,
+    PureNumpyLinear,
+    PureNumpyMLP,
+    PureNumpyTCN,
     build_reference_profile,
     compute_psi_against_profile,
     export_lightgbm_booster,
     export_xgboost_booster,
     extract_feature_vector,
+    extract_sequence_features,
 )
 from model_registry import (
     DEFAULT_HALF_LIFE_DAYS,
@@ -60,6 +67,7 @@ from model_registry import (
     GateDecision,
     check_live_drawdown_rollback,
     clamp_parameters,
+    compute_live_shadow_scoreboard,
     compute_oos_metrics,
     compute_time_decay_weights,
     evaluate_promotion_gate,
@@ -88,10 +96,22 @@ from signal_core import (
 )
 
 logger = logging.getLogger("binance_futures_bot.train_ml")
-SCHEMA_VERSION: int = 5
+SCHEMA_VERSION: int = 6
 TIMEFRAMES: list[str] = ["1h"]
 LOOKBACK_YEARS: int = 5
 MAX_PARAM_REL_SHIFT: float = 0.20
+DEFAULT_CANDIDATE_BLENDS: dict[str, dict[str, float]] = {
+    "linear": {"linear": 1.0},
+    "lgbm": {"lgbm": 1.0},
+    "xgb": {"xgb": 1.0},
+    "mlp": {"mlp": 1.0},
+    "tcn": {"tcn": 1.0},
+    "ens_lgb_xgb": {"lgbm": 0.50, "xgb": 0.50},
+    "ens_trees_tcn": {"lgbm": 0.40, "xgb": 0.40, "tcn": 0.20},
+    "ens_trees_mlp": {"lgbm": 0.40, "xgb": 0.40, "mlp": 0.20},
+    "ens_trees_nn": {"lgbm": 0.35, "xgb": 0.35, "mlp": 0.15, "tcn": 0.15},
+    "ens_all5_eq": {"linear": 0.20, "lgbm": 0.20, "xgb": 0.20, "mlp": 0.20, "tcn": 0.20},
+}
 
 try:
     import lightgbm as lgb  # type: ignore[import-untyped]
@@ -356,11 +376,13 @@ def build_dataset_for_pair(
             funding_rate_8h=float(fund_rate_a[i]) if include_funding_features else 0.0,
             funding_z=float(fund_z_a[i]) if include_funding_features else 0.0,
         )
+        seq = extract_sequence_features(ind, i, raw_ev["direction"])
         entry_t_ns = int(ts_ns[i + 1])
         exit_t_ns = int(ts_ns[exit_idx] + tf_ns)
         records.append(
             {
                 "feat": feat,
+                "seq": seq,
                 "y": 1 if net_r > 0 else 0,
                 "r": float(net_r),
                 "entry_ts": entry_t_ns,
@@ -556,6 +578,80 @@ def _fit_xgb_model(
     return gb, np.zeros(X_tr.shape[1], dtype=np.float64)
 
 
+def _fit_lgbm_reg_model(
+    X_tr: np.ndarray,
+    r_tr: np.ndarray,
+    sw_tr: np.ndarray,
+    params: dict[str, Any],
+) -> tuple[PureNumpyGBDT, np.ndarray]:
+    max_depth = int(params["max_depth"])
+    n_estimators = int(params["n_estimators"])
+    lr = float(params["learning_rate"])
+    min_leaf = int(params["min_samples_leaf"])
+    lam = float(params["l2_reg"])
+    if HAS_LGBM:
+        dtrain = lgb.Dataset(X_tr, label=r_tr, weight=sw_tr, free_raw_data=False)
+        lgb_params = {
+            "objective": "regression",
+            "metric": "rmse",
+            "boosting_type": "gbdt",
+            "max_depth": max_depth,
+            "num_leaves": max(4, min(31, (2 ** max_depth) - 1)),
+            "learning_rate": lr,
+            "min_child_samples": min_leaf,
+            "lambda_l2": lam,
+            "lambda_l1": 1.0,
+            "subsample": 0.75,
+            "subsample_freq": 1,
+            "colsample_bytree": 0.65,
+            "seed": 42,
+            "verbose": -1,
+            "n_jobs": -1,
+        }
+        booster = lgb.train(lgb_params, dtrain, num_boost_round=n_estimators)
+        imp = np.asarray(booster.feature_importance(importance_type="gain"), dtype=np.float64)
+        return export_lightgbm_booster(booster), imp
+    lin = PureNumpyLinear().fit(X_tr, r_tr, sample_weight=sw_tr, l2_reg=max(lam, 100.0))
+    return PureNumpyGBDT(trees=[0.0], base_logit=lin.bias, lr=1.0, split_op="<=", family="linear_fallback"), np.abs(lin.weights)
+
+
+def _fit_xgb_reg_model(
+    X_tr: np.ndarray,
+    r_tr: np.ndarray,
+    sw_tr: np.ndarray,
+    params: dict[str, Any],
+) -> tuple[PureNumpyGBDT, np.ndarray]:
+    max_depth = int(params["max_depth"])
+    n_estimators = int(params["n_estimators"])
+    lr = float(params["learning_rate"])
+    min_leaf = int(params["min_samples_leaf"])
+    lam = float(params["l2_reg"])
+    if HAS_XGB:
+        dtrain = xgb.DMatrix(X_tr, label=r_tr, weight=sw_tr, feature_names=list(FEATURE_NAMES))
+        xgb_params = {
+            "objective": "reg:squarederror",
+            "eval_metric": "rmse",
+            "tree_method": "hist",
+            "max_depth": max_depth,
+            "eta": lr,
+            "min_child_weight": max(5.0, min_leaf * 0.2),
+            "lambda": lam,
+            "alpha": 1.0,
+            "gamma": 0.2,
+            "subsample": 0.75,
+            "colsample_bytree": 0.65,
+            "seed": 1337,
+            "verbosity": 0,
+            "nthread": -1,
+        }
+        booster = xgb.train(xgb_params, dtrain, num_boost_round=n_estimators)
+        scores = booster.get_score(importance_type="gain")
+        imp = np.array([float(scores.get(name, 0.0)) for name in FEATURE_NAMES], dtype=np.float64)
+        return export_xgboost_booster(booster, FEATURE_NAMES, is_regression=True), imp
+    lin = PureNumpyLinear().fit(X_tr, r_tr, sample_weight=sw_tr, l2_reg=max(lam, 100.0))
+    return PureNumpyGBDT(trees=[0.0], base_logit=lin.bias, lr=1.0, split_op="<", family="linear_fallback"), np.abs(lin.weights)
+
+
 def _compute_top_features(
     lr_weights: np.ndarray,
     lgbm_imp: np.ndarray,
@@ -588,12 +684,12 @@ def _load_champion_eval_model(
     models_dir: Path,
     reg: dict[str, Any],
 ) -> tuple[MLMetaRanker | None, int | None]:
-    """Load ONLY the active post-fix Champion's DEV-only `eval_weights.json` (never full-refit!)."""
+    """Load ONLY the active post-fix (schema >= 5) Champion's DEV-only `eval_weights.json`."""
     active = reg.get("active_version")
     if not active:
         return None, None
     entry = next((v for v in reg.get("versions", []) if v.get("version") == active), None)
-    if not entry or entry.get("legacy", False) or int(entry.get("schema_version", 0)) < SCHEMA_VERSION:
+    if not entry or entry.get("legacy", False) or int(entry.get("schema_version", 0)) < 5:
         return None, None
     eval_path = models_dir / str(active) / "eval_weights.json"
     if not eval_path.exists():
@@ -618,14 +714,13 @@ def _load_champion_tuning(champion_model: MLMetaRanker | None) -> dict[str, Any]
 
 def format_retrain_digest(manifest: dict[str, Any]) -> str:
     promoted = bool(manifest.get("promoted", False))
-    ml_enabled = bool(manifest.get("ml_enabled", True))
-    if not ml_enabled:
-        verdict = "🛡️ <b>RULES-ONLY ACTIVE (ML Did Not Beat Baseline)</b>"
-    elif promoted:
+    underperf = bool(manifest.get("ml_underperforming_rules", False))
+    if promoted:
         verdict = "✅ <b>NEW CHAMPION PROMOTED</b>"
     else:
         verdict = "🛡️ <b>CHAMPION RETAINED (Anti-Rot Gate)</b>"
     active_ver = html.escape(str(manifest.get("version") or manifest.get("active_version") or "bootstrap"))
+    active_model = html.escape(str(manifest.get("active_model_label") or manifest.get("active_model") or "LGB+XGB"))
     ds = manifest.get("dataset") or {}
     d_min = str(ds.get("date_min") or "N/A")[:10]
     d_max = str(ds.get("date_max") or "N/A")[:10]
@@ -641,7 +736,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
     psi = manifest.get("psi") or {}
     macro = manifest.get("macro_regime") or {}
     top_feats = (manifest.get("top_features") or [])[:3]
-    families = "+".join(manifest.get("model_families") or ["LR", "GBDT"])
+    families = "+".join(manifest.get("model_families") or ["Lin", "LGB", "XGB", "MLP", "TCN"])
 
     def _row(label: str, cv: str, hv: str) -> str:
         return f"{label:<9s} {cv:>8s}  {hv:>8s}"
@@ -658,6 +753,42 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
             _row("Trades", f"{int(cp.get('trades', 0))}" if cp else "N/A", f"{int(ch.get('trades', 0))}"),
         ]
     )
+
+    ho_board = manifest.get("model_holdout_scoreboard") or {}
+    ho_block = ""
+    if ho_board:
+        b_lines = ["Model  AvgR   PF    DD%    N", "────────────────────────────"]
+        for k in ("linear", "lgbm", "xgb", "mlp", "tcn", "ensemble", "rules_only"):
+            if k not in ho_board:
+                continue
+            m = ho_board[k]
+            lbl = "Rules" if k == "rules_only" else MODEL_DISPLAY_NAMES.get(k, k[:5])
+            dd_v = float(m.get("portfolio_max_dd_pct", m.get("max_dd_pct", 0.0)))
+            b_lines.append(
+                f"{lbl:<5s} {float(m.get('avg_r', 0.0)):+.3f} {float(m.get('profit_factor', 0.0)):4.2f} "
+                f"{dd_v:5.1f} {int(m.get('trades', 0)):4d}"
+            )
+        ho_block = "<b>Holdout Model Scoreboard</b>\n<pre>" + html.escape("\n".join(b_lines)) + "</pre>\n"
+
+    sh_board = manifest.get("live_shadow_scoreboard") or {}
+    sh_block = ""
+    if sh_board:
+        s_lines = ["Live/Shd  Tk/Sc  WR%  AvgR   TotR  r"]
+        s_lines.append("────────────────────────────────────")
+        for k in ("live", "linear", "lgbm", "xgb", "mlp", "tcn", "ensemble", "rules_all", "rule_vetoed"):
+            if k not in sh_board:
+                continue
+            m = sh_board[k]
+            lbl = {"live": "LIVE", "rules_all": "RULES", "rule_vetoed": "VETOED"}.get(k, MODEL_DISPLAY_NAMES.get(k, k[:6]))
+            corr = m.get("corr_r")
+            c_txt = f"{float(corr):+.2f}" if isinstance(corr, (int, float)) else " -- "
+            s_lines.append(
+                f"{lbl:<8s} {int(m.get('taken_n', 0)):2d}/{int(m.get('scored_n', 0)):<2d} "
+                f"{float(m.get('win_rate_pct', 0.0)):4.0f} {float(m.get('avg_r', 0.0)):+.2f} "
+                f"{float(m.get('total_r', 0.0)):+5.1f} {c_txt}"
+            )
+        sh_block = "<b>Live Shadow Scoreboard</b>\n<pre>" + html.escape("\n".join(s_lines)) + "</pre>\n"
+
     rules_line = (
         f"Rules base: PF <code>{float(rb_m.get('profit_factor', 0.0)):.2f}</code> · "
         f"AvgR <code>{float(rb_m.get('avg_r', 0.0)):+.3f}</code> · "
@@ -665,6 +796,17 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         if rb_m
         else ""
     )
+    underperf_line = (
+        "⚠️ <b>ML UNDERPERFORMING RULES BASELINE</b> — ML kept ON per standing preference; review shadow scoreboard.\n"
+        if underperf
+        else ""
+    )
+    shadow_gate_line = (
+        f"Shadow gate: <code>{html.escape(str(manifest.get('shadow_gate_status')))}</code>\n"
+        if manifest.get("shadow_gate_status")
+        else ""
+    )
+    shadow_ref_line = "🪞 Shadow-only models refreshed (live Champion untouched)\n" if manifest.get("shadow_models_refreshed") else ""
     feat_line = ", ".join(
         f"<code>{html.escape(str(f['name']))}</code> ({float(f['importance']):.1f}%)"
         for f in top_feats
@@ -690,17 +832,18 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
 
     return (
         f"{verdict}\n"
-        f"<code>{active_ver}</code> · Spot 5Y · {html.escape(families)} · "
+        f"{underperf_line}"
+        f"<code>{active_ver}</code> · Active <b>{active_model}</b> · {html.escape(families)} · "
         f"Half-life <code>{float(manifest.get('half_life_days', DEFAULT_HALF_LIFE_DAYS)):.0f}d</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"🗄️ <b>5Y Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
         f"   Funding <code>{n_fr:,}</code> · Gaps <code>{n_gaps}</code> · <code>{d_min}→{d_max}</code>\n\n"
         f"<pre>{html.escape(table)}</pre>\n"
-        f"{rules_line}"
+        f"{rules_line}{ho_block}{sh_block}"
         f"📉 PSI pred <code>{float(psi.get('pred_psi', 0.0)):.3f}</code> · "
         f"feat <code>{float(psi.get('mean_feature_psi', 0.0)):.3f}</code> · "
         f"WF+ <code>{float(manifest.get('wf_positive_frac', 0.0)) * 100:.0f}%</code>\n"
-        f"{clamp_line}{reason_block}{rb_block}"
+        f"{shadow_gate_line}{shadow_ref_line}{clamp_line}{reason_block}{rb_block}"
         f"🧭 <b>Macro:</b> {regime_str}\n"
         f"🏆 <b>Top Features:</b> {feat_line}"
     )
@@ -786,6 +929,52 @@ def load_spot_lake_and_build_records(
     return all_records, ds_summary, macro_regime
 
 
+def _refresh_shadow_only_slots(
+    root_weights_path: Path,
+    trained_models: dict[str, Any],
+    trained_thresholds: dict[str, float],
+) -> bool:
+    """Refresh non-calling shadow model slots inside active `ml_weights.json`.
+
+    Never modifies the Champion's live models, weights, threshold, version, or `ml_enabled`.
+    """
+    if not root_weights_path.exists():
+        return False
+    cur = MLMetaRanker.load(root_weights_path)
+    if not cur.loaded:
+        return False
+    calling: set[str] = set()
+    if cur.active_model_name in BASE_MODEL_ORDER:
+        calling.add(cur.active_model_name)
+    for k, w in cur.ensemble_weights.items():
+        if float(w) > 0.0:
+            calling.add(k)
+    if not cur.is_regression:
+        if cur.lr_weight > 0.0:
+            calling.add("linear")
+        if cur.gbdt_weight > 0.0:
+            calling.add("lgbm")
+        if cur.xgb_weight > 0.0:
+            calling.add("xgb")
+
+    changed = False
+    slot_attr = {"linear": "linear_model", "lgbm": "gbdt", "xgb": "xgb", "mlp": "mlp", "tcn": "tcn"}
+    for mname in BASE_MODEL_ORDER:
+        if mname in calling or mname not in trained_models:
+            continue
+        setattr(cur, slot_attr[mname], trained_models[mname])
+        if mname in trained_thresholds:
+            cur.model_thresholds[mname] = round(float(trained_thresholds[mname]), 5)
+        changed = True
+    if not changed:
+        return False
+    meta = dict(cur.metadata)
+    meta["shadow_updated_at"] = datetime.now(timezone.utc).isoformat()
+    meta["model_thresholds"] = {k: round(float(v), 5) for k, v in cur.model_thresholds.items()}
+    cur.save(root_weights_path, metadata=meta)
+    return True
+
+
 def train_and_validate(
     *,
     years: int = LOOKBACK_YEARS,
@@ -815,6 +1004,15 @@ def train_and_validate(
             root_best_config_path=None,
         )
 
+    # Load live & shadow outcome scoreboard before evaluating Challenger
+    live_shadow_board: dict[str, dict[str, Any]] = {}
+    if state_path.exists():
+        try:
+            st_raw = json.loads(state_path.read_text(encoding="utf-8"))
+            live_shadow_board = compute_live_shadow_scoreboard(st_raw)
+        except Exception as exc:
+            logger.warning("Could not load signal_state shadow scoreboard: %s", exc)
+
     all_records, ds_summary, macro_regime = load_spot_lake_and_build_records(
         lake_dir=lake_dir,
         symbols=sym_list,
@@ -827,7 +1025,7 @@ def train_and_validate(
         raise RuntimeError(f"Insufficient training samples ({len(all_records)}) from Spot lake.")
 
     X = np.array([rec["feat"] for rec in all_records], dtype=np.float64)
-    y = np.array([rec["y"] for rec in all_records], dtype=np.float64)
+    S = np.array([rec["seq"] for rec in all_records], dtype=np.float64)
     r = np.array([rec["r"] for rec in all_records], dtype=np.float64)
     entry_ts = np.array([rec["entry_ts"] for rec in all_records], dtype=np.int64)
     exit_ts = np.array([rec["exit_ts"] for rec in all_records], dtype=np.int64)
@@ -840,7 +1038,7 @@ def train_and_validate(
     dev_indices = np.where(dev_mask)[0]
     train_end_ts = int(exit_ts[dev_indices].max())
 
-    X_dev, y_dev, r_dev = X[dev_indices], y[dev_indices], r[dev_indices]
+    X_dev, S_dev, r_dev = X[dev_indices], S[dev_indices], r[dev_indices]
     et_dev, xt_dev = entry_ts[dev_indices], exit_ts[dev_indices]
 
     # Check active post-fix Champion's DEV-only eval model for uncontaminated comparison
@@ -850,11 +1048,11 @@ def train_and_validate(
     te_mask = entry_ts >= eval_cutoff_ts
     te_indices = np.where(te_mask)[0]
     if len(te_indices) < 50:
-        # Fallback to untouched 25% holdout if Champion trained too close to end
         te_indices = np.arange(split_oos, len(X))
         champ_eval_model = None
 
     X_te = X[te_indices]
+    S_te = S[te_indices]
     te_records = [all_records[int(k)] for k in te_indices]
 
     cv_folds = purged_walk_forward_folds(et_dev, xt_dev, n_folds=4, embargo_ns=embargo_ns)
@@ -863,32 +1061,32 @@ def train_and_validate(
 
     champ_tuning = _load_champion_tuning(champ_eval_model)
 
-    # 1. Tune regularized ensemble strictly inside DEV purged walk-forward CV
-    best_l2, best_lr_ll = 250.0, 999.0
-    for reg_val in (100.0, 250.0, 500.0, 1000.0):
-        lls = []
+    # 1. Tune regularized Ridge & tree depth strictly inside DEV purged walk-forward CV (Net-R MSE)
+    best_l2, best_lin_rmse = 500.0, float("inf")
+    for reg_val in (250.0, 500.0, 1000.0):
+        rmses = []
         for tr_idx, va_idx in cv_folds:
             sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
-            m = MLMetaRanker().fit(X_dev[tr_idx], y_dev[tr_idx], l2_reg=reg_val, sample_weight=sw)
-            lls.append(_logloss(y_dev[va_idx], m.predict_proba_batch(X_dev[va_idx])))
-        mll = float(np.mean(lls))
-        if mll < best_lr_ll:
-            best_lr_ll, best_l2 = mll, reg_val
+            m = PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=reg_val)
+            rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - m.predict_raw_batch(X_dev[va_idx])) ** 2))))
+        mr = float(np.mean(rmses))
+        if mr < best_lin_rmse:
+            best_lin_rmse, best_l2 = mr, reg_val
 
     tree_grid = [
         {"max_depth": 2, "n_estimators": 80, "learning_rate": 0.035, "min_samples_leaf": 120, "l2_reg": 60.0},
-        {"max_depth": 3, "n_estimators": 100, "learning_rate": 0.03, "min_samples_leaf": 150, "l2_reg": 90.0},
+        {"max_depth": 3, "n_estimators": 90, "learning_rate": 0.03, "min_samples_leaf": 150, "l2_reg": 90.0},
     ]
-    best_tree_cfg, best_gb_ll = tree_grid[0], 999.0
+    best_tree_cfg, best_gb_rmse = tree_grid[0], float("inf")
     for cfg in tree_grid:
-        lls = []
+        rmses = []
         for tr_idx, va_idx in cv_folds:
             sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
-            gb, _ = _fit_lgbm_model(X_dev[tr_idx], y_dev[tr_idx], sw, cfg)
-            lls.append(_logloss(y_dev[va_idx], gb.predict_proba_batch(X_dev[va_idx])))
-        mll = float(np.mean(lls))
-        if mll < best_gb_ll:
-            best_gb_ll, best_tree_cfg = mll, dict(cfg)
+            gb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, cfg)
+            rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - gb.predict_raw_batch(X_dev[va_idx])) ** 2))))
+        mr = float(np.mean(rmses))
+        if mr < best_gb_rmse:
+            best_gb_rmse, best_tree_cfg = mr, dict(cfg)
 
     raw_cand_params: dict[str, Any] = {
         "l2_reg": best_l2,
@@ -896,10 +1094,8 @@ def train_and_validate(
         "n_estimators": best_tree_cfg["n_estimators"],
         "learning_rate": best_tree_cfg["learning_rate"],
         "min_samples_leaf": best_tree_cfg["min_samples_leaf"],
-        "eval_threshold": 0.50,
     }
     clamped_params, clamp_notes = clamp_parameters(raw_cand_params, champ_tuning, max_rel_shift=max_param_shift)
-
     tree_params_clamped = {
         "max_depth": clamped_params["max_depth"],
         "n_estimators": clamped_params["n_estimators"],
@@ -908,104 +1104,137 @@ def train_and_validate(
         "l2_reg": max(40.0, float(best_tree_cfg["l2_reg"])),
     }
 
-    oof_lr, oof_lgb, oof_xgb, oof_y, oof_r, oof_et, oof_fid = [], [], [], [], [], [], []
+    # 2. Out-of-fold purged CV predictions for ALL 5 model families (strictly Net-R)
+    oof: dict[str, list[np.ndarray]] = {k: [] for k in BASE_MODEL_ORDER}
+    oof_r_list, oof_fid_list = [], []
     for f_id, (tr_idx, va_idx) in enumerate(cv_folds):
         sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
-        m_lr = MLMetaRanker().fit(X_dev[tr_idx], y_dev[tr_idx], l2_reg=float(clamped_params["l2_reg"]), sample_weight=sw)
-        m_lgb, _ = _fit_lgbm_model(X_dev[tr_idx], y_dev[tr_idx], sw, tree_params_clamped)
-        m_xgb, _ = _fit_xgb_model(X_dev[tr_idx], y_dev[tr_idx], sw, tree_params_clamped)
-        oof_lr.append(m_lr.predict_proba_batch(X_dev[va_idx]))
-        oof_lgb.append(m_lgb.predict_proba_batch(X_dev[va_idx]))
-        oof_xgb.append(m_xgb.predict_proba_batch(X_dev[va_idx]))
-        oof_y.append(y_dev[va_idx])
-        oof_r.append(r_dev[va_idx])
-        oof_et.append(et_dev[va_idx])
-        oof_fid.append(np.full(len(va_idx), f_id, dtype=np.int32))
+        es = max(10, int(len(tr_idx) * 0.85))
+        oof["linear"].append(PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=float(clamped_params["l2_reg"])).predict_raw_batch(X_dev[va_idx]))
+        m_lgb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, tree_params_clamped)
+        m_xgb, _ = _fit_xgb_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, tree_params_clamped)
+        oof["lgbm"].append(m_lgb.predict_raw_batch(X_dev[va_idx]))
+        oof["xgb"].append(m_xgb.predict_raw_batch(X_dev[va_idx]))
+        oof["mlp"].append(
+            PureNumpyMLP().fit(
+                X_dev[tr_idx[:es]], r_dev[tr_idx[:es]],
+                X_val=X_dev[tr_idx[es:]], y_val=r_dev[tr_idx[es:]],
+                sample_weight=sw[:es], epochs=45, weight_decay=0.12, seed=42 + f_id,
+            ).predict_raw_batch(X_dev[va_idx])
+        )
+        oof["tcn"].append(
+            PureNumpyTCN().fit(
+                S_dev[tr_idx[:es]], r_dev[tr_idx[:es]],
+                S_val=S_dev[tr_idx[es:]], y_val=r_dev[tr_idx[es:]],
+                sample_weight=sw[:es], epochs=35, weight_decay=0.12, seed=101 + f_id,
+            ).predict_raw_batch(S_dev[va_idx])
+        )
+        oof_r_list.append(r_dev[va_idx])
+        oof_fid_list.append(np.full(len(va_idx), f_id, dtype=np.int32))
 
-    p_cv_lr = np.concatenate(oof_lr)
-    p_cv_lgb = np.concatenate(oof_lgb)
-    p_cv_xgb = np.concatenate(oof_xgb)
-    y_cv = np.concatenate(oof_y)
-    r_cv = np.concatenate(oof_r)
-    et_cv = np.concatenate(oof_et)
-    fid_cv = np.concatenate(oof_fid)
+    cv_preds: dict[str, np.ndarray] = {k: np.concatenate(oof[k]) for k in BASE_MODEL_ORDER}
+    r_cv = np.concatenate(oof_r_list)
+    fid_cv = np.concatenate(oof_fid_list)
 
-    best_weights, best_ens_ll = (0.34, 0.33, 0.33), 999.0
-    for w_lr_c, w_g_c, w_x_c in [
-        (1.0, 0.0, 0.0),
-        (0.0, 1.0, 0.0),
-        (0.0, 0.0, 1.0),
-        (0.50, 0.25, 0.25),
-        (0.40, 0.30, 0.30),
-        (0.30, 0.35, 0.35),
-        (0.20, 0.40, 0.40),
-        (0.25, 0.50, 0.25),
-        (0.10, 0.45, 0.45),
-    ]:
-        ll = _logloss(y_cv, w_lr_c * p_cv_lr + w_g_c * p_cv_lgb + w_x_c * p_cv_xgb)
-        if ll < best_ens_ll:
-            best_ens_ll, best_weights = ll, (w_lr_c, w_g_c, w_x_c)
+    # Select best single model or ensemble STRICTLY on DEV purged CV (zero holdout peeking!)
+    best_cand_name = "ens_lgb_xgb"
+    best_cand_score = (-999.0, -999.0)
+    cand_cv_summary: dict[str, dict[str, float]] = {}
+    for cname, bw in DEFAULT_CANDIDATE_BLENDS.items():
+        p_c = sum(w * cv_preds[k] for k, w in bw.items())
+        q50 = float(np.quantile(p_c, 0.50))
+        sel = p_c >= q50
+        cv_avg = float(np.mean(r_cv[sel])) if sel.sum() >= 10 else -999.0
+        cv_rmse = float(np.sqrt(np.mean((r_cv - p_c) ** 2)))
+        cand_cv_summary[cname] = {"q50": q50, "cv_avg_r": round(cv_avg, 4), "cv_rmse": round(cv_rmse, 4)}
+        rank_tuple = (cv_avg, -cv_rmse)
+        if rank_tuple > best_cand_score:
+            best_cand_score = rank_tuple
+            best_cand_name = cname
 
-    p_cv_ens = best_weights[0] * p_cv_lr + best_weights[1] * p_cv_lgb + best_weights[2] * p_cv_xgb
-    min_cv_trades = max(40, int(len(p_cv_ens) * 0.02))
-    best_th, best_th_score = 0.45, -999.0
-    for th_cand in (0.40, 0.42, 0.44, 0.45, 0.46, 0.47, 0.48, 0.50, 0.52):
-        cm = compute_oos_metrics(y_cv, p_cv_ens, r_cv, et_cv, threshold=th_cand, risk_per_trade_pct=0.5)
-        if cm["trades"] >= min_cv_trades:
-            score_c = float(cm["avg_r"]) + 0.15 * float(cm["sharpe"])
-            if score_c > best_th_score:
-                best_th_score, best_th = score_c, th_cand
+    chosen_weights = dict(DEFAULT_CANDIDATE_BLENDS[best_cand_name])
+    active_model_name = best_cand_name if best_cand_name in BASE_MODEL_ORDER else "ensemble"
+    p_cv_win = sum(w * cv_preds[k] for k, w in chosen_weights.items())
+    eval_th = round(float(np.quantile(p_cv_win, 0.50)), 5)
+    model_thresholds = {k: round(float(np.quantile(cv_preds[k], 0.50)), 5) for k in BASE_MODEL_ORDER}
+    model_thresholds["ensemble"] = eval_th
+    clamped_params["eval_threshold"] = eval_th
+    clamped_params["active_model"] = active_model_name
 
-    clamped_params["lr_weight"] = best_weights[0]
-    clamped_params["gbdt_weight"] = best_weights[1]
-    clamped_params["xgb_weight"] = best_weights[2]
-    clamped_params["eval_threshold"] = best_th
-    clamped_params, w_notes = clamp_parameters(clamped_params, champ_tuning, max_rel_shift=max_param_shift)
-    clamp_notes.extend(w_notes)
-
-    w_lr = float(clamped_params["lr_weight"])
-    w_lgb = float(clamped_params["gbdt_weight"])
-    w_xgb = float(clamped_params["xgb_weight"])
-    eval_th = float(clamped_params["eval_threshold"])
-
-    p_cv_clamped = w_lr * p_cv_lr + w_lgb * p_cv_lgb + w_xgb * p_cv_xgb
+    # Walk-forward fold stability across DEV folds
     fold_pos_flags = []
     for f_id in range(len(cv_folds)):
         fm = fid_cv == f_id
-        sel = fm & (p_cv_clamped >= eval_th)
+        sel = fm & (p_cv_win >= eval_th)
         if sel.sum() >= 5:
             fold_pos_flags.append(float(np.mean(r_cv[sel])) > 0.0)
         elif fm.sum() > 0:
-            q85 = float(np.quantile(p_cv_clamped[fm], 0.85))
-            fold_pos_flags.append(float(np.mean(r_cv[fm & (p_cv_clamped >= q85)])) > 0.0)
+            q60 = float(np.quantile(p_cv_win[fm], 0.60))
+            fold_pos_flags.append(float(np.mean(r_cv[fm & (p_cv_win >= q60)])) > 0.0)
     wf_pos_frac = float(np.mean(fold_pos_flags)) if fold_pos_flags else 0.0
+    cv_win_rmse = float(np.sqrt(np.mean((r_cv - p_cv_win) ** 2)))
 
-    # 2. Fit DEV-only Challenger (NEVER touches holdout!) & evaluate on strictly unseen holdout
+    # 3. Fit ALL 5 DEV-only base models (NEVER touches holdout!)
     sw_dev = compute_time_decay_weights(et_dev, half_life_days=half_life_days)
-    oos_lr = MLMetaRanker().fit(X_dev, y_dev, l2_reg=float(clamped_params["l2_reg"]), sample_weight=sw_dev)
-    oos_lgb, imp_lgb = _fit_lgbm_model(X_dev, y_dev, sw_dev, tree_params_clamped)
-    oos_xgb, imp_xgb = _fit_xgb_model(X_dev, y_dev, sw_dev, tree_params_clamped)
-    oos_challenger = MLMetaRanker(
-        weights=oos_lr.weights, bias=oos_lr.bias, mean=oos_lr.mean, std=oos_lr.std,
-        gbdt=oos_lgb, gbdt_weight=w_lgb, xgb=oos_xgb, xgb_weight=w_xgb,
+    es_dev = max(10, int(len(X_dev) * 0.85))
+    oos_lin = PureNumpyLinear().fit(X_dev, r_dev, sample_weight=sw_dev, l2_reg=float(clamped_params["l2_reg"]))
+    oos_lgb, imp_lgb = _fit_lgbm_reg_model(X_dev, r_dev, sw_dev, tree_params_clamped)
+    oos_xgb, imp_xgb = _fit_xgb_reg_model(X_dev, r_dev, sw_dev, tree_params_clamped)
+    oos_mlp = PureNumpyMLP().fit(
+        X_dev[:es_dev], r_dev[:es_dev],
+        X_val=X_dev[es_dev:], y_val=r_dev[es_dev:],
+        sample_weight=sw_dev[:es_dev], epochs=55, weight_decay=0.12, seed=42,
     )
-    p_te_ch = oos_challenger.predict_proba_batch(X_te)
-    rules_port = run_portfolio_simulation(te_records, scores=None, threshold=0.0, enforce_limits=True)
-    chall_port = run_portfolio_simulation(te_records, scores=p_te_ch, threshold=eval_th, enforce_limits=True)
-    rules_oos = rules_port["metrics"]
-    challenger_oos = chall_port["metrics"]
+    oos_tcn = PureNumpyTCN().fit(
+        S_dev[:es_dev], r_dev[:es_dev],
+        S_val=S_dev[es_dev:], y_val=r_dev[es_dev:],
+        sample_weight=sw_dev[:es_dev], epochs=45, weight_decay=0.12, seed=101,
+    )
+    trained_map: dict[str, Any] = {
+        "linear": oos_lin, "lgbm": oos_lgb, "xgb": oos_xgb, "mlp": oos_mlp, "tcn": oos_tcn,
+    }
+    oos_challenger = MLMetaRanker(
+        gbdt=oos_lgb,
+        gbdt_weight=float(chosen_weights.get("lgbm", 0.0)),
+        xgb=oos_xgb,
+        xgb_weight=float(chosen_weights.get("xgb", 0.0)),
+        linear_model=oos_lin,
+        mlp=oos_mlp,
+        tcn=oos_tcn,
+        ensemble_weights=chosen_weights,
+        active_model_name=active_model_name,
+        model_thresholds=model_thresholds,
+        metadata={"task": "regression", "ml_enabled": True},
+    )
 
+    # 4. Evaluate ALL 5 models + active ensemble + rules baseline on strictly unseen holdout
+    rules_port = run_portfolio_simulation(te_records, scores=None, threshold=0.0, enforce_limits=True)
+    rules_oos = rules_port["metrics"]
+    te_preds_all = oos_challenger.predict_all_models_batch(X_te, S=S_te)
+    model_holdout_board: dict[str, dict[str, Any]] = {}
+    for mname in BASE_MODEL_ORDER:
+        if mname in te_preds_all:
+            model_holdout_board[mname] = run_portfolio_simulation(
+                te_records, scores=te_preds_all[mname], threshold=model_thresholds[mname], enforce_limits=True
+            )["metrics"]
+    p_te_ch = oos_challenger.predict_expected_r_batch(X_te, S=S_te)
+    chall_port = run_portfolio_simulation(te_records, scores=p_te_ch, threshold=eval_th, enforce_limits=True)
+    challenger_oos = chall_port["metrics"]
+    model_holdout_board["ensemble"] = challenger_oos
+    model_holdout_board["rules_only"] = rules_oos
+
+    p_dev_ch = oos_challenger.predict_expected_r_batch(X_dev, S=S_dev)
     ref_profile = (
         champ_eval_model.metadata.get("reference_profile")
         if champ_eval_model is not None and champ_eval_model.metadata.get("reference_profile")
-        else build_reference_profile(X_dev, oos_challenger.predict_proba_batch(X_dev))
+        else build_reference_profile(X_dev, p_dev_ch)
     )
     psi_stats = compute_psi_against_profile(ref_profile, X_te, p_te_ch)
 
     champion_oos: dict[str, Any] | None = None
     if champ_eval_model is not None:
         p_te_cp = (
-            champ_eval_model.predict_expected_r_batch(X_te)
+            champ_eval_model.predict_expected_r_batch(X_te, S=S_te)
             if champ_eval_model.is_regression
             else champ_eval_model.predict_proba_batch(X_te)
         )
@@ -1013,7 +1242,7 @@ def train_and_validate(
         champ_port = run_portfolio_simulation(te_records, scores=p_te_cp, threshold=champ_th, enforce_limits=True)
         champion_oos = champ_port["metrics"]
 
-    # Check if ML actually beats rules-only baseline after costs on unseen holdout
+    # Standing Preference #1: NEVER disable ML automatically; warn loudly if underperforming rules!
     ml_beats_rules = (
         challenger_oos["trades"] >= 30
         and challenger_oos["avg_r"] > rules_oos["avg_r"]
@@ -1026,32 +1255,48 @@ def train_and_validate(
         hard_max_dd_pct=12.0,
         min_oos_trades=max(30, min(120, int(len(X_te) * 0.02))),
     )
+    shadow_check_key = active_model_name if active_model_name in BASE_MODEL_ORDER else "ensemble"
     decision: GateDecision = evaluate_promotion_gate(
         champion_metrics=champion_oos,
         challenger_metrics=challenger_oos,
         psi_stats=psi_stats,
         wf_positive_frac=wf_pos_frac,
         config=gcfg,
+        shadow_scoreboard=live_shadow_board,
+        candidate_model=shadow_check_key,
     )
 
-    top_features = _compute_top_features(oos_lr.weights, imp_lgb, imp_xgb, w_lr, w_lgb, w_xgb, top_k=10)
-    model_families = [
-        "LogReg",
-        "LightGBM" if HAS_LGBM else "NumPyGBDT",
-        "XGBoost" if HAS_XGB else "NumPyGBDT-2",
-    ]
+    top_features = _compute_top_features(
+        oos_lin.weights, imp_lgb, imp_xgb,
+        float(chosen_weights.get("linear", 0.0)),
+        float(chosen_weights.get("lgbm", 0.0)),
+        float(chosen_weights.get("xgb", 0.0)),
+        top_k=10,
+    )
+    model_families = [MODEL_DISPLAY_NAMES[k] for k in BASE_MODEL_ORDER]
+    active_model_label = oos_challenger.active_components_label()
     now_dt = datetime.now(timezone.utc)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
+        "task": "regression",
         "market": "spot",
         "trained_at": now_dt.isoformat(),
         "train_end_ts": train_end_ts,
         "holdout_start_ts": holdout_start_ts,
         "eval_cutoff_ts": eval_cutoff_ts,
-        "promoted": bool(decision.promoted and ml_beats_rules),
-        "ml_enabled": bool(ml_beats_rules),
-        "verdict_summary": decision.summary if ml_beats_rules else "RULES-ONLY (ML did not beat rules after costs on holdout)",
-        "gate_reasons": decision.reasons if ml_beats_rules else [*decision.reasons, "ML did not beat rules-only on unseen holdout"],
+        "promoted": bool(decision.promoted),
+        "ml_enabled": True,  # Standing Preference #1: ML stays ON
+        "ml_underperforming_rules": bool(not ml_beats_rules),
+        "active_model": active_model_name,
+        "active_model_label": active_model_label,
+        "selected_candidate": best_cand_name,
+        "ensemble_weights": chosen_weights,
+        "model_thresholds": model_thresholds,
+        "cv_candidates": cand_cv_summary,
+        "shadow_gate_status": decision.shadow_status,
+        "shadow_models_refreshed": False,
+        "verdict_summary": decision.summary,
+        "gate_reasons": decision.reasons,
         "gate_deltas": decision.deltas,
         "active_version": reg_before.get("active_version"),
         "half_life_days": half_life_days,
@@ -1061,13 +1306,15 @@ def train_and_validate(
         "dev_samples": int(len(X_dev)),
         "oos_samples": int(len(X_te)),
         "cv_folds": len(cv_folds),
-        "cv_ens_log_loss": round(best_ens_ll, 4),
+        "cv_ens_rmse": round(cv_win_rmse, 4),
         "wf_positive_frac": round(wf_pos_frac, 3),
         "rules_baseline_oos_metrics": rules_oos,
         "rules_baseline_breakdowns": rules_port["breakdowns"],
         "champion_oos_metrics": champion_oos,
         "challenger_oos_metrics": challenger_oos,
         "challenger_breakdowns": chall_port["breakdowns"],
+        "model_holdout_scoreboard": model_holdout_board,
+        "live_shadow_scoreboard": live_shadow_board,
         "psi": psi_stats,
         "clamp_notes": clamp_notes,
         "params": clamped_params,
@@ -1078,60 +1325,59 @@ def train_and_validate(
     }
 
     logger.info(
-        "5Y Spot Holdout (uncontaminated, 0.5%% risk + portfolio limits) | N_all=%d DEV=%d HO=%d | "
-        "Rules: N=%d WR=%.1f%% AvgR=%+.3fR PF=%.2f DD=%.1f%% | "
-        "Chall: N=%d WR=%.1f%% AvgR=%+.3fR PF=%.2f DD=%.1f%% Sh=%.2f | ML_beats_rules=%s | %s",
-        len(X), len(X_dev), len(X_te),
-        rules_oos["trades"], rules_oos["win_rate_pct"], rules_oos["avg_r"], rules_oos["profit_factor"], rules_oos.get("portfolio_max_dd_pct", 0.0),
-        challenger_oos["trades"], challenger_oos["win_rate_pct"], challenger_oos["avg_r"], challenger_oos["profit_factor"], challenger_oos.get("portfolio_max_dd_pct", 0.0), challenger_oos["sharpe"],
-        ml_beats_rules, manifest["verdict_summary"],
+        "5Y Spot Multi-Model (%s winner=%s) | DEV=%d HO=%d | "
+        "Rules: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% | "
+        "Chall: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% Sh=%.2f | ML_beats_rules=%s | shadow=%s | %s",
+        ",".join(model_families), best_cand_name, len(X_dev), len(X_te),
+        rules_oos["trades"], rules_oos["avg_r"], rules_oos["profit_factor"], rules_oos.get("portfolio_max_dd_pct", 0.0),
+        challenger_oos["trades"], challenger_oos["avg_r"], challenger_oos["profit_factor"], challenger_oos.get("portfolio_max_dd_pct", 0.0), challenger_oos["sharpe"],
+        ml_beats_rules, decision.shadow_status, decision.summary,
     )
 
     if not dry_run:
         eval_meta = {
             "version": SCHEMA_VERSION,
+            "task": "regression",
             "market": "spot",
             "trained_at": now_dt.isoformat(),
             "train_end_ts": train_end_ts,
             "holdout_start_ts": holdout_start_ts,
-            "ml_enabled": bool(ml_beats_rules),
+            "ml_enabled": True,
+            "active_model": active_model_name,
+            "active_model_label": active_model_label,
+            "selected_candidate": best_cand_name,
+            "ensemble_weights": chosen_weights,
+            "model_thresholds": model_thresholds,
             "l2_reg": clamped_params["l2_reg"],
             "max_depth": clamped_params["max_depth"],
             "n_estimators": clamped_params["n_estimators"],
             "learning_rate": clamped_params["learning_rate"],
             "min_samples_leaf": clamped_params["min_samples_leaf"],
             "eval_threshold": eval_th,
-            "lr_weight": w_lr,
-            "gbdt_weight": w_lgb,
-            "xgb_weight": w_xgb,
+            "lr_weight": float(chosen_weights.get("linear", 0.0)),
+            "gbdt_weight": float(chosen_weights.get("lgbm", 0.0)),
+            "xgb_weight": float(chosen_weights.get("xgb", 0.0)),
             "oos_sharpe": challenger_oos["sharpe"],
             "oos_pf": challenger_oos["profit_factor"],
             "oos_max_dd_pct": challenger_oos.get("portfolio_max_dd_pct", challenger_oos["max_dd_pct"]),
             "oos_trades": challenger_oos["trades"],
-            "reference_profile": build_reference_profile(X_dev, oos_challenger.predict_proba_batch(X_dev)),
+            "reference_profile": build_reference_profile(X_dev, p_dev_ch),
         }
         if manifest["promoted"]:
             with tempfile.TemporaryDirectory() as td:
                 tmp_eval_w = Path(td) / "eval_weights.json"
                 oos_challenger.save(tmp_eval_w, metadata=eval_meta)
-                # IMPORTANT: deploy DEV-only evaluated model (NEVER contaminate by refitting on holdout!)
-                # Wait for next weekly retrain to naturally roll new data into DEV.
                 ml_cfg_payload = {
                     "schema_version": SCHEMA_VERSION,
+                    "task": "regression",
                     "market": "spot",
+                    "active_model": active_model_name,
+                    "ensemble_weights": chosen_weights,
+                    "model_thresholds": model_thresholds,
                     "params": clamped_params,
                     "metrics": challenger_oos,
                     "rules_baseline": rules_oos,
-                    "ml_meta": {
-                        "ml_enabled": True,
-                        "families": model_families,
-                        "half_life_days": half_life_days,
-                        "lookback_years": years,
-                        "lr_weight": w_lr,
-                        "gbdt_weight": w_lgb,
-                        "xgb_weight": w_xgb,
-                        "eval_threshold": eval_th,
-                    },
+                    "model_holdout_scoreboard": model_holdout_board,
                 }
                 version = promote_champion(
                     tmp_eval_w,
@@ -1147,11 +1393,10 @@ def train_and_validate(
                 manifest["active_version"] = version
         else:
             record_rejection(manifest, models_dir=models_dir, now_utc=now_dt)
-            if force_fresh_bootstrap and not ml_beats_rules:
-                # Explicitly persist rules-only weights file so live scanner never runs pre-fix model
-                eval_meta["ml_enabled"] = False
-                oos_challenger.save(save_path, metadata=eval_meta)
-                manifest["version"] = "rules_only"
+            # Refresh ONLY non-calling shadow slots so all 5 families run live in shadow
+            # while the retained Champion's live decisions remain 100% untouched.
+            refreshed = _refresh_shadow_only_slots(save_path, trained_map, model_thresholds)
+            manifest["shadow_models_refreshed"] = refreshed
 
     digest_html = format_retrain_digest(manifest)
     manifest["digest_html"] = digest_html
