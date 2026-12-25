@@ -70,6 +70,7 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from model_registry import check_live_drawdown_rollback
+from drift_monitor import observe_candidate
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     DEFAULT_RISK_PER_TRADE_PCT,
@@ -230,6 +231,7 @@ class TradeSignal:
     model_label: str = ""
     model_preds: dict[str, float] | None = None
     model_gates: dict[str, bool] | None = None
+    model_fingerprints: dict[str, str] | None = None
     model_agreement: str = ""
     rule_vetoed: bool = False
     sweep_detected: bool = False
@@ -515,7 +517,7 @@ def evaluate_symbol_timeframe(
         mkt_breadth=mkt_breadth,
         btc_r6=btc_ret_6,
         btc_r24=btc_ret_24,
-        entry_price=live_price,
+        entry_price=float(ind["close"][i]),
         min_pullback_score=min_pullback_score,
         min_breakout_score=min_breakout_score,
         min_volume_ratio=MIN_VOLUME_RATIO,
@@ -1253,6 +1255,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
         "model_version": sig.model_version,
+        "model_fingerprints": sig.model_fingerprints or {},
         "active_model": sig.model_label,
         "model_preds": {k: float(v) for k, v in (sig.model_preds or {}).items() if math.isfinite(float(v))},
         "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
@@ -1538,6 +1541,7 @@ def scan_market_once(
             send_telegram_alert(token, chat_id, rb_msg)
 
         ml_model = MLMetaRanker.load()
+        model_fingerprints = ml_model.model_fingerprints()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         champ_eval_th = float(
             (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
@@ -1648,12 +1652,7 @@ def scan_market_once(
                             sh_sig.rule_vetoed = True
                             rule_vetoed_shadow.append(sh_sig)
                     continue
-                if prev_open is not None:
-                    reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
-                    if reason is None:
-                        continue
-                    sig._override_info = (reason, prev_open)
-                else:
+                if prev_open is None:
                     tf_cd_key = f"{sym}:{tf}"
                     if _is_on_cooldown(state, tf_cd_key, sig.bar_ts, sig.direction, tf, wall_start) or (
                         tf == "1h" and _is_on_cooldown(state, sym, sig.bar_ts, sig.direction, tf, wall_start)
@@ -1666,15 +1665,9 @@ def scan_market_once(
             key=lambda s: ((s.ml_prob if s.ml_active else s.score / 100.0), s.score),
             reverse=True,
         )
-        # Keep up to 14 unique symbols (preserving both 1h & 4h candidates per symbol for 1x funding fetch)
-        shortlist: list[TradeSignal] = []
-        shortlist_syms: set[str] = set()
-        for c in stage1_candidates:
-            if c.symbol not in shortlist_syms:
-                if len(shortlist_syms) >= 14:
-                    continue
-                shortlist_syms.add(c.symbol)
-            shortlist.append(c)
+        # Never prune candidates using preliminary scores with synthetic funding.
+        shortlist = stage1_candidates
+        shortlist_syms = {c.symbol for c in shortlist}
         compute_ms = (time.monotonic() - t_comp) * 1000.0
 
         t_int = time.monotonic()
@@ -1766,7 +1759,15 @@ def scan_market_once(
             sig.model_label = ml_out["model_label"]
             sig.model_preds = ml_out["model_preds"]
             sig.model_gates = ml_out["model_gates"]
+            sig.model_fingerprints = model_fingerprints
             sig.model_agreement = ml_out["model_agreement"]
+            fingerprint = model_fingerprints.get(ml_model.active_model_name, "")
+            profiles = ml_model.metadata.get("reference_profiles_by_tf") or {}
+            if sig.ml_task == "regression" and fingerprint and math.isfinite(sig.expected_r):
+                feat = _build_ml_features_from_eval(sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int, btc_bias_int=sig._btc_bias_int, funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0, funding_z=sig.funding_z)
+                drift = observe_candidate(state, sig.timeframe, f"{sig.symbol}:{sig.bar_ts}:{sig.direction}", fingerprint, feat, sig.expected_r, profiles.get(sig.timeframe))
+                state_changed = True
+                logger.info("Live PSI %s: %s", sig.timeframe, drift.get("status"))
 
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
@@ -1784,6 +1785,14 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
                 state_changed = True
             continue
+        prev_open = active_map.get(sig.symbol.upper())
+        if prev_open is not None:
+            reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
+            if reason is None:
+                if _record_shadow_entry(state, sig, wall_start, "active_position"):
+                    state_changed = True
+                continue
+            sig._override_info = (reason, prev_open)
         passed_stage2.append(sig)
 
     # Merge aligned same-symbol 1h+4h into single 1H+4H card; suppress opposing weaker setup

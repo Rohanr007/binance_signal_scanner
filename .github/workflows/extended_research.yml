@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   research:
-    if: github.repository == 'Rohanr007/binance_signal_scanner' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.ref == 'chatgpt/production-hardening')
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.ref == 'chatgpt/research-integrity')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

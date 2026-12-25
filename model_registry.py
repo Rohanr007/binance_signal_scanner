@@ -271,6 +271,7 @@ class GateConfig:
     max_feature_psi: float = 0.50  # severe single-feature drift guard; review with OOS evidence
     min_wf_positive_frac: float = 0.50
     min_shadow_trades: int = 20
+    require_exact_shadow: bool = False
 
 
 @dataclass
@@ -289,7 +290,7 @@ def _beats_by_pct(challenger_val: float, champion_val: float, gain_pct: float) -
     return challenger_val >= champion_val + max(0.05, abs(champion_val) * (gain_pct / 100.0))
 
 
-def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def compute_live_shadow_scoreboard(state: dict[str, Any] | None, *, exact_model: tuple[str, str] | None = None) -> dict[str, dict[str, Any]]:
     """Aggregate resolved live & shadow outcomes separately for every model and baseline.
 
     Reads both `__ledger__` (alerted live calls) and `__shadow_ledger__` (non-alerted
@@ -298,8 +299,8 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
     """
     if not isinstance(state, dict):
         return {}
-    closed_statuses = ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED")
-    seen: set[tuple[str, str, str]] = set()
+    closed_statuses = ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED", "UNFILLED")
+    seen: set[tuple[str, str, str, str]] = set()
     combined: list[tuple[bool, dict[str, Any]]] = []
     for is_live, key in ((True, "__ledger__"), (False, "__shadow_ledger__")):
         rows = state.get(key)
@@ -308,7 +309,9 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
         for rec in rows:
             if not isinstance(rec, dict) or rec.get("status", "OPEN") not in closed_statuses:
                 continue
-            dedup = (str(rec.get("sym", "")).upper(), str(rec.get("bar_ts", "")), str(rec.get("dir", "")).upper())
+            if exact_model and (rec.get("model_fingerprints") or {}).get(exact_model[0]) != exact_model[1]:
+                continue
+            dedup = (str(rec.get("sym", "")).upper(), str(rec.get("bar_ts", "")), str(rec.get("dir", "")).upper(), str(rec.get("tf", "1h")).lower())
             if dedup[1] and dedup in seen:
                 continue
             if dedup[1]:
@@ -550,6 +553,8 @@ def evaluate_promotion_gate(
         else:
             shadow_status = f"insufficient ({min(live_n, cand_n)}/{cfg.min_shadow_trades})"
 
+    if cfg.require_exact_shadow and not shadow_status.startswith("passed"):
+        reasons.append("Insufficient resolved shadow outcomes for exact frozen candidate")
     promoted = len(reasons) == 0
     summary = (
         "NEW CHAMPION PROMOTED"

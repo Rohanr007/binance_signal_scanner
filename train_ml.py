@@ -198,31 +198,34 @@ def _align_series(df: pd.DataFrame, ref_df: pd.DataFrame | None, col: str, defau
 def _prepare_funding_features(
     df: pd.DataFrame,
     funding_df: pd.DataFrame | None,
+    *, asof_shift_ns: int = 0, strict: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Align causal funding rate level + 30d z-score and return raw funding prefix sums."""
     n = len(df)
     if funding_df is None or funding_df.empty:
+        missing = np.nan if strict else 0.0
         return (
-            np.zeros(n, dtype=np.float64),
-            np.zeros(n, dtype=np.float64),
+            np.full(n, missing, dtype=np.float64),
+            np.full(n, missing, dtype=np.float64),
             np.array([], dtype=np.int64),
             np.array([0.0], dtype=np.float64),
         )
     f = funding_df[["calc_time", "last_funding_rate"]].dropna().sort_values("calc_time").copy()
     f["f_mean"] = f["last_funding_rate"].rolling(90, min_periods=15).mean()
     f["f_std"] = f["last_funding_rate"].rolling(90, min_periods=15).std(ddof=0).replace(0.0, np.nan)
-    f["funding_z"] = ((f["last_funding_rate"] - f["f_mean"]) / f["f_std"]).fillna(0.0).clip(-4.0, 4.0)
+    z = ((f["last_funding_rate"] - f["f_mean"]) / f["f_std"]).clip(-4.0, 4.0)
+    f["funding_z"] = z.where(z.notna(), 0.0).where(f["f_mean"].notna()) if strict else z.fillna(0.0)
     f["_ts"] = _timestamps_to_ns(f["calc_time"])
 
-    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(n)}).sort_values("_ts")
-    m = pd.merge_asof(left, f[["_ts", "last_funding_rate", "funding_z"]], on="_ts", direction="backward").sort_values("_pos")
+    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]) + asof_shift_ns, "_pos": np.arange(n)}).sort_values("_ts")
+    m = pd.merge_asof(left, f[["_ts", "last_funding_rate", "funding_z"]], on="_ts", direction="backward", tolerance=43_200_000_000_000 if strict else None).sort_values("_pos")
 
     fund_ts = f["_ts"].to_numpy(dtype=np.int64)
     fund_rates = f["last_funding_rate"].to_numpy(dtype=np.float64)
     fund_csum = np.concatenate(([0.0], np.cumsum(fund_rates)))
     return (
-        m["last_funding_rate"].fillna(0.0).to_numpy(dtype=np.float64),
-        m["funding_z"].fillna(0.0).to_numpy(dtype=np.float64),
+        (m["last_funding_rate"] if strict else m["last_funding_rate"].fillna(0.0)).to_numpy(dtype=np.float64),
+        (m["funding_z"] if strict else m["funding_z"].fillna(0.0)).to_numpy(dtype=np.float64),
         fund_ts,
         fund_csum,
     )
@@ -278,7 +281,8 @@ def build_dataset_for_pair(
     r24_a = ind["r24"]
     btc_r6 = _align_series(df, btc_tf_ret, "btc_r6", 0.0) if symbol != "BTCUSDT" else r6_a
     btc_r24 = _align_series(df, btc_tf_ret, "btc_r24", 0.0) if symbol != "BTCUSDT" else r24_a
-    fund_rate_a, fund_z_a, fund_ts, fund_csum = _prepare_funding_features(df, funding_df)
+    tf_ns = int(TIMEFRAME_TO_MS.get(timeframe, 3_600_000)) * 1_000_000
+    fund_rate_a, fund_z_a, fund_ts, fund_csum = _prepare_funding_features(df, funding_df, asof_shift_ns=tf_ns, strict=include_funding_features)
 
     ts_ns = _timestamps_to_ns(df["timestamp"])
     hours = df["timestamp"].dt.hour.to_numpy()
@@ -292,9 +296,14 @@ def build_dataset_for_pair(
     records: list[dict[str, Any]] = []
     n = len(df)
     i = 205
-    while i < n - 3:
+    while i + max_hold + 1 < n:
+        # Reserve a complete outcome window and require current funding features.
+        if include_funding_features and not np.isfinite([fund_rate_a[i], fund_z_a[i]]).all():
+            i += 1
+            continue
         raw_open_next = float(ind["open"][i + 1])
-        if raw_open_next <= 0:
+        anchor = float(ind["close"][i])
+        if raw_open_next <= 0 or not np.isfinite(anchor) or anchor <= 0:
             i += 1
             continue
         raw_ev = evaluate_bar_signal(
@@ -307,7 +316,7 @@ def build_dataset_for_pair(
             mkt_breadth=float(mkt_breadth[i]),
             btc_r6=float(btc_r6[i]),
             btc_r24=float(btc_r24[i]),
-            entry_price=raw_open_next,
+            entry_price=anchor,
             max_atr_pct=max_atr_pct,
             stop_atr_mult=stop_atr_mult,
             tp1_r=tp1_r,
@@ -321,7 +330,7 @@ def build_dataset_for_pair(
             continue
 
         d = int(raw_ev["d_sign"])
-        entry_px = raw_open_next - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
+        entry_px = anchor - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
         if entry_px <= 0:
             i += 1
             continue
@@ -351,10 +360,11 @@ def build_dataset_for_pair(
             tf_ns=tf_ns,
             limit_entry=limit_entry,
         )
-        if not filled:
+        if not filled and status != "UNFILLED":
             i += 1
             continue
-
+        # Unfilled alerts are zero-R opportunities, not unknowable exclusions.
+        # They occupy the symbol until the fill window expires.
         feat = extract_feature_vector(
             direction=raw_ev["direction"],
             close=raw_ev["close"],
@@ -414,6 +424,7 @@ def build_dataset_for_pair(
                 "score": int(raw_ev["score"]),
                 "regime": raw_ev["regime_label"],
                 "status": status,
+                "filled": bool(filled),
                 "hit_tp1": bool(hit_tp1),
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
@@ -575,6 +586,14 @@ def run_portfolio_simulation(
     metrics["portfolio_max_dd_pct"] = round(max_dd_pct, 2)
     metrics["portfolio_return_pct"] = round((equity - 1.0) * 100.0, 2)
     metrics["ci95"] = compute_mean_r_ci95(rs)
+    # Keep opportunity expectancy distinct from realized filled-trade statistics.
+    filled_rows = [t for t in taken if t.get("filled", t.get("status") != "UNFILLED")]
+    filled_rs = np.asarray([t["r"] for t in filled_rows], dtype=np.float64)
+    metrics["alerts"] = len(taken)
+    metrics["filled_trades"] = len(filled_rows)
+    metrics["fill_rate_pct"] = round(100.0 * len(filled_rows) / len(taken), 2)
+    metrics["filled_win_rate_pct"] = round(100.0 * float(np.mean(filled_rs > 0)), 2) if len(filled_rs) else None
+    metrics["avg_r_per_filled"] = round(float(np.mean(filled_rs)), 4) if len(filled_rs) else None
 
     def _group(field: str) -> dict[str, dict[str, Any]]:
         buckets: dict[str, list[float]] = defaultdict(list)
@@ -1153,6 +1172,7 @@ def train_and_validate(
 
     # Load live & shadow outcome scoreboard before evaluating Challenger
     live_shadow_board: dict[str, dict[str, Any]] = {}
+    st_raw: dict[str, Any] = {}
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
@@ -1373,6 +1393,13 @@ def train_and_validate(
     p_dev_ch = oos_challenger.predict_expected_r_batch(X_dev, S=S_dev)
     # Compare distributions generated by the same frozen candidate weights.
     ref_profile = build_reference_profile(X_dev, p_dev_ch)
+    dev_tfs = np.asarray([all_records[int(k)]["tf"] for k in dev_indices])
+    calling_fp = oos_challenger.model_fingerprints().get(active_model_name, "")
+    reference_profiles_by_tf = {}
+    for tf in TIMEFRAMES:
+        mask_tf = dev_tfs == tf
+        if calling_fp and int(mask_tf.sum()) >= 50:
+            reference_profiles_by_tf[tf] = {"fingerprint": calling_fp, "profile": build_reference_profile(X_dev[mask_tf], p_dev_ch[mask_tf])}
     psi_stats = compute_psi_against_profile(ref_profile, X_te, p_te_ch)
 
     champion_oos: dict[str, Any] | None = None
@@ -1400,13 +1427,17 @@ def train_and_validate(
         min_oos_trades=max(30, min(120, int(len(X_te) * 0.02))),
     )
     shadow_check_key = active_model_name if active_model_name in BASE_MODEL_ORDER else "ensemble"
+    fingerprint = oos_challenger.model_fingerprints().get(shadow_check_key)
+    exact_shadow_board = compute_live_shadow_scoreboard(st_raw, exact_model=(shadow_check_key, fingerprint)) if fingerprint else {}
+    if champ_eval_model is not None:
+        gcfg.require_exact_shadow = True
     decision: GateDecision = evaluate_promotion_gate(
         champion_metrics=champion_oos,
         challenger_metrics=challenger_oos,
         psi_stats=psi_stats,
         wf_positive_frac=wf_pos_frac,
         config=gcfg,
-        shadow_scoreboard=live_shadow_board,
+        shadow_scoreboard=exact_shadow_board,
         candidate_model=shadow_check_key,
     )
 
@@ -1467,7 +1498,10 @@ def train_and_validate(
         "timeframes": list(TIMEFRAMES),
         "live_timeframe_breakdown": live_tf_board,
         "live_shadow_scoreboard": live_shadow_board,
+        "exact_candidate_shadow_scoreboard": exact_shadow_board,
+        "candidate_fingerprint": fingerprint,
         "psi": psi_stats,
+        "candidate_reference_profiles_by_tf": reference_profiles_by_tf,
         "clamp_notes": clamp_notes,
         "params": clamped_params,
         "top_features": top_features,
@@ -1514,6 +1548,7 @@ def train_and_validate(
             "oos_max_dd_pct": challenger_oos.get("portfolio_max_dd_pct", challenger_oos["max_dd_pct"]),
             "oos_trades": challenger_oos["trades"],
             "reference_profile": build_reference_profile(X_dev, p_dev_ch),
+            "reference_profiles_by_tf": reference_profiles_by_tf,
         }
         if manifest["promoted"]:
             with tempfile.TemporaryDirectory() as td:

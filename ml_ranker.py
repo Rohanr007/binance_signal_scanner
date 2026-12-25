@@ -15,6 +15,7 @@ live candle buffer (zero extra API calls).
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -1245,6 +1246,20 @@ class MLMetaRanker:
             or self.mlp is not None
             or self.tcn is not None
         )
+
+    def model_fingerprints(self) -> dict[str, str]:
+        """Identity of exported inference parameters, schema and decision threshold."""
+        if not self.loaded or not self.is_regression:
+            return {}
+        def digest(payload: Any) -> str:
+            return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        out = {}
+        for key, obj in (("linear", self.linear_model), ("lgbm", self.gbdt), ("xgb", self.xgb), ("mlp", self.mlp), ("tcn", self.tcn)):
+            if obj is not None:
+                out[key] = digest({"schema": MODEL_SCHEMA_VERSION, "features": FEATURE_NAMES, "sequence": SEQ_FEATURE_NAMES, "model": obj.to_dict(), "threshold": max(0., float(self.model_thresholds.get(key, 0.)))})
+        if self.ensemble_weights and set(self.ensemble_weights).issubset(out):
+            out["ensemble"] = digest({"members": {k: out[k] for k in self.ensemble_weights}, "weights": self.ensemble_weights, "threshold": max(0., float(self.model_thresholds.get("ensemble", self.metadata.get("eval_threshold", 0.))))})
+        return out
 
     def available_base_models(self) -> list[str]:
         out: list[str] = []
