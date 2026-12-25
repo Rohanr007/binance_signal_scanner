@@ -515,7 +515,7 @@ def evaluate_symbol_timeframe(
         mkt_breadth=mkt_breadth,
         btc_r6=btc_ret_6,
         btc_r24=btc_ret_24,
-        entry_price=live_price,
+        entry_price=float(ind["close"][i]),
         min_pullback_score=min_pullback_score,
         min_breakout_score=min_breakout_score,
         min_volume_ratio=MIN_VOLUME_RATIO,
@@ -1648,12 +1648,7 @@ def scan_market_once(
                             sh_sig.rule_vetoed = True
                             rule_vetoed_shadow.append(sh_sig)
                     continue
-                if prev_open is not None:
-                    reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
-                    if reason is None:
-                        continue
-                    sig._override_info = (reason, prev_open)
-                else:
+                if prev_open is None:
                     tf_cd_key = f"{sym}:{tf}"
                     if _is_on_cooldown(state, tf_cd_key, sig.bar_ts, sig.direction, tf, wall_start) or (
                         tf == "1h" and _is_on_cooldown(state, sym, sig.bar_ts, sig.direction, tf, wall_start)
@@ -1666,15 +1661,9 @@ def scan_market_once(
             key=lambda s: ((s.ml_prob if s.ml_active else s.score / 100.0), s.score),
             reverse=True,
         )
-        # Keep up to 14 unique symbols (preserving both 1h & 4h candidates per symbol for 1x funding fetch)
-        shortlist: list[TradeSignal] = []
-        shortlist_syms: set[str] = set()
-        for c in stage1_candidates:
-            if c.symbol not in shortlist_syms:
-                if len(shortlist_syms) >= 14:
-                    continue
-                shortlist_syms.add(c.symbol)
-            shortlist.append(c)
+        # Never prune candidates using preliminary scores with synthetic funding.
+        shortlist = stage1_candidates
+        shortlist_syms = {c.symbol for c in shortlist}
         compute_ms = (time.monotonic() - t_comp) * 1000.0
 
         t_int = time.monotonic()
@@ -1784,6 +1773,14 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
                 state_changed = True
             continue
+        prev_open = active_map.get(sig.symbol.upper())
+        if prev_open is not None:
+            reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
+            if reason is None:
+                if _record_shadow_entry(state, sig, wall_start, "active_position"):
+                    state_changed = True
+                continue
+            sig._override_info = (reason, prev_open)
         passed_stage2.append(sig)
 
     # Merge aligned same-symbol 1h+4h into single 1H+4H card; suppress opposing weaker setup
