@@ -2024,7 +2024,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heartbeat", action="store_true", help="Send short status ping if 0 setups found")
     parser.add_argument("--no-telegram", action="store_true", help="Print signals without calling Telegram API")
     parser.add_argument("--allow-stale-bar", action="store_true", help="Allow scanning older closed 1h bar (dry-run only)")
-    parser.add_argument("--send-test-alert", action="store_true", help="Send [SYSTEM VERIFICATION TEST] card without touching state")
+    parser.add_argument("--send-test-alert", action="store_true", help="Print a local-only synthetic verification card; never send to Telegram")
     parser.add_argument("--state-file", type=Path, default=STATE_FILE)
     return parser.parse_args()
 
@@ -2036,14 +2036,12 @@ def main() -> None:
     chat_id = os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID).strip()
     try:
         if args.send_test_alert:
-            card, markup = build_verification_test_card()
+            card, _ = build_verification_test_card()
             print("\n" + card + "\n")
-            if not args.no_telegram:
-                ok = send_telegram_alert(token, chat_id, card, reply_markup=markup)
-                if not ok:
-                    raise RuntimeError("Telegram test alert delivery failed")
-                logger.info("Sent [SYSTEM VERIFICATION TEST] Telegram card successfully.")
+            logger.info("Synthetic verification card is local-only; no Telegram delivery.")
             return
+        if args.allow_stale_bar and not args.no_telegram:
+            raise ValueError("--allow-stale-bar requires --no-telegram")
         scan_market_once(
             symbols=args.symbols,
             timeframes=args.timeframes,
