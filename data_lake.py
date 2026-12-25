@@ -378,6 +378,7 @@ class BinanceVisionDataLake:
         vision_base_url: str | None = None,
         rest_base_url: str | None = None,
         market: str = "futures",
+        backfill: bool = False,
     ) -> None:
         self.market = market.lower()
         if self.market not in ("futures", "spot"):
@@ -390,6 +391,7 @@ class BinanceVisionDataLake:
         self.symbols = [s.upper() for s in symbols]
         self.timeframes = tuple(timeframes)
         self.lookback_years = max(1, int(lookback_years))
+        self.backfill = bool(backfill)
         self.concurrency = max(1, int(concurrency))
         self.use_rest_tail = bool(use_rest_tail)
         default_vis = SPOT_VISION_BASE_URL if self.market == "spot" else VISION_BASE_URL
@@ -604,6 +606,11 @@ class BinanceVisionDataLake:
             start_ym = _shift_months(today, -(self.lookback_years * 12))
             daily_start = cur_month_start
 
+        if self.backfill:
+            # Explicit full-range repair/backfill, including gaps before the cache begins.
+            start_ym = _shift_months(today, -(self.lookback_years * 12))
+            daily_start = cur_month_start
+        start_ym = max(start_ym, (2017, 7) if self.market == "spot" else (2019, 9))
         monthly_urls = [
             f"{self.vision_base_url}/monthly/klines/{symbol}/{timeframe}/{symbol}-{timeframe}-{y:04d}-{m:02d}.zip"
             for y, m in _iter_months(start_ym, prev_month_end)
@@ -627,6 +634,9 @@ class BinanceVisionDataLake:
             start_ym = (last_d.year, last_d.month)
         else:
             start_ym = _shift_months(today, -(self.lookback_years * 12))
+        if self.backfill:
+            start_ym = _shift_months(today, -(self.lookback_years * 12))
+        start_ym = max(start_ym, (2019, 9))
         funding_base = VISION_BASE_URL if "data.binance.vision" in self.vision_base_url else self.vision_base_url
         return [
             f"{funding_base}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{y:04d}-{m:02d}.zip"
@@ -929,6 +939,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Sync 5-year Binance Vision Parquet data lake (Spot or Futures)")
     p.add_argument("--market", choices=["spot", "futures"], default="spot", help="Kline market source (default: spot)")
     p.add_argument("--years", type=int, default=5, help="Lookback years (default: 5)")
+    p.add_argument("--backfill", action="store_true", help="Explicitly request all archive months in the lookback even if a cache exists")
     p.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR, help="Output directory for Parquet lake")
     p.add_argument("--symbols", nargs="+", default=None, help="Override symbol list")
     p.add_argument("--timeframes", nargs="+", default=["1h", "4h"], help="Kline timeframes")
@@ -949,6 +960,7 @@ def main() -> None:
         concurrency=args.concurrency,
         use_rest_tail=not args.no_rest_tail,
         market=args.market,
+        backfill=args.backfill,
     )
     lake.sync()
     if args.sync_metrics:
