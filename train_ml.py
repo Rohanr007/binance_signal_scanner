@@ -68,6 +68,7 @@ from model_registry import (
     check_live_drawdown_rollback,
     clamp_parameters,
     compute_live_shadow_scoreboard,
+    compute_live_timeframe_breakdown,
     compute_oos_metrics,
     compute_time_decay_weights,
     evaluate_promotion_gate,
@@ -86,18 +87,20 @@ from signal_core import (
     DEFAULT_TP1_WEIGHT,
     DEFAULT_TP2_R,
     DEFAULT_TP3_R,
+    MAX_ATR_PCT_BY_TF,
     PortfolioRiskConfig,
     check_portfolio_risk_gate,
     compute_indicator_frame,
     compute_mean_r_ci95,
     evaluate_bar_signal,
+    resample_closed_1d_from_4h,
     simulate_trade_path,
     timestamps_to_ns as _timestamps_to_ns,
 )
 
 logger = logging.getLogger("binance_futures_bot.train_ml")
 SCHEMA_VERSION: int = 6
-TIMEFRAMES: list[str] = ["1h"]
+TIMEFRAMES: list[str] = ["1h", "4h"]
 LOOKBACK_YEARS: int = 5
 MAX_PARAM_REL_SHIFT: float = 0.20
 DEFAULT_CANDIDATE_BLENDS: dict[str, dict[str, float]] = {
@@ -138,29 +141,39 @@ def _logloss(y: np.ndarray, p: np.ndarray, sample_weight: np.ndarray | None = No
     return float(np.average(vals, weights=sample_weight))
 
 
-def _align_bias(df: pd.DataFrame, ref_df: pd.DataFrame | None) -> np.ndarray:
-    if ref_df is None or len(ref_df) < 60:
+def _align_bias(
+    df: pd.DataFrame,
+    ref_df: pd.DataFrame | None,
+    df_tf: str = "1h",
+    ref_tf: str = "4h",
+) -> np.ndarray:
+    """Strictly causal close-to-close alignment: match ref_close_ts <= df_close_ts."""
+    if ref_df is None or len(ref_df) < 55 or df.empty:
         return np.zeros(len(df), dtype=np.int8)
     h = ref_df[["timestamp", "close"]].sort_values("timestamp").copy()
     he20, he50 = ema(h["close"], 20), ema(h["close"], 50)
     h["bias"] = np.where(he20 > he50, 1, np.where(he20 < he50, -1, 0))
-    # Strictly causal: shift(1) ensures only completed prior 4H bars inform current bar
-    h["bias"] = h["bias"].shift(1).fillna(0)
-    h["_ts"] = _timestamps_to_ns(h["timestamp"])
-    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(len(df))}).sort_values("_ts")
-    m = pd.merge_asof(left, h[["_ts", "bias"]], on="_ts", direction="backward")
+    ref_ns = int(TIMEFRAME_TO_MS.get(ref_tf, 14_400_000)) * 1_000_000
+    df_ns = int(TIMEFRAME_TO_MS.get(df_tf, 3_600_000)) * 1_000_000
+    h["_close_ts"] = _timestamps_to_ns(h["timestamp"]) + ref_ns
+    left = pd.DataFrame(
+        {"_close_ts": _timestamps_to_ns(df["timestamp"]) + df_ns, "_pos": np.arange(len(df))}
+    ).sort_values("_close_ts")
+    m = pd.merge_asof(left, h[["_close_ts", "bias"]], on="_close_ts", direction="backward")
     return m.sort_values("_pos")["bias"].fillna(0).to_numpy(dtype=np.int8)
 
 
 def _build_breadth_series(data: dict[tuple[str, str], pd.DataFrame], symbols: list[str]) -> pd.DataFrame | None:
+    """Build 4H EMA20>EMA50 market breadth stamped at 4H bar CLOSE time (zero lookahead)."""
     frames = []
     for s in symbols:
         h = data.get((s, "4h"))
-        if h is None or len(h) < 60:
+        if h is None or len(h) < 55:
             continue
         hs = h[["timestamp", "close"]].sort_values("timestamp").copy()
         he20, he50 = ema(hs["close"], 20), ema(hs["close"], 50)
-        hs[s] = (he20 > he50).astype(float).shift(1)
+        hs[s] = (he20 > he50).astype(float)
+        hs["timestamp"] = pd.to_datetime(hs["timestamp"], utc=True) + pd.Timedelta(hours=4)
         frames.append(hs[["timestamp", s]].set_index("timestamp"))
     if not frames:
         return None
@@ -253,9 +266,14 @@ def build_dataset_for_pair(
     if len(df) < 230:
         return []
     ind = compute_indicator_frame(df)
-    htf_bias = _align_bias(df, htf_df)
-    btc_bias = _align_bias(df, btc_4h) if symbol != "BTCUSDT" else htf_bias
-    mkt_breadth = _align_series(df, breadth_df, "breadth", 0.5)
+    htf_tf = "1d" if timeframe == "4h" else "4h"
+    htf_bias = _align_bias(df, htf_df, df_tf=timeframe, ref_tf=htf_tf)
+    btc_bias = _align_bias(df, btc_4h, df_tf=timeframe, ref_tf=htf_tf) if symbol != "BTCUSDT" else htf_bias
+    mb_tmp = df[["timestamp"]].copy()
+    mb_tmp["timestamp"] = pd.to_datetime(mb_tmp["timestamp"], utc=True) + pd.Timedelta(
+        int(TIMEFRAME_TO_MS.get(timeframe, 3_600_000)), unit="ms"
+    )
+    mkt_breadth = _align_series(mb_tmp, breadth_df, "breadth", 0.5)
     r6_a = ind["r6"]
     r24_a = ind["r24"]
     btc_r6 = _align_series(df, btc_tf_ret, "btc_r6", 0.0) if symbol != "BTCUSDT" else r6_a
@@ -265,9 +283,11 @@ def build_dataset_for_pair(
     ts_ns = _timestamps_to_ns(df["timestamp"])
     hours = df["timestamp"].dt.hour.to_numpy()
     tf_ns = int(TIMEFRAME_TO_MS.get(timeframe, 3_600_000)) * 1_000_000
-    entry_cost = taker_fee + slippage
+    limit_entry = limit_offset_atr > 0.0
+    entry_cost = maker_fee if limit_entry else (taker_fee + slippage)
     stop_cost = taker_fee + slippage
     tp_cost = maker_fee
+    max_atr_pct = MAX_ATR_PCT_BY_TF.get(timeframe, 1.9 * 1.4)
 
     records: list[dict[str, Any]] = []
     n = len(df)
@@ -288,6 +308,7 @@ def build_dataset_for_pair(
             btc_r6=float(btc_r6[i]),
             btc_r24=float(btc_r24[i]),
             entry_price=raw_open_next,
+            max_atr_pct=max_atr_pct,
             stop_atr_mult=stop_atr_mult,
             tp1_r=tp1_r,
             tp2_r=tp2_r,
@@ -300,7 +321,6 @@ def build_dataset_for_pair(
             continue
 
         d = int(raw_ev["d_sign"])
-        limit_entry = limit_offset_atr > 0.0
         entry_px = raw_open_next - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
         if entry_px <= 0:
             i += 1
@@ -388,6 +408,7 @@ def build_dataset_for_pair(
                 "entry_ts": entry_t_ns,
                 "exit_ts": exit_t_ns,
                 "symbol": symbol,
+                "tf": timeframe,
                 "dir": raw_ev["direction"],
                 "setup": raw_ev["setup_type"],
                 "score": int(raw_ev["score"]),
@@ -402,6 +423,46 @@ def build_dataset_for_pair(
     return records
 
 
+def merge_confluence_records(
+    records: list[dict[str, Any]],
+    scores: np.ndarray | None = None,
+) -> tuple[list[dict[str, Any]], np.ndarray | None]:
+    """Merge simultaneous same-symbol same-direction `1h`+`4h` signals into `1h+4h`; resolve conflicts by conviction."""
+    by_slot: dict[tuple[int, str], list[int]] = defaultdict(list)
+    for idx, rec in enumerate(records):
+        by_slot[(int(rec["entry_ts"]), str(rec["symbol"]))].append(idx)
+    out_recs: list[dict[str, Any]] = []
+    out_scores: list[float] = []
+    for key in sorted(by_slot):
+        idxs = by_slot[key]
+        if len(idxs) == 1:
+            k = idxs[0]
+            out_recs.append(records[k])
+            if scores is not None:
+                out_scores.append(float(scores[k]))
+            continue
+        dirs = {str(records[k]["dir"]) for k in idxs}
+        if len(dirs) == 1:
+            k1 = next((k for k in idxs if str(records[k].get("tf", "1h")) == "1h"), idxs[0])
+            merged = dict(records[k1])
+            merged["tf"] = "1h+4h"
+            out_recs.append(merged)
+            if scores is not None:
+                out_scores.append(float(scores[k1]))
+        else:
+            best_k = max(
+                idxs,
+                key=lambda k: (
+                    float(scores[k]) if scores is not None else float(records[k]["score"]),
+                    float(records[k]["score"]),
+                ),
+            )
+            out_recs.append(records[best_k])
+            if scores is not None:
+                out_scores.append(float(scores[best_k]))
+    return out_recs, (np.asarray(out_scores, dtype=np.float64) if scores is not None else None)
+
+
 def run_portfolio_simulation(
     records: list[dict[str, Any]],
     scores: np.ndarray | None = None,
@@ -409,14 +470,36 @@ def run_portfolio_simulation(
     risk_cfg: PortfolioRiskConfig | None = None,
     enforce_limits: bool = True,
 ) -> dict[str, Any]:
-    """Chronological portfolio backtest enforcing ALL live risk/concurrency/daily-stop/DD limits."""
+    """Chronological portfolio backtest enforcing ALL live risk/concurrency/same-symbol/daily-stop/DD limits."""
     cfg = risk_cfg or PortfolioRiskConfig(risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT)
     if not records:
         return {"metrics": compute_oos_metrics(np.array([]), np.array([]), np.array([]), np.array([]), threshold=threshold), "taken": [], "breakdowns": {}}
 
-    order = sorted(range(len(records)), key=lambda idx: (records[idx]["entry_ts"], -(float(scores[idx]) if scores is not None else float(records[idx]["score"]))))
-    # Active positions min-heap of (exit_ts, direction, r_val, risk_frac)
-    active_heap: list[tuple[int, str, float, float]] = []
+    # Filter first so a rejected 1h signal doesn't swallow a passing 4h signal (or vice versa)
+    if scores is not None:
+        elig_idx = [idx for idx in range(len(records)) if float(scores[idx]) >= threshold]
+        elig_recs = [records[idx] for idx in elig_idx]
+        elig_scores: np.ndarray | None = np.asarray([float(scores[idx]) for idx in elig_idx], dtype=np.float64)
+    else:
+        elig_recs = list(records)
+        elig_scores = None
+    if not elig_recs:
+        return {
+            "metrics": compute_oos_metrics(np.array([]), np.array([]), np.array([]), np.array([]), threshold=threshold, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0),
+            "taken": [],
+            "breakdowns": {},
+        }
+
+    recs_m, scores_m = merge_confluence_records(elig_recs, elig_scores)
+    order = sorted(
+        range(len(recs_m)),
+        key=lambda idx: (
+            recs_m[idx]["entry_ts"],
+            -(float(scores_m[idx]) if scores_m is not None else float(recs_m[idx]["score"])),
+        ),
+    )
+    # Active positions min-heap of (exit_ts, symbol, direction, r_val, risk_frac)
+    active_heap: list[tuple[int, str, str, float, float]] = []
     daily_r: dict[int, float] = defaultdict(float)
     equity = 1.0
     peak_eq = 1.0
@@ -425,38 +508,48 @@ def run_portfolio_simulation(
     day_ns = 86_400 * 1_000_000_000
 
     for idx in order:
-        rec = records[idx]
-        if scores is not None and float(scores[idx]) < threshold:
-            continue
+        rec = recs_m[idx]
         et = int(rec["entry_ts"])
         xt = int(rec["exit_ts"])
 
         # Settle all positions closed on or before this entry timestamp
         while active_heap and active_heap[0][0] <= et:
-            ex_t, _ex_d, ex_r, ex_rf = heapq.heappop(active_heap)
+            ex_t, _ex_s, _ex_d, ex_r, ex_rf = heapq.heappop(active_heap)
             equity = max(0.01, equity * (1.0 + ex_r * ex_rf))
             peak_eq = max(peak_eq, equity)
             max_dd_pct = max(max_dd_pct, ((peak_eq - equity) / peak_eq) * 100.0)
             daily_r[ex_t // day_ns] += ex_r
 
-        # Prevent duplicate simultaneous open trade on same symbol
+        # Enforce strict same-symbol duplicate exposure lock across 1h & 4h
+        sym = str(rec["symbol"])
+        tf_k = str(rec.get("tf", "1h")).lower()
+        if any(item[1] == sym for item in active_heap):
+            continue
+
         cur_dd_pct = ((peak_eq - equity) / peak_eq) * 100.0 if peak_eq > 0 else 0.0
         if enforce_limits:
-            open_dirs = [item[1] for item in active_heap]
+            open_dirs = [item[2] for item in active_heap]
+            open_risks = [item[4] for item in active_heap]
             day_realized = daily_r.get(et // day_ns, 0.0)
             ok, _reason, eff_risk = check_portfolio_risk_gate(
-                rec["dir"], open_dirs, day_realized, cur_dd_pct, cfg=cfg
+                rec["dir"],
+                open_dirs,
+                day_realized,
+                cur_dd_pct,
+                cfg=cfg,
+                timeframe=tf_k,
+                open_pre_tp1_risks=open_risks,
             )
             if not ok:
                 continue
         else:
-            eff_risk = cfg.risk_per_trade_pct
+            eff_risk = cfg.risk_per_trade_4h_pct if tf_k == "4h" else cfg.risk_per_trade_pct
 
-        heapq.heappush(active_heap, (xt, rec["dir"], float(rec["r"]), eff_risk))
+        heapq.heappush(active_heap, (xt, sym, rec["dir"], float(rec["r"]), eff_risk))
         taken.append({**rec, "eff_risk_pct": eff_risk * 100.0})
 
     while active_heap:
-        ex_t, _ex_d, ex_r, ex_rf = heapq.heappop(active_heap)
+        ex_t, _ex_s, _ex_d, ex_r, ex_rf = heapq.heappop(active_heap)
         equity = max(0.01, equity * (1.0 + ex_r * ex_rf))
         peak_eq = max(peak_eq, equity)
         max_dd_pct = max(max_dd_pct, ((peak_eq - equity) / peak_eq) * 100.0)
@@ -481,13 +574,23 @@ def run_portfolio_simulation(
     def _group(field: str) -> dict[str, dict[str, Any]]:
         buckets: dict[str, list[float]] = defaultdict(list)
         for t in taken:
-            buckets[str(t[field])].append(float(t["r"]))
-        return {k: compute_mean_r_ci95(v) for k, v in sorted(buckets.items())}
+            buckets[str(t.get(field, "1h"))].append(float(t["r"]))
+        out_g: dict[str, dict[str, Any]] = {}
+        for k, vals in sorted(buckets.items()):
+            arr = np.asarray(vals, dtype=np.float64)
+            wins_s = float(arr[arr > 0].sum())
+            loss_s = float(abs(arr[arr < 0].sum()))
+            pf = min(9.99, wins_s / loss_s) if loss_s > 1e-9 else (9.99 if wins_s > 0 else 0.0)
+            ci = compute_mean_r_ci95(arr)
+            ci["profit_factor"] = round(pf, 3)
+            out_g[k] = ci
+        return out_g
 
     return {
         "metrics": metrics,
         "taken": taken,
         "breakdowns": {
+            "by_timeframe": _group("tf"),
             "by_setup": _group("setup"),
             "by_direction": _group("dir"),
             "by_coin": _group("symbol"),
@@ -789,6 +892,38 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
             )
         sh_block = "<b>Live Shadow Scoreboard</b>\n<pre>" + html.escape("\n".join(s_lines)) + "</pre>\n"
 
+    tf_ho = (manifest.get("challenger_breakdowns") or {}).get("by_timeframe") or {}
+    tf_live = manifest.get("live_timeframe_breakdown") or {}
+    tf_block = ""
+    if tf_ho:
+        t_lines = ["TF(HO)   N   WR%  AvgR   PF", "───────────────────────────"]
+        for tk in ("1h", "4h", "1h+4h"):
+            if tk not in tf_ho:
+                continue
+            tm = tf_ho[tk]
+            lbl = tk.upper()
+            t_lines.append(
+                f"{lbl:<6s} {int(tm.get('n', tm.get('trades', 0))):4d} "
+                f"{float(tm.get('win_rate_pct', 0.0)):4.1f}% {float(tm.get('avg_r', 0.0)):+.3f} "
+                f"{float(tm.get('profit_factor', 0.0)):4.2f}"
+            )
+        if len(t_lines) > 2:
+            tf_block += "<b>Timeframe Breakdown (Holdout)</b>\n<pre>" + html.escape("\n".join(t_lines)) + "</pre>\n"
+    if tf_live:
+        lt_lines = ["TF(Lv)   N   WR%  AvgR  TotR", "────────────────────────────"]
+        for tk in ("1h", "4h", "1h+4h", "combined"):
+            if tk not in tf_live:
+                continue
+            tm = tf_live[tk]
+            lbl = "ALL" if tk == "combined" else tk.upper()
+            lt_lines.append(
+                f"{lbl:<6s} {int(tm.get('trades', 0)):4d} "
+                f"{float(tm.get('win_rate_pct', 0.0)):4.0f}% {float(tm.get('avg_r', 0.0)):+.2f} "
+                f"{float(tm.get('total_r', 0.0)):+5.1f}"
+            )
+        if len(lt_lines) > 2:
+            tf_block += "<b>Timeframe Breakdown (Live)</b>\n<pre>" + html.escape("\n".join(lt_lines)) + "</pre>\n"
+
     rules_line = (
         f"Rules base: PF <code>{float(rb_m.get('profit_factor', 0.0)):.2f}</code> · "
         f"AvgR <code>{float(rb_m.get('avg_r', 0.0)):+.3f}</code> · "
@@ -839,7 +974,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         f"🗄️ <b>5Y Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
         f"   Funding <code>{n_fr:,}</code> · Gaps <code>{n_gaps}</code> · <code>{d_min}→{d_max}</code>\n\n"
         f"<pre>{html.escape(table)}</pre>\n"
-        f"{rules_line}{ho_block}{sh_block}"
+        f"{rules_line}{ho_block}{tf_block}{sh_block}"
         f"📉 PSI pred <code>{float(psi.get('pred_psi', 0.0)):.3f}</code> · "
         f"feat <code>{float(psi.get('mean_feature_psi', 0.0)):.3f}</code> · "
         f"WF+ <code>{float(manifest.get('wf_positive_frac', 0.0)) * 100:.0f}%</code>\n"
@@ -880,12 +1015,17 @@ def load_spot_lake_and_build_records(
     lake_manifest = lake.sync() if sync_lake else lake.load_manifest()
 
     data: dict[tuple[str, str], pd.DataFrame] = {}
+    dfs_1d: dict[str, pd.DataFrame] = {}
     funding_map: dict[str, pd.DataFrame] = {}
     for s in sym_list:
         for tf in (*TIMEFRAMES, "4h"):
+            if (s, tf) in data:
+                continue
             df = lake.load_klines(s, tf)
             if df is not None and not df.empty:
                 data[(s, tf)] = df
+        if (s, "4h") in data:
+            dfs_1d[s] = resample_closed_1d_from_4h(data[(s, "4h")], assume_closed=True)
         fdf = lake.load_funding(s)
         if fdf is not None and not fdf.empty:
             funding_map[s] = fdf
@@ -895,23 +1035,25 @@ def load_spot_lake_and_build_records(
 
     breadth_df = _build_breadth_series(data, sym_list)
     btc_4h = data.get(("BTCUSDT", "4h"))
+    btc_1d = dfs_1d.get("BTCUSDT")
     btc_ret_map = {tf: _build_btc_returns(data.get(("BTCUSDT", tf))) for tf in TIMEFRAMES}
     macro_regime = MarketRegimeDetector().snapshot(btc_4h) if btc_4h is not None and len(btc_4h) >= 50 else {"regime": "UNKNOWN"}
 
     all_records: list[dict[str, Any]] = []
     for s in sym_list:
-        htf = data.get((s, "4h"))
         fdf = funding_map.get(s)
         for tf in TIMEFRAMES:
             df = data.get((s, tf))
             if df is None:
                 continue
+            htf = dfs_1d.get(s) if tf == "4h" else data.get((s, "4h"))
+            btc_ref = btc_1d if tf == "4h" else btc_4h
             all_records.extend(
                 build_dataset_for_pair(
-                    s, tf, df, htf, btc_4h, btc_ret_map.get(tf), breadth_df, funding_df=fdf, **builder_kwargs
+                    s, tf, df, htf, btc_ref, btc_ret_map.get(tf), breadth_df, funding_df=fdf, **builder_kwargs
                 )
             )
-    all_records.sort(key=lambda rec: rec["entry_ts"])
+    all_records.sort(key=lambda rec: (rec["entry_ts"], 0 if rec.get("tf") == "1h" else 1, rec["symbol"]))
 
     loaded_syms = sorted({s for s, _ in data})
     loaded_candles = sum(len(df_k) for df_k in data.values())
@@ -1006,10 +1148,12 @@ def train_and_validate(
 
     # Load live & shadow outcome scoreboard before evaluating Challenger
     live_shadow_board: dict[str, dict[str, Any]] = {}
+    live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
             st_raw = json.loads(state_path.read_text(encoding="utf-8"))
             live_shadow_board = compute_live_shadow_scoreboard(st_raw)
+            live_tf_board = compute_live_timeframe_breakdown(st_raw)
         except Exception as exc:
             logger.warning("Could not load signal_state shadow scoreboard: %s", exc)
 
@@ -1030,8 +1174,9 @@ def train_and_validate(
     entry_ts = np.array([rec["entry_ts"] for rec in all_records], dtype=np.int64)
     exit_ts = np.array([rec["exit_ts"] for rec in all_records], dtype=np.int64)
 
-    # Strict chronological split: DEV (75%) | 48h embargo | UNTOUCHED FINAL HOLDOUT (25%)
-    embargo_ns = 48 * 3_600 * 1_000_000_000
+    # Strict chronological split: DEV (75%) | 192h (8d) embargo when 4h active | UNTOUCHED FINAL HOLDOUT (25%)
+    embargo_h = 192 if "4h" in TIMEFRAMES else 48
+    embargo_ns = embargo_h * 3_600 * 1_000_000_000
     split_oos = int(len(X) * 0.75)
     holdout_start_ts = int(entry_ts[split_oos])
     dev_mask = (np.arange(len(X)) < split_oos) & (exit_ts < holdout_start_ts - embargo_ns)
@@ -1275,6 +1420,11 @@ def train_and_validate(
     )
     model_families = [MODEL_DISPLAY_NAMES[k] for k in BASE_MODEL_ORDER]
     active_model_label = oos_challenger.active_components_label()
+    retained_label = (
+        champ_eval_model.active_components_label()
+        if (not decision.promoted and champ_eval_model is not None)
+        else active_model_label
+    )
     now_dt = datetime.now(timezone.utc)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1288,7 +1438,8 @@ def train_and_validate(
         "ml_enabled": True,  # Standing Preference #1: ML stays ON
         "ml_underperforming_rules": bool(not ml_beats_rules),
         "active_model": active_model_name,
-        "active_model_label": active_model_label,
+        "active_model_label": retained_label,
+        "challenger_model_label": active_model_label,
         "selected_candidate": best_cand_name,
         "ensemble_weights": chosen_weights,
         "model_thresholds": model_thresholds,
@@ -1314,6 +1465,8 @@ def train_and_validate(
         "challenger_oos_metrics": challenger_oos,
         "challenger_breakdowns": chall_port["breakdowns"],
         "model_holdout_scoreboard": model_holdout_board,
+        "timeframes": list(TIMEFRAMES),
+        "live_timeframe_breakdown": live_tf_board,
         "live_shadow_scoreboard": live_shadow_board,
         "psi": psi_stats,
         "clamp_notes": clamp_notes,

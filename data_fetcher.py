@@ -514,7 +514,7 @@ def fetch_1m_klines_since(
     symbol: str,
     since_ts: float,
     *,
-    max_bars: int = 3000,
+    max_bars: int = 12000,
     timeout: int = 6,
 ) -> pd.DataFrame:
     """Fetch Spot 1m candles starting from the candle containing `since_ts` (inclusive)."""

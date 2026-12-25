@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from config import DEFAULT_SLIPPAGE_RATE, MAKER_FEE_RATE, TAKER_FEE_RATE
+from config import DEFAULT_SLIPPAGE_RATE, MAKER_FEE_RATE, TAKER_FEE_RATE, TIMEFRAME_TO_MS
 from indicators import (
     adx,
     atr,
@@ -56,7 +57,89 @@ MIN_BREAKOUT_SCORE: int = 80
 MIN_VOLUME_RATIO: float = 0.85
 MIN_SR_ROOM_R_PULLBACK: float = 0.90
 MAX_ATR_PCT_1H: float = 1.9 * 1.4  # 2.66% cap on 1h
+MAX_ATR_PCT_4H: float = 3.5 * 1.4  # 4.90% cap on 4h
+MAX_ATR_PCT_BY_TF: dict[str, float] = {
+    "15m": 0.9 * 1.4,
+    "30m": 1.4 * 1.4,
+    "1h": MAX_ATR_PCT_1H,
+    "4h": MAX_ATR_PCT_4H,
+}
 DEFAULT_RISK_PER_TRADE_PCT: float = 0.005  # 0.5% risk per trade
+
+
+def resolve_closed_frame(
+    df: pd.DataFrame,
+    timeframe: str,
+    now_ts: float | None = None,
+) -> pd.DataFrame:
+    """Strictly exclude the forming candle unless its UTC close time already passed.
+
+    Accepts newly closed bars within a window of `max(4h, tf + 2h)` so 4h bars closing
+    at `00, 04, 08, 12, 16, 20 UTC` are recognized immediately instead of being skipped.
+    """
+    if df is None or df.empty:
+        return df
+    tf_ms = TIMEFRAME_TO_MS.get(timeframe, 3_600_000)
+    last_ts = df["timestamp"].iloc[-1] if "timestamp" in df.columns else None
+    is_last_closed = False
+    if last_ts is not None and pd.notna(last_ts):
+        try:
+            open_ms = int(pd.Timestamp(last_ts).timestamp() * 1000)
+            now_ms = int((time.time() if now_ts is None else now_ts) * 1000)
+            max_age_ms = max(4 * 3_600_000, tf_ms + 2 * 3_600_000)
+            if 0 <= (now_ms - open_ms) < max_age_ms and now_ms >= open_ms + tf_ms + 2000:
+                is_last_closed = True
+        except (ValueError, TypeError, OverflowError):
+            is_last_closed = False
+    return df if is_last_closed else df.iloc[:-1]
+
+
+def resample_closed_1d_from_4h(
+    df_4h: pd.DataFrame | None,
+    *,
+    now_ts: float | None = None,
+    assume_closed: bool = False,
+) -> pd.DataFrame:
+    """Build strictly closed UTC daily candles from complete 6-bar closed 4h UTC days."""
+    empty_cols = ["timestamp", "open", "high", "low", "close", "volume"]
+    if df_4h is None or len(df_4h) < 6:
+        return pd.DataFrame(columns=empty_cols)
+    src = df_4h if assume_closed else resolve_closed_frame(df_4h, "4h", now_ts=now_ts)
+    if src is None or len(src) < 6:
+        return pd.DataFrame(columns=empty_cols)
+    d = src.copy()
+    d["timestamp"] = pd.to_datetime(d["timestamp"], utc=True)
+    d = d.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").set_index("timestamp")
+    agg: dict[str, str] = {
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last",
+        "volume": "sum",
+    }
+    for col in ("quote_volume", "trades", "taker_buy_base"):
+        if col in d.columns:
+            agg[col] = "sum"
+    counts = d["close"].resample("1D", label="left", closed="left").count()
+    out = d.resample("1D", label="left", closed="left").agg(agg)
+    out = out[counts == 6].dropna(subset=["open", "high", "low", "close"])
+    return out.reset_index()
+
+
+def signal_fill_window_seconds(timeframe: str) -> int:
+    """Return resting limit fill window in seconds (`4h` standalone uses 4h; `1h`/`1h+4h` use 1h)."""
+    tf = str(timeframe).lower()
+    if tf == "4h":
+        return 4 * 3600
+    return DEFAULT_LIMIT_FILL_WINDOW_S
+
+
+def signal_expiry_seconds(timeframe: str, max_hold_bars: int = DEFAULT_MAX_HOLD_BARS) -> int:
+    """Return holding-window expiry in seconds (`4h` standalone = 48 * 4h = 192h; `1h`/`1h+4h` = 48h)."""
+    tf = str(timeframe).lower()
+    if tf == "4h":
+        return max_hold_bars * 4 * 3600
+    return max_hold_bars * 3600
 
 
 def timestamps_to_ns(ts_series: pd.Series) -> np.ndarray:
@@ -526,6 +609,8 @@ def replay_open_signal_bars(
                         hit_tp1_at = bar_open_ts + bar_s
                         rec["hit_tp1"] = True
                         rec["hit_tp1_at"] = hit_tp1_at
+            if bar_s <= 60.0 and len(sub_ts) > 0:
+                rec["last_checked_ts"] = float(sub_ts.iloc[-1].timestamp())
 
     if not filled:
         if (now_ts - sent_ts) >= fill_window_s:
@@ -893,8 +978,9 @@ def evaluate_bar_signal(
 @dataclass(frozen=True)
 class PortfolioRiskConfig:
     risk_per_trade_pct: float = DEFAULT_RISK_PER_TRADE_PCT
-    max_total_open_risk_pct: float = 0.025      # Max 5 open pre-TP1 trades @ 0.5%
-    max_correlated_open_risk_pct: float = 0.015 # Max 3 same-direction open trades @ 0.5%
+    risk_per_trade_4h_pct: float = 0.0025       # 0.25% risk on standalone 4H SWING
+    max_total_open_risk_pct: float = 0.025      # Max 2.5% total open pre-TP1 risk
+    max_correlated_open_risk_pct: float = 0.015 # Max 1.5% same-direction open risk
     daily_loss_stop_r: float = -3.0             # Pause new entries at -3.0R on UTC day
     dd_throttle_pct: float = 6.0                # Halve risk when equity DD >= 6%
     dd_throttle_factor: float = 0.5
@@ -903,11 +989,14 @@ class PortfolioRiskConfig:
 def effective_risk_pct(
     current_dd_pct: float,
     cfg: PortfolioRiskConfig | None = None,
+    *,
+    timeframe: str = "1h",
 ) -> float:
     c = cfg or PortfolioRiskConfig()
+    base = c.risk_per_trade_4h_pct if str(timeframe).lower() == "4h" else c.risk_per_trade_pct
     if current_dd_pct >= c.dd_throttle_pct:
-        return c.risk_per_trade_pct * c.dd_throttle_factor
-    return c.risk_per_trade_pct
+        return base * c.dd_throttle_factor
+    return base
 
 
 def check_portfolio_risk_gate(
@@ -916,17 +1005,28 @@ def check_portfolio_risk_gate(
     daily_realized_r: float,
     current_dd_pct: float = 0.0,
     cfg: PortfolioRiskConfig | None = None,
+    *,
+    timeframe: str = "1h",
+    open_pre_tp1_risks: list[float] | None = None,
 ) -> tuple[bool, str, float]:
     """Enforce daily loss stop, total open risk, correlated risk, and DD risk throttling."""
     c = cfg or PortfolioRiskConfig()
     if daily_realized_r <= c.daily_loss_stop_r:
         return False, f"daily loss stop ({daily_realized_r:+.2f}R <= {c.daily_loss_stop_r:.1f}R)", 0.0
-    trade_risk = effective_risk_pct(current_dd_pct, c)
-    total_open_risk = len(open_pre_tp1_dirs) * c.risk_per_trade_pct
+    trade_risk = effective_risk_pct(current_dd_pct, c, timeframe=timeframe)
+    if open_pre_tp1_risks is not None and len(open_pre_tp1_risks) == len(open_pre_tp1_dirs):
+        total_open_risk = sum(float(r) for r in open_pre_tp1_risks)
+        corr_risk = sum(
+            float(r)
+            for d, r in zip(open_pre_tp1_dirs, open_pre_tp1_risks, strict=False)
+            if str(d).upper() == direction.upper()
+        )
+    else:
+        total_open_risk = len(open_pre_tp1_dirs) * c.risk_per_trade_pct
+        same_dir = sum(1 for d in open_pre_tp1_dirs if str(d).upper() == direction.upper())
+        corr_risk = same_dir * c.risk_per_trade_pct
     if total_open_risk + trade_risk > c.max_total_open_risk_pct + 1e-9:
         return False, f"max total open risk ({total_open_risk * 100:.2f}%/{c.max_total_open_risk_pct * 100:.2f}%)", 0.0
-    same_dir = sum(1 for d in open_pre_tp1_dirs if str(d).upper() == direction.upper())
-    corr_risk = same_dir * c.risk_per_trade_pct
     if corr_risk + trade_risk > c.max_correlated_open_risk_pct + 1e-9:
         return False, f"max correlated {direction} risk ({corr_risk * 100:.2f}%/{c.max_correlated_open_risk_pct * 100:.2f}%)", 0.0
     return True, "", trade_risk

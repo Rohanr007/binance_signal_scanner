@@ -2,8 +2,8 @@ name: Binance Signal Scanner
 
 on:
   # Triggered on the minute (:00 and :30 UTC) by Cloudflare Worker `binance-signal-cron`.
-  # On :00 runs, evaluates fresh closed 1h bars + 1m ledger tracking.
-  # On :30 runs, freshness guard suppresses late 1h entries while updating 1m tracking.
+  # On :00 runs, evaluates fresh closed 1h bars (plus 4h bars at 00/04/08/12/16/20 UTC) + 1m ledger tracking.
+  # On :30 runs, freshness guard suppresses late 1h/4h entries while updating 1m tracking.
   workflow_dispatch:
     inputs:
       heartbeat:

@@ -381,10 +381,7 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
             all_p.append(pv)
             all_r.append(rv)
             mg = rec.get("model_gates")
-            if isinstance(mg, dict) and mname in mg:
-                took = bool(mg[mname])
-            else:
-                took = pv > 0.0
+            took = bool(mg[mname]) if isinstance(mg, dict) and mname in mg else pv > 0.0
             if took:
                 taken_r.append(rv)
         entry = _summarize(taken_r, scored_n=len(all_r))
@@ -395,6 +392,51 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
             entry["rmse_r"] = round(float(np.sqrt(np.mean((pa - ra) ** 2))), 3)
         scoreboard[mname] = entry
     return scoreboard
+
+
+def compute_live_timeframe_breakdown(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Aggregate resolved live ledger performance by timeframe (`1h`, `4h`, `1h+4h`, `combined`)."""
+    if not isinstance(state, dict):
+        return {}
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        return {}
+    closed_statuses = ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED")
+    buckets: dict[str, list[float]] = {}
+    all_rs: list[float] = []
+    for rec in ledger:
+        if not isinstance(rec, dict) or rec.get("status", "OPEN") not in closed_statuses:
+            continue
+        tf = str(rec.get("tf", "1h")).lower()
+        rv = float(rec.get("r", 0.0) or 0.0)
+        buckets.setdefault(tf, []).append(rv)
+        all_rs.append(rv)
+    if not all_rs:
+        return {}
+
+    def _stats(vals: list[float]) -> dict[str, Any]:
+        arr = np.asarray(vals, dtype=np.float64)
+        n = len(arr)
+        wins = arr[arr > 0]
+        losses = np.abs(arr[arr < 0])
+        pf = min(9.99, float(wins.sum() / losses.sum())) if losses.sum() > 1e-9 else (9.99 if wins.sum() > 0 else 0.0)
+        return {
+            "trades": n,
+            "win_rate_pct": round(float(len(wins) / n * 100.0), 1),
+            "avg_r": round(float(np.mean(arr)), 4),
+            "total_r": round(float(np.sum(arr)), 2),
+            "profit_factor": round(pf, 3),
+        }
+
+    out: dict[str, dict[str, Any]] = {}
+    for tf_k in ("1h", "4h", "1h+4h"):
+        if tf_k in buckets:
+            out[tf_k] = _stats(buckets[tf_k])
+    for tf_k, vals in sorted(buckets.items()):
+        if tf_k not in out:
+            out[tf_k] = _stats(vals)
+    out["combined"] = _stats(all_rs)
+    return out
 
 
 def evaluate_promotion_gate(
