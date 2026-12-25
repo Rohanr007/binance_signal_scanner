@@ -19,6 +19,10 @@ data_cache/
 *.csv
 *.parquet
 signal_state.json
+data_lake/
+.venv-ml/
+*.tar.zst
+*.tmp
 
 # IDE / OS
 .vscode/

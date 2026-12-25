@@ -1,0 +1,558 @@
+"""Anti-strategy-rot MLOps utilities: time decay, purged CV, parameter clamping,
+Champion vs. Challenger promotion gate, versioned model registry (last 5),
+and live drawdown auto-rollback circuit breaker.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from config import BASE_DIR, BEST_CONFIG_PATH
+from ml_ranker import WEIGHTS_PATH
+
+logger = logging.getLogger("binance_futures_bot.model_registry")
+
+MODELS_DIR: Path = BASE_DIR / "models"
+REGISTRY_PATH: Path = MODELS_DIR / "registry.json"
+MAX_CHAMPION_VERSIONS: int = 5
+DEFAULT_HALF_LIFE_DAYS: float = 547.5  # 18-month exponential half-life
+
+PARAM_BOUNDS: dict[str, tuple[float, float]] = {
+    "l2_reg": (25.0, 2000.0),
+    "learning_rate": (0.01, 0.12),
+    "max_depth": (2.0, 5.0),
+    "n_estimators": (25.0, 400.0),
+    "min_samples_leaf": (40.0, 500.0),
+    "lr_weight": (0.05, 0.85),
+    "gbdt_weight": (0.0, 0.85),
+    "xgb_weight": (0.0, 0.85),
+    "eval_threshold": (0.44, 0.62),
+    "trend_adx_threshold": (18.0, 35.0),
+    "range_adx_threshold": (12.0, 26.0),
+    "trend_atr_stop_mult": (1.4, 3.8),
+    "mr_atr_stop_mult": (1.0, 2.8),
+    "high_vol_ratio": (1.6, 3.5),
+}
+INT_PARAMS: frozenset[str] = frozenset({"max_depth", "n_estimators", "min_samples_leaf"})
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2))
+
+
+def compute_time_decay_weights(
+    timestamps_ns: np.ndarray,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+) -> np.ndarray:
+    """Compute mean-1.0 exponential decay sample weights preserving tail-risk memory."""
+    ts = np.asarray(timestamps_ns, dtype=np.float64)
+    if len(ts) == 0:
+        return np.array([], dtype=np.float64)
+    if len(ts) == 1 or half_life_days <= 0:
+        return np.ones(len(ts), dtype=np.float64)
+    t_max = float(np.max(ts))
+    half_life_ns = float(half_life_days) * 86_400.0 * 1e9
+    ages = np.maximum(0.0, t_max - ts)
+    raw = np.exp(-np.log(2.0) * ages / half_life_ns)
+    mean_w = float(np.mean(raw))
+    return raw / mean_w if mean_w > 1e-12 else np.ones(len(ts), dtype=np.float64)
+
+
+def purged_walk_forward_folds(
+    entry_ts_ns: np.ndarray,
+    exit_ts_ns: np.ndarray,
+    n_folds: int = 4,
+    embargo_ns: int = 0,
+    min_train_frac: float = 0.36,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build expanding Purged & Embargoed walk-forward CV folds with zero overlap leakage.
+
+    For each validation fold spanning [val_start_ts, val_end_ts], every training row whose
+    holding interval [entry_ts, exit_ts] intersects [val_start_ts - embargo, val_end_ts + embargo]
+    is strictly purged.
+    """
+    n = len(entry_ts_ns)
+    if n < 20 or n_folds < 1:
+        return []
+    starts = np.asarray(entry_ts_ns, dtype=np.int64)
+    ends = np.asarray(exit_ts_ns, dtype=np.int64)
+    # Sort indices chronologically by entry time while returning original indices
+    order = np.argsort(starts, kind="mergesort")
+    t0_idx = max(1, int(n * min_train_frac))
+    val_span = max(1, (n - t0_idx) // n_folds)
+    folds: list[tuple[np.ndarray, np.ndarray]] = []
+    emb = max(0, int(embargo_ns))
+
+    for k in range(n_folds):
+        v_lo = t0_idx + k * val_span
+        v_hi = n if k == n_folds - 1 else min(n, v_lo + val_span)
+        if v_lo >= v_hi:
+            continue
+        val_idx = order[v_lo:v_hi]
+        val_start_ts = int(starts[val_idx].min())
+        val_end_ts = int(ends[val_idx].max())
+
+        # Strictly expanding chronological train candidate indices (before v_lo)
+        # purged if their holding interval touches [val_start_ts - emb, val_end_ts + emb]
+        cand_idx = order[:v_lo]
+        overlap = (ends[cand_idx] >= (val_start_ts - emb)) & (starts[cand_idx] <= (val_end_ts + emb))
+        train_idx = cand_idx[~overlap]
+        if len(train_idx) >= 10 and len(val_idx) >= 5:
+            folds.append((train_idx, val_idx))
+    return folds
+
+
+def clamp_parameters(
+    candidate: dict[str, Any],
+    champion: dict[str, Any] | None,
+    max_rel_shift: float = 0.20,
+) -> tuple[dict[str, Any], list[str]]:
+    """Clamp tunable numeric parameters within ±max_rel_shift of Champion per retrain cycle."""
+    clamped = dict(candidate)
+    notes: list[str] = []
+    if not champion:
+        for k, (lo, hi) in PARAM_BOUNDS.items():
+            if k in clamped and isinstance(clamped[k], (int, float)):
+                v = float(np.clip(float(clamped[k]), lo, hi))
+                clamped[k] = int(round(v)) if k in INT_PARAMS else round(v, 4)
+        return clamped, notes
+
+    for k, val in list(clamped.items()):
+        if k not in PARAM_BOUNDS or not isinstance(val, (int, float)):
+            continue
+        lo, hi = PARAM_BOUNDS[k]
+        if k not in champion or not isinstance(champion[k], (int, float)):
+            v = float(np.clip(float(val), lo, hi))
+            clamped[k] = int(round(v)) if k in INT_PARAMS else round(v, 4)
+            continue
+        base = float(champion[k])
+        target = float(val)
+        if k == "max_depth":
+            step_lo = max(lo, base - 1.0)
+            step_hi = min(hi, base + 1.0)
+            bounded = int(round(np.clip(target, step_lo, step_hi)))
+        elif base > 0:
+            step_lo = max(lo, base * (1.0 - max_rel_shift))
+            step_hi = min(hi, base * (1.0 + max_rel_shift))
+            if k in INT_PARAMS:
+                # Allow discrete ±1 move if relative band is narrower than 1 unit
+                step_lo = min(step_lo, max(lo, base - 1.0))
+                step_hi = max(step_hi, min(hi, base + 1.0))
+                bounded = int(round(np.clip(target, step_lo, step_hi)))
+            else:
+                bounded = round(float(np.clip(target, step_lo, step_hi)), 4)
+        else:
+            bounded = int(round(np.clip(target, lo, hi))) if k in INT_PARAMS else round(float(np.clip(target, lo, hi)), 4)
+
+        if abs(float(bounded) - target) > 1e-9:
+            notes.append(f"{k}: {target:g} -> {bounded:g} (clamped vs {base:g})")
+        clamped[k] = bounded
+
+    # Keep ensemble weights normalized if all 3 exist
+    w_keys = ("lr_weight", "gbdt_weight", "xgb_weight")
+    if all(k in clamped for k in w_keys):
+        total = float(clamped["lr_weight"]) + float(clamped["gbdt_weight"]) + float(clamped["xgb_weight"])
+        if total > 0:
+            clamped["lr_weight"] = round(float(clamped["lr_weight"]) / total, 4)
+            clamped["gbdt_weight"] = round(float(clamped["gbdt_weight"]) / total, 4)
+            clamped["xgb_weight"] = round(max(0.0, 1.0 - clamped["lr_weight"] - clamped["gbdt_weight"]), 4)
+    return clamped, notes
+
+
+def compute_oos_metrics(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    returns_r: np.ndarray,
+    entry_ts_ns: np.ndarray,
+    threshold: float = 0.50,
+    risk_per_trade_pct: float = 1.0,
+) -> dict[str, Any]:
+    """Compute realistic OOS performance metrics (daily-bucketed Sharpe, PF, WR, Max DD)."""
+    y = np.asarray(y_true, dtype=np.float64)
+    p = np.clip(np.asarray(probs, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    r_all = np.asarray(returns_r, dtype=np.float64)
+    ts = np.asarray(entry_ts_ns, dtype=np.int64)
+    log_loss = float(-np.mean(y * np.log(p) + (1.0 - y) * np.log(1.0 - p))) if len(y) > 0 else 1.0
+
+    mask = p >= threshold
+    r = r_all[mask]
+    t = ts[mask]
+    n_trades = int(len(r))
+    if n_trades == 0:
+        return {
+            "trades": 0,
+            "win_rate_pct": 0.0,
+            "profit_factor": 0.0,
+            "sharpe": 0.0,
+            "max_dd_r": 0.0,
+            "max_dd_pct": 0.0,
+            "avg_r": 0.0,
+            "total_r": 0.0,
+            "log_loss": round(log_loss, 4),
+            "threshold": round(float(threshold), 3),
+        }
+
+    order = np.argsort(t, kind="mergesort")
+    r = r[order]
+    t = t[order]
+
+    wins = r[r > 0]
+    losses = np.abs(r[r < 0])
+    win_rate = float(len(wins) / n_trades * 100.0)
+    if losses.sum() > 1e-9:
+        pf = float(min(9.99, wins.sum() / losses.sum()))
+    else:
+        pf = 9.99 if wins.sum() > 0 else 0.0
+
+    # Daily-bucketed annualized Sharpe ratio (avoids inflating overlapping simultaneous trades)
+    days = t // (86_400 * 1_000_000_000)
+    uniq_days, inv = np.unique(days, return_inverse=True)
+    if len(uniq_days) >= 5:
+        daily_r = np.zeros(len(uniq_days), dtype=np.float64)
+        np.add.at(daily_r, inv, r)
+        # Span calendar days so quiet days aren't dropped
+        span_days = int(uniq_days[-1] - uniq_days[0]) + 1
+        if span_days > len(uniq_days) and span_days <= 4000:
+            full_daily = np.zeros(span_days, dtype=np.float64)
+            full_daily[uniq_days - uniq_days[0]] = daily_r
+            daily_r = full_daily
+        std_d = float(np.std(daily_r, ddof=1)) if len(daily_r) > 1 else 0.0
+        sharpe = float((np.mean(daily_r) / std_d) * np.sqrt(365.0)) if std_d > 1e-9 else 0.0
+    elif n_trades >= 2:
+        std_r = float(np.std(r, ddof=1))
+        sharpe = float((np.mean(r) / std_r) * np.sqrt(min(n_trades, 365))) if std_r > 1e-9 else 0.0
+    else:
+        sharpe = 0.0
+
+    # Equity curve drawdown in R and % (at configured risk per trade)
+    cum_r = np.cumsum(r)
+    peak_r = np.maximum.accumulate(np.concatenate(([0.0], cum_r)))[1:]
+    dd_r = peak_r - cum_r
+    max_dd_r = float(np.max(dd_r)) if len(dd_r) > 0 else 0.0
+
+    # Compounded equity drawdown %
+    eq = np.ones(n_trades + 1, dtype=np.float64)
+    risk_frac = max(0.001, float(risk_per_trade_pct) / 100.0)
+    for idx_i, ret_r in enumerate(r):
+        eq[idx_i + 1] = max(0.01, eq[idx_i] * (1.0 + ret_r * risk_frac))
+    eq_peak = np.maximum.accumulate(eq)
+    max_dd_pct = float(np.max((eq_peak - eq) / np.maximum(eq_peak, 1e-9)) * 100.0)
+
+    return {
+        "trades": n_trades,
+        "win_rate_pct": round(win_rate, 2),
+        "profit_factor": round(pf, 3),
+        "sharpe": round(sharpe, 3),
+        "max_dd_r": round(max_dd_r, 2),
+        "max_dd_pct": round(max_dd_pct, 2),
+        "avg_r": round(float(np.mean(r)), 4),
+        "total_r": round(float(np.sum(r)), 2),
+        "log_loss": round(log_loss, 4),
+        "threshold": round(float(threshold), 3),
+    }
+
+
+@dataclass
+class GateConfig:
+    min_gain_pct: float = 5.0
+    max_dd_degrade_pct: float = 1.0
+    hard_max_dd_pct: float = 25.0
+    min_oos_trades: int = 120
+    max_pred_psi: float = 0.20
+    max_mean_feature_psi: float = 0.25
+    min_wf_positive_frac: float = 0.50
+
+
+@dataclass
+class GateDecision:
+    promoted: bool
+    reasons: list[str] = field(default_factory=list)
+    deltas: dict[str, float] = field(default_factory=dict)
+    summary: str = ""
+
+
+def _beats_by_pct(challenger_val: float, champion_val: float, gain_pct: float) -> bool:
+    factor = 1.0 + (gain_pct / 100.0)
+    if champion_val > 0:
+        return challenger_val >= champion_val * factor
+    return challenger_val >= champion_val + max(0.05, abs(champion_val) * (gain_pct / 100.0))
+
+
+def evaluate_promotion_gate(
+    champion_metrics: dict[str, Any] | None,
+    challenger_metrics: dict[str, Any],
+    psi_stats: dict[str, float] | None = None,
+    wf_positive_frac: float = 1.0,
+    config: GateConfig | None = None,
+) -> GateDecision:
+    """Strict anti-strategy-rot gate comparing Challenger vs. current Champion."""
+    cfg = config or GateConfig()
+    psi = psi_stats or {"pred_psi": 0.0, "mean_feature_psi": 0.0, "max_feature_psi": 0.0}
+    reasons: list[str] = []
+    deltas: dict[str, float] = {}
+
+    ch_trades = int(challenger_metrics.get("trades", 0))
+    ch_sharpe = float(challenger_metrics.get("sharpe", 0.0))
+    ch_pf = float(challenger_metrics.get("profit_factor", 0.0))
+    ch_dd = float(challenger_metrics.get("max_dd_pct", 0.0))
+    pred_psi = float(psi.get("pred_psi", 0.0))
+    feat_psi = float(psi.get("mean_feature_psi", 0.0))
+
+    # 1. Sample size guard
+    if ch_trades < cfg.min_oos_trades:
+        reasons.append(f"OOS trades {ch_trades} < minimum {cfg.min_oos_trades}")
+
+    # 2. Hard drawdown cap
+    if ch_dd > cfg.hard_max_dd_pct:
+        reasons.append(f"OOS Max DD {ch_dd:.2f}% > hard cap {cfg.hard_max_dd_pct:.2f}%")
+
+    # 3. PSI drift guard
+    if pred_psi > cfg.max_pred_psi:
+        reasons.append(f"Prediction PSI {pred_psi:.3f} > max {cfg.max_pred_psi:.2f}")
+    if feat_psi > cfg.max_mean_feature_psi:
+        reasons.append(f"Mean feature PSI {feat_psi:.3f} > max {cfg.max_mean_feature_psi:.2f}")
+
+    # 4. Walk-forward stability across CV folds
+    if wf_positive_frac < cfg.min_wf_positive_frac:
+        reasons.append(
+            f"Walk-forward stability {wf_positive_frac * 100:.0f}% < min {cfg.min_wf_positive_frac * 100:.0f}%"
+        )
+
+    # 5. Relative Champion comparison (skipped only when bootstrapping with zero prior Champion)
+    if champion_metrics is not None and int(champion_metrics.get("trades", 0)) > 0:
+        cp_sharpe = float(champion_metrics.get("sharpe", 0.0))
+        cp_pf = float(champion_metrics.get("profit_factor", 0.0))
+        cp_dd = float(champion_metrics.get("max_dd_pct", 0.0))
+
+        deltas["sharpe_delta"] = round(ch_sharpe - cp_sharpe, 3)
+        deltas["pf_delta"] = round(ch_pf - cp_pf, 3)
+        deltas["dd_delta_pct"] = round(ch_dd - cp_dd, 2)
+
+        sharpe_beat = _beats_by_pct(ch_sharpe, cp_sharpe, cfg.min_gain_pct)
+        pf_beat = _beats_by_pct(ch_pf, cp_pf, cfg.min_gain_pct)
+        sharpe_ok = ch_sharpe >= cp_sharpe
+        pf_ok = ch_pf >= cp_pf
+
+        # Require >= +5% gain on Sharpe or Profit Factor with zero regression in the other
+        if not ((sharpe_beat and pf_ok) or (pf_beat and sharpe_ok)):
+            reasons.append(
+                f"Did not beat Champion by >= +{cfg.min_gain_pct:.0f}% without regression "
+                f"(Sharpe {cp_sharpe:.2f}->{ch_sharpe:.2f}, PF {cp_pf:.2f}->{ch_pf:.2f})"
+            )
+
+        if ch_dd > cp_dd + cfg.max_dd_degrade_pct:
+            reasons.append(
+                f"Max DD degraded {cp_dd:.2f}%->{ch_dd:.2f}% (> +{cfg.max_dd_degrade_pct:.1f}% allowed)"
+            )
+    else:
+        # Bootstrap gate: still require positive expectancy (PF > 1.0, Sharpe > 0)
+        if ch_pf <= 1.0 or ch_sharpe <= 0.0:
+            reasons.append(
+                f"Bootstrap Challenger lacks positive OOS edge (Sharpe {ch_sharpe:.2f}, PF {ch_pf:.2f})"
+            )
+
+    promoted = len(reasons) == 0
+    summary = (
+        "NEW CHAMPION PROMOTED"
+        if promoted
+        else f"CHAMPION RETAINED ({'; '.join(reasons[:2])})"
+    )
+    return GateDecision(promoted=promoted, reasons=reasons, deltas=deltas, summary=summary)
+
+
+def load_registry(registry_path: Path = REGISTRY_PATH) -> dict[str, Any]:
+    if not registry_path.exists():
+        return {"active_version": None, "versions": [], "rollback_events": []}
+    try:
+        data = json.loads(registry_path.read_text(encoding="utf-8"))
+        data.setdefault("versions", [])
+        data.setdefault("rollback_events", [])
+        return data
+    except Exception:
+        return {"active_version": None, "versions": [], "rollback_events": []}
+
+
+def promote_champion(
+    weights_src: Path,
+    best_config_payload: dict[str, Any],
+    manifest_payload: dict[str, Any],
+    *,
+    models_dir: Path = MODELS_DIR,
+    root_weights_path: Path = WEIGHTS_PATH,
+    root_best_config_path: Path = BEST_CONFIG_PATH,
+    max_versions: int = MAX_CHAMPION_VERSIONS,
+    now_utc: datetime | None = None,
+) -> str:
+    """Persist new Champion under `models/vYYYYMMDD_HHMM/`, update roots, prune to last 5."""
+    ts = now_utc or datetime.now(timezone.utc)
+    version = f"v{ts.strftime('%Y%m%d_%H%M')}"
+    vdir = models_dir / version
+    # Avoid colliding if two promotions happen inside the same minute
+    suffix = 1
+    while vdir.exists():
+        version = f"v{ts.strftime('%Y%m%d_%H%M')}_{suffix}"
+        vdir = models_dir / version
+        suffix += 1
+    vdir.mkdir(parents=True, exist_ok=True)
+
+    weights_text = weights_src.read_text(encoding="utf-8")
+    cfg = dict(best_config_payload)
+    cfg["model_version"] = version
+    cfg["promoted_at"] = ts.isoformat()
+    man = dict(manifest_payload)
+    man["version"] = version
+    man["promoted_at"] = ts.isoformat()
+
+    _atomic_write_text(vdir / "ml_weights.json", weights_text)
+    _atomic_write_json(vdir / "best_config.json", cfg)
+    _atomic_write_json(vdir / "manifest.json", man)
+
+    _atomic_write_text(root_weights_path, weights_text)
+    _atomic_write_json(root_best_config_path, cfg)
+
+    reg_path = models_dir / "registry.json"
+    reg = load_registry(reg_path)
+    reg["active_version"] = version
+    reg["updated_at"] = ts.isoformat()
+    versions: list[dict[str, Any]] = [v for v in reg.get("versions", []) if v.get("version") != version]
+    versions.append(
+        {
+            "version": version,
+            "promoted_at": ts.isoformat(),
+            "oos_metrics": man.get("challenger_oos_metrics", man.get("oos_metrics", {})),
+            "regime": man.get("macro_regime", {}),
+        }
+    )
+    # Keep last max_versions Champion directories
+    while len(versions) > max_versions:
+        oldest = versions.pop(0)
+        old_ver = oldest.get("version")
+        if old_ver:
+            old_dir = models_dir / str(old_ver)
+            if old_dir.exists():
+                shutil.rmtree(old_dir, ignore_errors=True)
+    reg["versions"] = versions
+    _atomic_write_json(reg_path, reg)
+    logger.info("Promoted Champion %s (retained %d/%d versions)", version, len(versions), max_versions)
+    return version
+
+
+def record_rejection(
+    manifest_payload: dict[str, Any],
+    *,
+    models_dir: Path = MODELS_DIR,
+    now_utc: datetime | None = None,
+) -> None:
+    ts = now_utc or datetime.now(timezone.utc)
+    reg_path = models_dir / "registry.json"
+    reg = load_registry(reg_path)
+    reg["last_checked_at"] = ts.isoformat()
+    reg["last_verdict"] = "RETAINED"
+    reg["last_rejection_reasons"] = manifest_payload.get("gate_reasons", [])
+    _atomic_write_json(reg_path, reg)
+
+
+def check_live_drawdown_rollback(
+    state_path: Path = BASE_DIR / "signal_state.json",
+    *,
+    models_dir: Path = MODELS_DIR,
+    root_weights_path: Path = WEIGHTS_PATH,
+    root_best_config_path: Path = BEST_CONFIG_PATH,
+    min_live_trades: int = 10,
+    max_drawdown_r: float = 8.0,
+    now_utc: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Auto-rollback to previous Champion if live/paper ledger drawdown breaches hard cap."""
+    reg_path = models_dir / "registry.json"
+    reg = load_registry(reg_path)
+    active = reg.get("active_version")
+    versions = reg.get("versions", [])
+    if not active or len(versions) < 2 or not state_path.exists():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    ledger = state.get("__ledger__")
+    if not isinstance(ledger, list):
+        return None
+
+    active_entry = next((v for v in versions if v.get("version") == active), None)
+    promoted_ts = 0.0
+    if active_entry and active_entry.get("promoted_at"):
+        try:
+            promoted_ts = datetime.fromisoformat(str(active_entry["promoted_at"])).timestamp()
+        except Exception:
+            promoted_ts = 0.0
+
+    closed_r: list[float] = []
+    for rec in ledger:
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status", "OPEN") in ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"):
+            r_at = float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0)
+            if r_at >= promoted_ts:
+                closed_r.append(float(rec.get("r", 0.0)))
+
+    if len(closed_r) < min_live_trades:
+        return None
+
+    cum_r = np.cumsum(np.array(closed_r, dtype=np.float64))
+    peak_r = np.maximum.accumulate(np.concatenate(([0.0], cum_r)))[1:]
+    max_dd_r = float(np.max(peak_r - cum_r))
+    if max_dd_r < max_drawdown_r:
+        return None
+
+    # Identify healthy previous Champion version
+    prev_entry = next((v for v in reversed(versions) if v.get("version") != active), None)
+    if not prev_entry:
+        return None
+    prev_ver = str(prev_entry["version"])
+    prev_dir = models_dir / prev_ver
+    prev_w = prev_dir / "ml_weights.json"
+    prev_cfg = prev_dir / "best_config.json"
+    if not prev_w.exists():
+        return None
+
+    ts = now_utc or datetime.now(timezone.utc)
+    _atomic_write_text(root_weights_path, prev_w.read_text(encoding="utf-8"))
+    if prev_cfg.exists():
+        _atomic_write_text(root_best_config_path, prev_cfg.read_text(encoding="utf-8"))
+
+    event = {
+        "at": ts.isoformat(),
+        "from_version": active,
+        "to_version": prev_ver,
+        "live_trades": len(closed_r),
+        "live_max_dd_r": round(max_dd_r, 2),
+        "threshold_dd_r": max_drawdown_r,
+    }
+    reg["active_version"] = prev_ver
+    reg["updated_at"] = ts.isoformat()
+    reg.setdefault("rollback_events", []).append(event)
+    _atomic_write_json(reg_path, reg)
+    logger.warning(
+        "AUTO-ROLLBACK triggered: %s -> %s (live DD %.2fR >= %.2fR across %d trades)",
+        active,
+        prev_ver,
+        max_dd_r,
+        max_drawdown_r,
+        len(closed_r),
+    )
+    return event

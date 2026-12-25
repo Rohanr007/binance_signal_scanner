@@ -1,0 +1,60 @@
+{
+  "generated_at": "2026-12-23T16:07:01.647734+00:00",
+  "strategy": "regime_adaptive_hybrid",
+  "symbol": "BTCUSDT",
+  "timeframe": "15m",
+  "htf_timeframe": "1h",
+  "leverage": 5,
+  "margin_mode": "isolated",
+  "params": {
+    "ema_fast": 20,
+    "ema_mid": 50,
+    "ema_slow": 200,
+    "adx_period": 14,
+    "trend_adx_threshold": 26.0,
+    "range_adx_threshold": 21.0,
+    "high_vol_ratio": 2.3,
+    "bb_period": 20,
+    "bb_std": 2.0,
+    "rsi_period": 14,
+    "rsi_oversold": 32.0,
+    "rsi_overbought": 68.0,
+    "atr_period": 14,
+    "trend_atr_stop_mult": 2.5,
+    "mr_atr_stop_mult": 1.8,
+    "use_htf_filter": true
+  },
+  "metrics": {
+    "oos_sharpe": 1.157,
+    "oos_profit_factor": 1.354,
+    "oos_win_rate_pct": 51.33,
+    "oos_max_dd_pct": 19.85,
+    "oos_trades": 150,
+    "oos_log_loss": 0.6869
+  },
+  "execution_defaults": {
+    "taker_fee_rate": 0.0004,
+    "maker_fee_rate": 0.0002,
+    "slippage_rate": 0.0005
+  },
+  "all_symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
+  "ml_meta": {
+    "families": [
+      "LogReg",
+      "LightGBM",
+      "XGBoost"
+    ],
+    "half_life_days": 547.5,
+    "lookback_years": 5,
+    "lr_weight": 0.1,
+    "gbdt_weight": 0.45,
+    "xgb_weight": 0.45,
+    "eval_threshold": 0.455
+  },
+  "model_version": "v20261225_0401",
+  "promoted_at": "2026-12-25T04:01:21.013665+00:00"
+}

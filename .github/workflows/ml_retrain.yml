@@ -1,0 +1,130 @@
+name: Twice-Weekly 5Y ML Retrain (Anti-Rot)
+
+on:
+  schedule:
+    # Twice weekly: Sunday & Wednesday at 00:00 UTC (05:30 AM India time)
+    - cron: "0 0 * * 0,3"
+  workflow_dispatch:
+    inputs:
+      send_telegram:
+        description: "Send HTML Telegram Retraining Digest"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Evaluate Challenger without promoting or committing"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ml-retrain-5y
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache ML virtualenv (pyarrow + lightgbm + xgboost)
+        id: ml-venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv-ml
+          key: ml-venv-py312-${{ hashFiles('requirements-ml.txt') }}
+
+      - name: Install ML dependencies (cache miss only)
+        if: steps.ml-venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv .venv-ml
+          .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
+
+      - name: Restore 5-year Parquet Data Lake
+        id: lake-cache
+        uses: actions/cache@v4
+        with:
+          path: data_lake
+          key: parquet-lake-v1-${{ github.run_id }}
+          restore-keys: |
+            parquet-lake-v1-
+
+      - name: Restore live signal ledger (for auto-rollback circuit breaker)
+        uses: actions/cache@v4
+        with:
+          path: signal_state.json
+          key: signal-state-ro-${{ github.run_id }}
+          restore-keys: |
+            signal-state-v2-
+
+      - name: Restore backup data lake from GitHub Release if cache missed
+        if: steps.lake-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f data_lake/manifest.json ]; then
+            if gh release download ml-data-lake --pattern "data_lake.tar.gz" --clobber 2>/dev/null; then
+              mkdir -p data_lake
+              tar -xzf data_lake.tar.gz -C data_lake
+              rm -f data_lake.tar.gz
+              echo "Restored data_lake from ml-data-lake release backup."
+            else
+              echo "No release backup found; will perform full 5-year Binance Vision ingestion."
+            fi
+          fi
+
+      - name: Sync incremental Parquet data lake (Binance Vision)
+        run: .venv-ml/bin/python data_lake.py --years 5
+
+      - name: Run 5Y Purged Walk-Forward Training & Champion/Challenger Gate
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          FLAGS="--skip-sync"
+          if [ "$DRY_RUN" = "true" ]; then
+            FLAGS="$FLAGS --dry-run"
+          elif [ "$SEND_TELEGRAM" != "false" ]; then
+            FLAGS="$FLAGS --send-telegram"
+          fi
+          .venv-ml/bin/python train_ml.py $FLAGS
+
+      - name: Back up Parquet lake to rolling GitHub Release (ml-data-lake)
+        if: inputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data_lake/manifest.json ]; then
+            tar -czf data_lake.tar.gz -C data_lake .
+            if ! gh release view ml-data-lake >/dev/null 2>&1; then
+              gh release create ml-data-lake --title "5Y Futures Parquet Data Lake" --notes "Rolling compressed Binance Vision USDⓈ-M Futures Parquet lake (auto-updated twice weekly)."
+            fi
+            gh release upload ml-data-lake data_lake.tar.gz --clobber
+            rm -f data_lake.tar.gz
+          fi
+
+      - name: Commit promoted Champion artifacts (models/, ml_weights.json, best_config.json)
+        if: inputs.dry_run != 'true'
+        run: |
+          git add -A ml_weights.json best_config.json models/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "Champion retained; no artifact changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(ml): twice-weekly 5Y Champion/Challenger update [skip ci]"
+          git push

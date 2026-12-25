@@ -4,7 +4,7 @@ Features:
 - 30 verified pairs across Binance Spot, Binance USDⓈ-M Futures & OKX SWAP (30m/1h + 4h HTF/BTC)
 - Asyncio + aiohttp concurrent batch kline fetcher (semaphore rate-guarded, ThreadPool fallback)
 - Closed-candle integrity guard (never evaluates forming candles)
-- Pure-NumPy 31-feature ML ensemble (L2 LogReg + shallow GBDT) + live whale/orderbook/basis/macro/X intel
+- Pure-NumPy 36-feature ML ensemble (L2 LogReg + LightGBM + XGBoost trees) + live intel
 - 48h per-ticker same-direction lock with flip-only invalidation (LONG <-> SHORT)
 - Atomic state persistence & Telegram HTML cards with Binance Futures / TradingView inline URL buttons
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -64,6 +65,7 @@ from market_intel import (
     format_macro_heartbeat,
 )
 from ml_ranker import MLMetaRanker, extract_feature_vector
+from model_registry import check_live_drawdown_rollback
 
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
@@ -608,6 +610,15 @@ def evaluate_symbol_timeframe(
             utc_hour = int(closed["timestamp"].iloc[i].hour)
         except Exception:
             utc_hour = datetime.now(timezone.utc).hour
+        rsi_win = rsi_s.iloc[max(0, i - 99):i + 1].dropna()
+        if len(rsi_win) >= 20:
+            rsi_std_v = float(rsi_win.std(ddof=0))
+            rsi_z_v = ((rsi_v - float(rsi_win.mean())) / rsi_std_v) if rsi_std_v > 1e-9 else 0.0
+        else:
+            rsi_z_v = 0.0
+        c_prev6 = float(close.iloc[max(0, i - 6)])
+        log_ret_6_v = math.log(c / c_prev6) if (c > 0 and c_prev6 > 0) else 0.0
+        funding_rate_8h_v = (float(funding_rate_pct) / 100.0) if funding_rate_pct is not None else 0.0
         feat_vec = extract_feature_vector(
             direction=direction,
             close=c,
@@ -644,6 +655,10 @@ def evaluate_symbol_timeframe(
             taker_delta_5=td5_v,
             efficiency_ratio=er_v,
             adx_slope=adx_v - adx_prev3,
+            rsi_z=rsi_z_v,
+            log_ret_6=log_ret_6_v,
+            funding_rate_8h=funding_rate_8h_v,
+            funding_z=0.0,
         )
         p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
         ml_prob = round(p_ens, 3)
@@ -1301,6 +1316,16 @@ def scan_market_once(
             if MAX_ACTIVE_LIVE_ORDERS > 0
             else None
         )
+        rb_event = check_live_drawdown_rollback(state_path=state_path)
+        if rb_event and send_telegram and token and chat_id:
+            rb_msg = (
+                f"⚠️ <b>ML AUTO-ROLLBACK TRIGGERED</b>\n"
+                f"Reverted <code>{_html_escape(str(rb_event['from_version']))}</code> → "
+                f"<code>{_html_escape(str(rb_event['to_version']))}</code>\n"
+                f"Reason: Live drawdown <code>{float(rb_event['live_max_dd_r']):.2f}R</code> "
+                f"over <code>{int(rb_event['live_trades'])}</code> trades."
+            )
+            send_telegram_alert(token, chat_id, rb_msg)
         ml_model = MLMetaRanker.load()
 
         btc_4h_df = data_cache.get(("BTCUSDT", "4h"))

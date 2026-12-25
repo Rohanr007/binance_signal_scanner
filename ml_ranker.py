@@ -1,12 +1,15 @@
-"""Lightweight pure-NumPy ML Meta-Labeler Ensemble (Logistic Regression + XGBoost-style GBDT).
+"""Lightweight pure-NumPy ML Meta-Labeler Ensemble (L2 LogReg + LightGBM + XGBoost).
 
-Zero heavy dependencies (no PyTorch / scikit-learn / xgboost required) so GitHub Actions
-stays fast (~20s total) and inference runs in <0.3 ms per candidate setup.
+Training uses `pyarrow`, `lightgbm`, and `xgboost` (installed via `requirements-ml.txt`
+inside the twice-weekly MLOps workflow), then exports exact binary decision trees into
+portable JSON inside `ml_weights.json`. Live inference inside the 30-minute scanner
+runs strictly in pure NumPy (<0.5 ms per candidate) with ZERO heavy runtime deps.
 
-Meta-labeling predicts calibrated P(Win) for candidate Trend-Pullback, Breakout,
-and Liquidity Sweep setups using 31 stationary, direction-neutral market,
-orderflow (CVD/taker delta), relative-strength vs BTC, market-breadth,
-S/R room-to-run, VWAP, Kaufman efficiency, and session-time features.
+Meta-labeling predicts calibrated P(Win) using 36 strictly stationary, direction-neutral
+features (never raw prices): multi-timeframe trend alignment, log returns, ATR %,
+RSI z-scores, native USDⓈ-M funding rate level & z-scores, orderflow (taker buy delta),
+relative strength vs BTC, market breadth, S/R room-to-run, VWAP z-score, Kaufman ER,
+and cyclical session time.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from config import BASE_DIR
 logger = logging.getLogger("binance_futures_bot.ml_ranker")
 
 WEIGHTS_PATH: Path = BASE_DIR / "ml_weights.json"
+MODEL_SCHEMA_VERSION: int = 4
 
 FEATURE_NAMES: tuple[str, ...] = (
     # Core multi-timeframe trend & momentum (20)
@@ -46,7 +50,7 @@ FEATURE_NAMES: tuple[str, ...] = (
     "stop_atr_ratio",
     "sess_sin",
     "sess_cos",
-    # v3 Institutional quant & orderflow features (11, direction-neutral!)
+    # v3 Institutional quant & orderflow features (11, direction-neutral)
     "is_breakout",
     "is_reversal",
     "rs_btc_6",
@@ -58,6 +62,12 @@ FEATURE_NAMES: tuple[str, ...] = (
     "taker_delta_5",
     "efficiency_ratio",
     "adx_slope",
+    # v4 5-year stationary regime, return, RSI z-score & funding features (5)
+    "rsi_z",
+    "log_ret_6",
+    "atr_pct_norm",
+    "funding_level",
+    "funding_z",
 )
 
 
@@ -97,10 +107,15 @@ def extract_feature_vector(
     taker_delta_5: float = 0.0,
     efficiency_ratio: float = 0.35,
     adx_slope: float = 0.0,
+    rsi_z: float = 0.0,
+    log_ret_6: float = 0.0,
+    funding_rate_8h: float = 0.0,
+    funding_z: float = 0.0,
 ) -> np.ndarray:
-    """Build a stationary, direction-neutral 31-element float64 feature vector."""
+    """Build a strictly stationary, direction-neutral 36-element float64 feature vector."""
     d = 1.0 if direction == "LONG" else -1.0
-    safe_atr = max(atr_v, close * 1e-4, 1e-12)
+    safe_close = max(close, 1e-12)
+    safe_atr = max(atr_v, safe_close * 1e-4, 1e-12)
     rng = max(high - low, 1e-12)
 
     body_signed = d * (close - open_) / rng
@@ -118,6 +133,9 @@ def extract_feature_vector(
     is_reversal = 1.0 if setup_type == "Liquidity Sweep" else 0.0
     breadth_aligned = d * (float(mkt_breadth) - 0.5) * 2.0
     vwap_z = (d * (close - vwap_val) / safe_atr) if (vwap_val is not None and vwap_val > 0) else 0.0
+    atr_pct_norm = (atr_v / safe_close) * 100.0 / 2.0  # ~0.5..2.0 typical
+    # Positive funding penalizes crowded LONGs and favors SHORTs (hence -d)
+    funding_bps_norm = -d * (float(funding_rate_8h) * 10_000.0) / 10.0
 
     feats = np.array(
         [
@@ -141,7 +159,7 @@ def extract_feature_vector(
             float(np.clip(stop_dist / safe_atr, 0.4, 4.0)),
             float(np.sin(theta)),
             float(np.cos(theta)),
-            # v3 features (direction-neutral)
+            # v3 features
             is_breakout,
             is_reversal,
             float(np.clip(d * rs_btc_6, -8.0, 8.0)),
@@ -153,6 +171,12 @@ def extract_feature_vector(
             float(np.clip(d * taker_delta_5, -1.0, 1.0)),
             float(np.clip(efficiency_ratio, 0.0, 1.0)),
             float(np.clip(adx_slope / 10.0, -2.0, 2.0)),
+            # v4 stationary features
+            float(np.clip(d * rsi_z, -3.5, 3.5)),
+            float(np.clip(d * log_ret_6 / 0.03, -4.0, 4.0)),
+            float(np.clip(atr_pct_norm, 0.0, 5.0)),
+            float(np.clip(funding_bps_norm, -3.0, 3.0)),
+            float(np.clip(-d * funding_z, -3.5, 3.5)),
         ],
         dtype=np.float64,
     )
@@ -163,37 +187,51 @@ def _sigmoid(z: np.ndarray | float) -> np.ndarray | float:
     return 1.0 / (1.0 + np.exp(-np.clip(z, -25.0, 25.0)))
 
 
-def _eval_tree(node: dict[str, Any] | float, x: np.ndarray) -> float:
+def _logit(p: float) -> float:
+    pc = float(np.clip(p, 1e-6, 1.0 - 1e-6))
+    return float(np.log(pc / (1.0 - pc)))
+
+
+def _eval_tree(node: dict[str, Any] | float, x: np.ndarray, default_op: str = "<=") -> float:
     while isinstance(node, dict):
-        node = node["l"] if x[node["f"]] <= node["t"] else node["r"]
+        val = x[node["f"]]
+        op = node.get("op", default_op)
+        go_left = (np.float32(val) < np.float32(node["t"])) if op == "<" else (val <= node["t"])
+        node = node["l"] if go_left else node["r"]
     return float(node)
 
 
-def _eval_tree_batch(node: dict[str, Any] | float, X: np.ndarray) -> np.ndarray:
+def _eval_tree_batch(node: dict[str, Any] | float, X: np.ndarray, default_op: str = "<=") -> np.ndarray:
     if not isinstance(node, dict):
         return np.full(X.shape[0], float(node), dtype=np.float64)
-    left_mask = X[:, node["f"]] <= node["t"]
+    col = X[:, node["f"]]
+    op = node.get("op", default_op)
+    left_mask = (col.astype(np.float32) < np.float32(node["t"])) if op == "<" else (col <= node["t"])
     out = np.empty(X.shape[0], dtype=np.float64)
     if left_mask.any():
-        out[left_mask] = _eval_tree_batch(node["l"], X[left_mask])
+        out[left_mask] = _eval_tree_batch(node["l"], X[left_mask], default_op=default_op)
     right_mask = ~left_mask
     if right_mask.any():
-        out[right_mask] = _eval_tree_batch(node["r"], X[right_mask])
+        out[right_mask] = _eval_tree_batch(node["r"], X[right_mask], default_op=default_op)
     return out
 
 
 class PureNumpyGBDT:
-    """Shallow, heavily regularized XGBoost-style binary log-loss tree ensemble in pure NumPy."""
+    """Portable pure-NumPy binary log-loss tree ensemble (native, LightGBM, or XGBoost trees)."""
 
     def __init__(
         self,
         trees: list[dict[str, Any] | float] | None = None,
         base_logit: float = 0.0,
         lr: float = 0.06,
+        split_op: str = "<=",
+        family: str = "numpy_gbdt",
     ) -> None:
         self.trees = trees or []
         self.base_logit = float(base_logit)
         self.lr = float(lr)
+        self.split_op = split_op if split_op in ("<=", "<") else "<="
+        self.family = family
 
     def _build_node(
         self,
@@ -212,7 +250,7 @@ class PureNumpyGBDT:
         h_sum = float(h[idx].sum())
         leaf_val = -g_sum / (h_sum + l2_lambda)
         if depth >= max_depth or len(idx) < 2 * min_samples_leaf:
-            return round(leaf_val, 5)
+            return round(leaf_val, 6)
 
         base_score = (g_sum * g_sum) / (h_sum + l2_lambda)
         best_gain = gamma
@@ -248,14 +286,14 @@ class PureNumpyGBDT:
                     best_thresh = float(t)
 
         if best_feat < 0:
-            return round(leaf_val, 5)
+            return round(leaf_val, 6)
 
         left_mask = X_sub[:, best_feat] <= best_thresh
         left_idx = idx[left_mask]
         right_idx = idx[~left_mask]
         return {
             "f": best_feat,
-            "t": round(best_thresh, 5),
+            "t": round(best_thresh, 6),
             "l": self._build_node(
                 X, g, h, left_idx, feat_subset, depth + 1, max_depth, min_samples_leaf, l2_lambda, gamma
             ),
@@ -279,16 +317,24 @@ class PureNumpyGBDT:
         subsample: float = 0.75,
         colsample: float = 0.65,
         early_stop_rounds: int = 15,
+        sample_weight: np.ndarray | None = None,
         seed: int = 42,
     ) -> "PureNumpyGBDT":
         rng = np.random.default_rng(seed)
         X_tr = np.asarray(X_tr, dtype=np.float64)
         y_tr = np.asarray(y_tr, dtype=np.float64)
         n_samples, n_features = X_tr.shape
+        if sample_weight is None:
+            sw = np.ones(n_samples, dtype=np.float64)
+        else:
+            sw = np.asarray(sample_weight, dtype=np.float64)
+            sw = sw / max(float(sw.mean()), 1e-12)
 
-        p0 = float(np.clip(y_tr.mean(), 0.05, 0.95))
-        self.base_logit = float(np.log(p0 / (1.0 - p0)))
+        p0 = float(np.clip(np.average(y_tr, weights=sw), 0.05, 0.95))
+        self.base_logit = _logit(p0)
         self.lr = float(lr)
+        self.split_op = "<="
+        self.family = "numpy_gbdt"
         self.trees = []
 
         logits_tr = np.full(n_samples, self.base_logit, dtype=np.float64)
@@ -303,8 +349,8 @@ class PureNumpyGBDT:
 
         for _ in range(n_estimators):
             p = _sigmoid(logits_tr)
-            g = p - y_tr
-            h = np.maximum(p * (1.0 - p), 1e-4)
+            g = sw * (p - y_tr)
+            h = sw * np.maximum(p * (1.0 - p), 1e-4)
 
             idx = rng.choice(n_samples, size=min(sub_n, n_samples), replace=False)
             feats = rng.choice(n_features, size=min(col_n, n_features), replace=False)
@@ -312,10 +358,10 @@ class PureNumpyGBDT:
                 X_tr, g, h, idx, feats, 0, max_depth, min_samples_leaf, l2_lambda, gamma
             )
             self.trees.append(tree)
-            logits_tr += self.lr * _eval_tree_batch(tree, X_tr)
+            logits_tr += self.lr * _eval_tree_batch(tree, X_tr, default_op=self.split_op)
 
             if has_val:
-                logits_val += self.lr * _eval_tree_batch(tree, X_val)  # type: ignore[arg-type]
+                logits_val += self.lr * _eval_tree_batch(tree, X_val, default_op=self.split_op)  # type: ignore[arg-type]
                 pv = np.clip(_sigmoid(logits_val), 1e-6, 1.0 - 1e-6)
                 ll = -float(np.mean(y_val * np.log(pv) + (1.0 - y_val) * np.log(1.0 - pv)))
                 if ll < best_val_ll - 1e-5:
@@ -333,20 +379,24 @@ class PureNumpyGBDT:
 
     def predict_proba(self, x: np.ndarray) -> float:
         z = self.base_logit
+        op = self.split_op
         for tree in self.trees:
-            z += self.lr * _eval_tree(tree, x)
+            z += self.lr * _eval_tree(tree, x, default_op=op)
         return float(np.clip(_sigmoid(z), 0.05, 0.95))
 
     def predict_proba_batch(self, X: np.ndarray) -> np.ndarray:
         z = np.full(X.shape[0], self.base_logit, dtype=np.float64)
+        op = self.split_op
         for tree in self.trees:
-            z += self.lr * _eval_tree_batch(tree, X)
+            z += self.lr * _eval_tree_batch(tree, X, default_op=op)
         return np.clip(_sigmoid(z), 0.05, 0.95)
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "base_logit": round(self.base_logit, 6),
-            "lr": round(self.lr, 5),
+            "family": self.family,
+            "split_op": self.split_op,
+            "base_logit": round(self.base_logit, 8),
+            "lr": round(self.lr, 6),
             "trees": self.trees,
         }
 
@@ -358,11 +408,174 @@ class PureNumpyGBDT:
             trees=data["trees"],
             base_logit=float(data.get("base_logit", 0.0)),
             lr=float(data.get("lr", 0.06)),
+            split_op=str(data.get("split_op", "<=")),
+            family=str(data.get("family", "numpy_gbdt")),
         )
 
 
+def _convert_lgbm_node(node: dict[str, Any]) -> dict[str, Any] | float:
+    if "leaf_value" in node:
+        return round(float(node["leaf_value"]), 8)
+    return {
+        "f": int(node["split_feature"]),
+        "t": float(node["threshold"]),
+        "l": _convert_lgbm_node(node["left_child"]),
+        "r": _convert_lgbm_node(node["right_child"]),
+    }
+
+
+def export_lightgbm_booster(booster: Any) -> PureNumpyGBDT:
+    """Export a fitted LightGBM binary Booster into a portable pure-NumPy tree ensemble."""
+    dumped = booster.dump_model()
+    trees = [_convert_lgbm_node(t["tree_structure"]) for t in dumped["tree_info"]]
+    # LightGBM embeds init score directly in tree 0 leaves when boost_from_average=True,
+    # and leaf values already include learning_rate shrinkage -> lr=1.0, base_logit=0.0.
+    return PureNumpyGBDT(trees=trees, base_logit=0.0, lr=1.0, split_op="<=", family="lightgbm")
+
+
+def _convert_xgb_node(node: dict[str, Any], feat_map: dict[str, int]) -> dict[str, Any] | float:
+    if "leaf" in node:
+        return round(float(node["leaf"]), 8)
+    fname = str(node["split"])
+    fidx = feat_map[fname] if fname in feat_map else int(fname.lstrip("f"))
+    yes_id = int(node["yes"])
+    no_id = int(node["no"])
+    children = {int(c["nodeid"]): c for c in node["children"]}
+    return {
+        "f": fidx,
+        "t": float(node["split_condition"]),
+        "l": _convert_xgb_node(children[yes_id], feat_map),
+        "r": _convert_xgb_node(children[no_id], feat_map),
+    }
+
+
+def export_xgboost_booster(booster: Any, feature_names: list[str] | tuple[str, ...] = FEATURE_NAMES) -> PureNumpyGBDT:
+    """Export a fitted XGBoost binary:logistic Booster into a portable pure-NumPy tree ensemble."""
+    cfg = json.loads(booster.save_config())
+    raw_base = str(cfg["learner"]["learner_model_param"].get("base_score", "0.5")).strip("[] ")
+    # Handle multi-value bracket strings if ever emitted
+    first_val = raw_base.split(",")[0].strip()
+    base_prob = float(first_val)
+    base_logit = _logit(base_prob) if 0.0 < base_prob < 1.0 else base_prob
+    feat_map = {name: idx for idx, name in enumerate(feature_names)}
+    raw_trees = booster.get_dump(dump_format="json")
+    trees = [_convert_xgb_node(json.loads(rt), feat_map) for rt in raw_trees]
+    # XGBoost leaf values already include eta shrinkage -> lr=1.0, split_op="<".
+    return PureNumpyGBDT(trees=trees, base_logit=base_logit, lr=1.0, split_op="<", family="xgboost")
+
+
+def compute_psi(
+    expected: np.ndarray,
+    actual: np.ndarray,
+    bins: int = 10,
+    edges: np.ndarray | None = None,
+) -> float:
+    """Compute Population Stability Index (PSI) between reference and current arrays."""
+    exp = np.asarray(expected, dtype=np.float64)
+    act = np.asarray(actual, dtype=np.float64)
+    exp = exp[np.isfinite(exp)]
+    act = act[np.isfinite(act)]
+    if len(exp) < 20 or len(act) < 20:
+        return 0.0
+    if edges is None:
+        qs = np.linspace(0.0, 1.0, bins + 1)
+        edges = np.unique(np.quantile(exp, qs))
+        if len(edges) < 3:
+            return 0.0
+        edges[0] = -np.inf
+        edges[-1] = np.inf
+    exp_counts, _ = np.histogram(exp, bins=edges)
+    act_counts, _ = np.histogram(act, bins=edges)
+    exp_pct = np.maximum(exp_counts / max(exp_counts.sum(), 1), 1e-4)
+    act_pct = np.maximum(act_counts / max(act_counts.sum(), 1), 1e-4)
+    exp_pct = exp_pct / exp_pct.sum()
+    act_pct = act_pct / act_pct.sum()
+    return float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+
+
+def build_reference_profile(X: np.ndarray, probs: np.ndarray, bins: int = 10) -> dict[str, Any]:
+    """Store compact quantile edges & histograms so drift (PSI) runs without raw training rows."""
+    qs = np.linspace(0.0, 1.0, bins + 1)
+    feat_edges: dict[str, list[float]] = {}
+    feat_pcts: dict[str, list[float]] = {}
+    for idx, name in enumerate(FEATURE_NAMES):
+        col = X[:, idx]
+        col = col[np.isfinite(col)]
+        if len(col) < 20:
+            continue
+        edges = np.unique(np.quantile(col, qs))
+        if len(edges) < 3:
+            continue
+        inner = [round(float(v), 6) for v in edges[1:-1]]
+        full_edges = np.array([-np.inf, *inner, np.inf], dtype=np.float64)
+        counts, _ = np.histogram(col, bins=full_edges)
+        pcts = np.maximum(counts / max(counts.sum(), 1), 1e-4)
+        pcts = pcts / pcts.sum()
+        feat_edges[name] = inner
+        feat_pcts[name] = [round(float(v), 6) for v in pcts]
+
+    p_clean = probs[np.isfinite(probs)]
+    pred_edges = np.unique(np.quantile(p_clean, qs)) if len(p_clean) >= 20 else np.array([])
+    pred_inner: list[float] = []
+    pred_pcts: list[float] = []
+    if len(pred_edges) >= 3:
+        pred_inner = [round(float(v), 6) for v in pred_edges[1:-1]]
+        full_pe = np.array([-np.inf, *pred_inner, np.inf], dtype=np.float64)
+        pc, _ = np.histogram(p_clean, bins=full_pe)
+        pp = np.maximum(pc / max(pc.sum(), 1), 1e-4)
+        pp = pp / pp.sum()
+        pred_pcts = [round(float(v), 6) for v in pp]
+
+    return {
+        "feature_edges": feat_edges,
+        "feature_pcts": feat_pcts,
+        "pred_edges": pred_inner,
+        "pred_pcts": pred_pcts,
+    }
+
+
+def compute_psi_against_profile(
+    ref_profile: dict[str, Any] | None,
+    X_cur: np.ndarray,
+    probs_cur: np.ndarray,
+) -> dict[str, float]:
+    """Compute mean/max feature PSI and prediction PSI vs a saved reference profile."""
+    if not ref_profile:
+        return {"pred_psi": 0.0, "mean_feature_psi": 0.0, "max_feature_psi": 0.0}
+
+    def _hist_psi(inner_edges: list[float], ref_pcts: list[float], vals: np.ndarray) -> float:
+        clean = vals[np.isfinite(vals)]
+        if len(clean) < 20 or not inner_edges or len(ref_pcts) != len(inner_edges) + 1:
+            return 0.0
+        full = np.array([-np.inf, *inner_edges, np.inf], dtype=np.float64)
+        counts, _ = np.histogram(clean, bins=full)
+        act = np.maximum(counts / max(counts.sum(), 1), 1e-4)
+        act = act / act.sum()
+        exp = np.maximum(np.asarray(ref_pcts, dtype=np.float64), 1e-4)
+        exp = exp / exp.sum()
+        return float(np.sum((act - exp) * np.log(act / exp)))
+
+    f_edges = ref_profile.get("feature_edges") or {}
+    f_pcts = ref_profile.get("feature_pcts") or {}
+    f_psis: list[float] = []
+    for idx, name in enumerate(FEATURE_NAMES):
+        if name in f_edges and name in f_pcts:
+            f_psis.append(_hist_psi(f_edges[name], f_pcts[name], X_cur[:, idx]))
+
+    pred_psi = _hist_psi(
+        ref_profile.get("pred_edges") or [],
+        ref_profile.get("pred_pcts") or [],
+        probs_cur,
+    )
+    return {
+        "pred_psi": round(pred_psi, 4),
+        "mean_feature_psi": round(float(np.mean(f_psis)) if f_psis else 0.0, 4),
+        "max_feature_psi": round(float(np.max(f_psis)) if f_psis else 0.0, 4),
+    }
+
+
 class MLMetaRanker:
-    """Calibrated ensemble combining L2 Logistic Regression + PureNumpyGBDT."""
+    """Calibrated tabular ensemble: L2 Logistic Regression + LightGBM/GBDT + XGBoost."""
 
     def __init__(
         self,
@@ -372,6 +585,8 @@ class MLMetaRanker:
         std: np.ndarray | None = None,
         gbdt: PureNumpyGBDT | None = None,
         gbdt_weight: float = 0.0,
+        xgb: PureNumpyGBDT | None = None,
+        xgb_weight: float = 0.0,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         n = len(FEATURE_NAMES)
@@ -383,10 +598,18 @@ class MLMetaRanker:
             if std is None
             else np.where(np.asarray(std, dtype=np.float64) < 1e-8, 1.0, np.asarray(std, dtype=np.float64))
         )
-        self.gbdt = gbdt
-        self.gbdt_weight = float(np.clip(gbdt_weight, 0.0, 1.0)) if (gbdt is not None and gbdt.trees) else 0.0
+        self.gbdt = gbdt if (gbdt is not None and gbdt.trees) else None
+        self.xgb = xgb if (xgb is not None and xgb.trees) else None
+        raw_gw = float(np.clip(gbdt_weight, 0.0, 1.0)) if self.gbdt is not None else 0.0
+        raw_xw = float(np.clip(xgb_weight, 0.0, 1.0)) if self.xgb is not None else 0.0
+        if raw_gw + raw_xw > 1.0:
+            s = raw_gw + raw_xw
+            raw_gw, raw_xw = raw_gw / s, raw_xw / s
+        self.gbdt_weight = raw_gw
+        self.xgb_weight = raw_xw
+        self.lr_weight = max(0.0, 1.0 - self.gbdt_weight - self.xgb_weight)
         self.metadata = metadata or {}
-        self.loaded = weights is not None or (gbdt is not None and len(gbdt.trees) > 0)
+        self.loaded = weights is not None or self.gbdt is not None or self.xgb is not None
 
     def fit(
         self,
@@ -395,28 +618,34 @@ class MLMetaRanker:
         l2_reg: float = 20.0,
         lr: float = 0.05,
         epochs: int = 800,
+        sample_weight: np.ndarray | None = None,
     ) -> "MLMetaRanker":
         X = np.asarray(X, dtype=np.float64)
         y = np.asarray(y, dtype=np.float64)
         n_samples, n_features = X.shape
+        if sample_weight is None:
+            sw = np.ones(n_samples, dtype=np.float64)
+        else:
+            sw = np.asarray(sample_weight, dtype=np.float64)
+            sw = sw / max(float(sw.mean()), 1e-12)
 
-        self.mean = np.mean(X, axis=0)
-        std = np.std(X, axis=0)
+        self.mean = np.average(X, axis=0, weights=sw)
+        var = np.average((X - self.mean) ** 2, axis=0, weights=sw)
+        std = np.sqrt(np.maximum(var, 0.0))
         self.std = np.where(std < 1e-8, 1.0, std)
         Xn = (X - self.mean) / self.std
 
         w = np.zeros(n_features, dtype=np.float64)
-        p_base = float(np.clip(y.mean(), 0.05, 0.95))
-        b = float(np.log(p_base / (1.0 - p_base)))
+        p_base = float(np.clip(np.average(y, weights=sw), 0.05, 0.95))
+        b = _logit(p_base)
 
-        # Adam optimizer for smooth L2-regularized convergence
         m_w, v_w = np.zeros_like(w), np.zeros_like(w)
         m_b, v_b = 0.0, 0.0
         b1, b2, eps = 0.9, 0.999, 1e-8
 
         for t in range(1, epochs + 1):
             p = _sigmoid(Xn @ w + b)
-            err = p - y
+            err = sw * (p - y)
             grad_w = (Xn.T @ err) / n_samples + (l2_reg / n_samples) * w
             grad_b = float(np.mean(err))
 
@@ -443,16 +672,22 @@ class MLMetaRanker:
         return float(np.clip(_sigmoid(float(xn @ self.weights + self.bias)), 0.05, 0.95))
 
     def predict_components(self, x: np.ndarray) -> tuple[float, float, float | None]:
-        """Return (ensemble_prob, logreg_prob, gbdt_prob_or_None)."""
+        """Return (ensemble_prob, logreg_prob, tree_blend_prob_or_None)."""
         if not self.loaded:
             return 0.50, 0.50, None
         x_arr = np.asarray(x, dtype=np.float64)
         p_lr = self.predict_lr(x_arr)
-        if self.gbdt is not None and self.gbdt_weight > 0.0:
-            p_gb = self.gbdt.predict_proba(x_arr)
-            p_ens = (1.0 - self.gbdt_weight) * p_lr + self.gbdt_weight * p_gb
-            return float(np.clip(p_ens, 0.05, 0.95)), p_lr, p_gb
-        return p_lr, p_lr, None
+        p_gb = self.gbdt.predict_proba(x_arr) if (self.gbdt is not None and self.gbdt_weight > 0.0) else None
+        p_xgb = self.xgb.predict_proba(x_arr) if (self.xgb is not None and self.xgb_weight > 0.0) else None
+        if p_gb is None and p_xgb is None:
+            return p_lr, p_lr, None
+        tree_w = (self.gbdt_weight if p_gb is not None else 0.0) + (self.xgb_weight if p_xgb is not None else 0.0)
+        tree_sum = ((p_gb * self.gbdt_weight) if p_gb is not None else 0.0) + (
+            (p_xgb * self.xgb_weight) if p_xgb is not None else 0.0
+        )
+        p_tree = tree_sum / tree_w if tree_w > 0 else p_lr
+        p_ens = self.lr_weight * p_lr + tree_sum
+        return float(np.clip(p_ens, 0.05, 0.95)), p_lr, float(np.clip(p_tree, 0.05, 0.95))
 
     def predict_proba(self, x: np.ndarray) -> float:
         """Predict calibrated win probability P(Win) in [0.05, 0.95] for one feature vector."""
@@ -463,10 +698,15 @@ class MLMetaRanker:
         X = np.asarray(X, dtype=np.float64)
         Xn = (X - self.mean) / self.std
         p_lr = np.clip(_sigmoid(Xn @ self.weights + self.bias), 0.05, 0.95)
+        p_ens = self.lr_weight * p_lr
+        has_tree = False
         if self.gbdt is not None and self.gbdt_weight > 0.0:
-            p_gb = self.gbdt.predict_proba_batch(X)
-            return np.clip((1.0 - self.gbdt_weight) * p_lr + self.gbdt_weight * p_gb, 0.05, 0.95)
-        return p_lr
+            p_ens = p_ens + self.gbdt_weight * self.gbdt.predict_proba_batch(X)
+            has_tree = True
+        if self.xgb is not None and self.xgb_weight > 0.0:
+            p_ens = p_ens + self.xgb_weight * self.xgb.predict_proba_batch(X)
+            has_tree = True
+        return np.clip(p_ens if has_tree else p_lr, 0.05, 0.95)
 
     def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.08) -> float:
         """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""
@@ -475,18 +715,31 @@ class MLMetaRanker:
 
     def save(self, path: Path = WEIGHTS_PATH, metadata: dict[str, Any] | None = None) -> None:
         payload: dict[str, Any] = {
-            "version": 3,
+            "version": MODEL_SCHEMA_VERSION,
             "feature_names": list(FEATURE_NAMES),
             "weights": [round(float(x), 6) for x in self.weights],
             "bias": round(float(self.bias), 6),
             "mean": [round(float(x), 6) for x in self.mean],
             "std": [round(float(x), 6) for x in self.std],
+            "lr_weight": round(float(self.lr_weight), 4),
             "gbdt_weight": round(float(self.gbdt_weight), 4),
+            "xgb_weight": round(float(self.xgb_weight), 4),
             "gbdt": self.gbdt.to_dict() if self.gbdt is not None else None,
+            "xgb": self.xgb.to_dict() if self.xgb is not None else None,
             "metadata": metadata or self.metadata,
         }
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        logger.info("Saved ML ensemble weights (v3, gbdt_w=%.2f) to %s", self.gbdt_weight, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+        logger.info(
+            "Saved ML ensemble weights (v%d, lr=%.2f, gbdt=%.2f, xgb=%.2f) to %s",
+            MODEL_SCHEMA_VERSION,
+            self.lr_weight,
+            self.gbdt_weight,
+            self.xgb_weight,
+            path,
+        )
 
     @classmethod
     def load(cls, path: Path = WEIGHTS_PATH) -> "MLMetaRanker":
@@ -496,9 +749,14 @@ class MLMetaRanker:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("feature_names") != list(FEATURE_NAMES):
-                logger.warning("ML weights feature mismatch; using neutral fallback.")
+                logger.warning(
+                    "ML weights feature mismatch (got %d, expected %d); using neutral fallback.",
+                    len(data.get("feature_names") or []),
+                    len(FEATURE_NAMES),
+                )
                 return cls()
             gbdt = PureNumpyGBDT.from_dict(data.get("gbdt"))
+            xgb = PureNumpyGBDT.from_dict(data.get("xgb"))
             return cls(
                 weights=np.array(data["weights"], dtype=np.float64),
                 bias=float(data["bias"]),
@@ -506,6 +764,8 @@ class MLMetaRanker:
                 std=np.array(data["std"], dtype=np.float64),
                 gbdt=gbdt,
                 gbdt_weight=float(data.get("gbdt_weight", 0.0)),
+                xgb=xgb,
+                xgb_weight=float(data.get("xgb_weight", 0.0)),
                 metadata=data.get("metadata") or {},
             )
         except Exception as exc:
