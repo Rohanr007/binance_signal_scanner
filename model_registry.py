@@ -268,6 +268,7 @@ class GateConfig:
     min_oos_trades: int = 120
     max_pred_psi: float = 0.20
     max_mean_feature_psi: float = 0.25
+    max_feature_psi: float = 0.50  # severe single-feature drift guard; review with OOS evidence
     min_wf_positive_frac: float = 0.50
     min_shadow_trades: int = 20
 
@@ -451,7 +452,7 @@ def evaluate_promotion_gate(
 ) -> GateDecision:
     """Strict anti-strategy-rot gate comparing Challenger vs. current Champion (+ live shadow check)."""
     cfg = config or GateConfig()
-    psi = psi_stats or {"pred_psi": 0.0, "mean_feature_psi": 0.0, "max_feature_psi": 0.0}
+    psi = psi_stats or {}
     reasons: list[str] = []
     deltas: dict[str, float] = {}
     shadow_status = "no_data"
@@ -460,8 +461,14 @@ def evaluate_promotion_gate(
     ch_sharpe = float(challenger_metrics.get("sharpe", 0.0))
     ch_pf = float(challenger_metrics.get("profit_factor", 0.0))
     ch_dd = float(challenger_metrics.get("portfolio_max_dd_pct", challenger_metrics.get("max_dd_pct", 0.0)))
-    pred_psi = float(psi.get("pred_psi", 0.0))
-    feat_psi = float(psi.get("mean_feature_psi", 0.0))
+    def drift_value(key: str) -> float:
+        try:
+            return float(psi[key])
+        except (KeyError, TypeError, ValueError):
+            return float("nan")
+    pred_psi = drift_value("pred_psi")
+    feat_psi = drift_value("mean_feature_psi")
+    max_feat_psi = drift_value("max_feature_psi")
 
     # 1. Sample size guard
     if ch_trades < cfg.min_oos_trades:
@@ -471,7 +478,11 @@ def evaluate_promotion_gate(
     if ch_dd > cfg.hard_max_dd_pct:
         reasons.append(f"OOS Max DD {ch_dd:.2f}% > hard cap {cfg.hard_max_dd_pct:.2f}%")
 
-    # 3. PSI drift guard
+    # 3. PSI drift guard (unavailable is not evidence of stability)
+    if psi.get("valid") is not True or not all(np.isfinite(v) and v >= 0 for v in (pred_psi, feat_psi, max_feat_psi)):
+        reasons.append("PSI missing, invalid or incomplete; promotion blocked")
+    if max_feat_psi > cfg.max_feature_psi:
+        reasons.append(f"Maximum feature PSI {max_feat_psi:.3f} > max {cfg.max_feature_psi:.2f}")
     if pred_psi > cfg.max_pred_psi:
         reasons.append(f"Prediction PSI {pred_psi:.3f} > max {cfg.max_pred_psi:.2f}")
     if feat_psi > cfg.max_mean_feature_psi:
