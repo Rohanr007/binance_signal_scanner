@@ -316,34 +316,33 @@ async def _fetch_single_kline_async(
         params: dict[str, int | str] = {"symbol": sym, "interval": interval, "limit": eff_limit}
         for attempt in range(1, max_retries + 1):
             try:
-                async with sem:
-                    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
-                        used_w = WEIGHT_TRACKER.record(resp.headers)
-                        if resp.status in (451, 403, 418):
-                            with _BLOCKED_LOCK:
-                                _BLOCKED_HOSTS.add(url)
-                            if ep_idx + 1 < len(endpoints):
-                                ep_idx += 1
-                                url = endpoints[ep_idx]
-                                continue
-                            return (symbol, interval), None
-                        if resp.status == 429:
-                            wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
-                            logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
-                            await asyncio.sleep(wait)
+                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                    used_w = WEIGHT_TRACKER.record(resp.headers)
+                    if resp.status in (451, 403, 418):
+                        with _BLOCKED_LOCK:
+                            _BLOCKED_HOSTS.add(url)
+                        if ep_idx + 1 < len(endpoints):
+                            ep_idx += 1
+                            url = endpoints[ep_idx]
                             continue
-                        if resp.status >= 500:
-                            await asyncio.sleep(min(6.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
-                            continue
-                        if resp.status >= 400:
-                            logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
-                            return (symbol, interval), None
-                        batch = await resp.json()
-                        pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
-                        if pace_s > 0:
-                            await asyncio.sleep(pace_s)
-                        df = _normalize_df(batch) if batch else None
-                        return (symbol, interval), (df if (df is not None and not df.empty) else None)
+                        return (symbol, interval), None
+                    if resp.status == 429:
+                        wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
+                        logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    if resp.status >= 500:
+                        await asyncio.sleep(min(6.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
+                        continue
+                    if resp.status >= 400:
+                        logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
+                        return (symbol, interval), None
+                    batch = await resp.json()
+                    pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
+                    if pace_s > 0:
+                        await asyncio.sleep(pace_s)
+                    df = _normalize_df(batch) if batch else None
+                    return (symbol, interval), (df if (df is not None and not df.empty) else None)
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt == max_retries:
                     logger.warning("Async fetch failed %s %s: %s", sym, interval, exc)
@@ -364,40 +363,39 @@ async def _fetch_single_kline_async(
 
         for attempt in range(1, max_retries + 1):
             try:
-                async with sem:
-                    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
-                        used_w = WEIGHT_TRACKER.record(resp.headers)
-                        if resp.status in (451, 403, 418):
-                            with _BLOCKED_LOCK:
-                                first_trip = url not in _BLOCKED_HOSTS
-                                _BLOCKED_HOSTS.add(url)
-                            if ep_idx + 1 < len(endpoints):
-                                ep_idx += 1
-                                if first_trip:
-                                    logger.warning(
-                                        "HTTP %d from %s (%s %s); tripping host breaker -> %s",
-                                        resp.status, url, sym, interval, endpoints[ep_idx],
-                                    )
-                                url = endpoints[ep_idx]
-                                switched = True
-                                break
-                            return (symbol, interval), None
-                        if resp.status == 429:
-                            wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
-                            logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
-                            await asyncio.sleep(wait)
-                            continue
-                        if resp.status >= 500:
-                            await asyncio.sleep(min(8.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
-                            continue
-                        if resp.status >= 400:
-                            logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
-                            return (symbol, interval), None
-                        batch = await resp.json()
-                        pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
-                        if pace_s > 0:
-                            await asyncio.sleep(pace_s)
-                        break
+                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                    used_w = WEIGHT_TRACKER.record(resp.headers)
+                    if resp.status in (451, 403, 418):
+                        with _BLOCKED_LOCK:
+                            first_trip = url not in _BLOCKED_HOSTS
+                            _BLOCKED_HOSTS.add(url)
+                        if ep_idx + 1 < len(endpoints):
+                            ep_idx += 1
+                            if first_trip:
+                                logger.warning(
+                                    "HTTP %d from %s (%s %s); tripping host breaker -> %s",
+                                    resp.status, url, sym, interval, endpoints[ep_idx],
+                                )
+                            url = endpoints[ep_idx]
+                            switched = True
+                            break
+                        return (symbol, interval), None
+                    if resp.status == 429:
+                        wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
+                        logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
+                        await asyncio.sleep(wait)
+                        continue
+                    if resp.status >= 500:
+                        await asyncio.sleep(min(8.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
+                        continue
+                    if resp.status >= 400:
+                        logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
+                        return (symbol, interval), None
+                    batch = await resp.json()
+                    pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
+                    if pace_s > 0:
+                        await asyncio.sleep(pace_s)
+                    break
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt == max_retries:
                     logger.warning("Async fetch failed %s %s: %s", sym, interval, exc)

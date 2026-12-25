@@ -1056,7 +1056,7 @@ def compute_model_agreement(
     elif maj >= max(2, tot - 1):
         label = f"Mostly Agree {maj}/{tot} ({sign_tag})"
     else:
-        label = f"Split {pos}/{tot} (+)"
+        label = f"Split {maj}/{tot} ({sign_tag})"
     return {
         "label": label,
         "pos_count": pos,

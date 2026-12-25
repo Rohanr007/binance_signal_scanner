@@ -349,30 +349,30 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
         return out
 
     live_rs = [float(r.get("r", 0.0)) for is_l, r in combined if is_l]
-    rules_rs = [float(r.get("r", 0.0)) for _, r in combined]
+    pass_items = [(is_l, r) for is_l, r in combined if not r.get("rule_vetoed", False)]
+    pass_rs = [float(r.get("r", 0.0)) for _, r in pass_items]
     scoreboard: dict[str, dict[str, Any]] = {
         "live": _summarize(live_rs, scored_n=len(live_rs)),
-        "rules_all": _summarize(rules_rs, scored_n=len(rules_rs)),
+        "rules_all": _summarize(pass_rs, scored_n=len(pass_rs)),
     }
 
     # Filter-mode tracker: candidates that passed static rule vetoes vs rule-vetoed ones
-    rule_pass_rs = [float(r.get("r", 0.0)) for _, r in combined if not r.get("rule_vetoed", False)]
     rule_veto_rs = [float(r.get("r", 0.0)) for _, r in combined if r.get("rule_vetoed", False)]
     if rule_veto_rs:
-        scoreboard["rule_pass"] = _summarize(rule_pass_rs, scored_n=len(rule_pass_rs))
+        scoreboard["rule_pass"] = _summarize(pass_rs, scored_n=len(pass_rs))
         scoreboard["rule_vetoed"] = _summarize(rule_veto_rs, scored_n=len(rule_veto_rs))
 
     model_names: set[str] = set()
-    for _, rec in combined:
+    for _, rec in pass_items:
         mp = rec.get("model_preds")
         if isinstance(mp, dict):
-            model_names.update(str(k) for k in mp.keys())
+            model_names.update(str(k) for k in mp)
 
     for mname in sorted(model_names):
         all_p: list[float] = []
         all_r: list[float] = []
         taken_r: list[float] = []
-        for _, rec in combined:
+        for _, rec in pass_items:
             mp = rec.get("model_preds")
             if not isinstance(mp, dict) or mname not in mp:
                 continue
