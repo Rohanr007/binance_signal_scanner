@@ -1,0 +1,43 @@
+name: Extended history research (no deployment)
+on:
+  pull_request:
+    types: [opened, reopened]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: extended-research-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  research:
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.ref == 'chatgpt/production-hardening')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-ml.txt pytest
+      - run: python -m pytest -q tests
+      - name: Restore existing public market data if available
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download ml-data-lake-spot --pattern spot_data_lake.tar.gz --clobber; then
+            mkdir -p data_lake
+            tar -xzf spot_data_lake.tar.gz -C data_lake
+            rm spot_data_lake.tar.gz
+          fi
+      - name: Backfill public archive history
+        run: python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 24
+      - name: Evaluate without promotion or alerts
+        run: python train_ml.py --years 10 --skip-sync --dry-run --save-report research_report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extended-history-research
+          path: research_report.json
+          if-no-files-found: error
+          retention-days: 7
