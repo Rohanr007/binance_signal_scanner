@@ -57,6 +57,64 @@ _THREAD_LOCAL = threading.local()
 _BLOCKED_LOCK = threading.Lock()
 _BLOCKED_HOSTS: set[str] = set()
 VISION_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
+BINANCE_WEIGHT_LIMIT_1M = 2400
+
+
+class BinanceWeightTracker:
+    """Thread/async-safe monitor for Binance `X-MBX-USED-WEIGHT-1M` IP rate-limit headers."""
+
+    def __init__(self, limit_1m: int = BINANCE_WEIGHT_LIMIT_1M) -> None:
+        self.limit_1m = limit_1m
+        self._lock = threading.Lock()
+        self._used_1m: int = 0
+        self._peak_1m: int = 0
+        self._warned_bucket: int = -1
+
+    def reset_peak(self) -> None:
+        with self._lock:
+            self._peak_1m = 0
+
+    def record(self, headers: object) -> int:
+        if not headers:
+            return 0
+        raw = headers.get("X-MBX-USED-WEIGHT-1M") or headers.get("x-mbx-used-weight-1m") or headers.get("X-MBX-USED-WEIGHT")
+        if not raw:
+            return 0
+        try:
+            used = int(raw)
+        except (ValueError, TypeError):
+            return 0
+        now_min = int(time.time() // 60)
+        with self._lock:
+            self._used_1m = used
+            if used > self._peak_1m:
+                self._peak_1m = used
+            should_warn = used >= int(self.limit_1m * 0.75) and self._warned_bucket != now_min
+            if should_warn:
+                self._warned_bucket = now_min
+        if should_warn:
+            logger.warning(
+                "Binance IP weight elevated: %d/%d (%.0f%%) in current 1m window",
+                used,
+                self.limit_1m,
+                (used / self.limit_1m) * 100.0,
+            )
+        return used
+
+    def recommended_sleep_s(self, used: int | None = None) -> float:
+        cur = self._used_1m if used is None else used
+        if cur < int(self.limit_1m * 0.875):
+            return 0.0
+        sec_into_min = time.time() % 60.0
+        return min(5.0, max(0.5, 60.5 - sec_into_min))
+
+    @property
+    def peak_1m(self) -> int:
+        with self._lock:
+            return self._peak_1m
+
+
+WEIGHT_TRACKER = BinanceWeightTracker()
 
 
 def _parse_retry_after(header_val: str | None, default_wait: float, cap: float = 30.0) -> float:
@@ -155,6 +213,7 @@ def fetch_futures_klines(
         for attempt in range(1, max_retries + 1):
             try:
                 resp = session.get(url, params=params, timeout=timeout)
+                used_w = WEIGHT_TRACKER.record(resp.headers)
                 if resp.status_code in (451, 403, 418):
                     with _BLOCKED_LOCK:
                         first_trip = url not in _BLOCKED_HOSTS
@@ -199,6 +258,9 @@ def fetch_futures_klines(
                 if 400 <= resp.status_code < 500:
                     resp.raise_for_status()
                 batch = resp.json()
+                pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
+                if pace_s > 0:
+                    time.sleep(pace_s)
                 break
             except requests.HTTPError:
                 raise
@@ -273,7 +335,8 @@ async def _fetch_single_kline_async(
         for attempt in range(1, max_retries + 1):
             try:
                 async with sem:
-                    async with session.get(url, params=params) as resp:
+                    async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                        used_w = WEIGHT_TRACKER.record(resp.headers)
                         if resp.status in (451, 403, 418):
                             with _BLOCKED_LOCK:
                                 first_trip = url not in _BLOCKED_HOSTS
@@ -302,6 +365,9 @@ async def _fetch_single_kline_async(
                             logger.warning("HTTP %d async %s %s", resp.status, sym, interval)
                             return (symbol, interval), None
                         batch = await resp.json()
+                        pace_s = WEIGHT_TRACKER.recommended_sleep_s(used_w)
+                        if pace_s > 0:
+                            await asyncio.sleep(pace_s)
                         break
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 if attempt == max_retries:
@@ -327,17 +393,18 @@ async def fetch_klines_batch_async(
     pairs: list[tuple[str, str]],
     lookback_days: dict[str, int],
     base_url: str = PUBLIC_FAPI_URL,
-    max_concurrency: int = 25,
+    max_concurrency: int = 28,
     max_retries: int = 3,
     timeout_s: float = 6.0,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """Concurrently fetch live klines for many (symbol, tf) pairs under a rate-safe semaphore."""
     import aiohttp
 
+    WEIGHT_TRACKER.reset_peak()
     sem = asyncio.Semaphore(max_concurrency)
     connector = aiohttp.TCPConnector(limit=max_concurrency, ttl_dns_cache=300)
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    headers = {"User-Agent": "binance-futures-suite/3.0", "Accept-Encoding": "gzip, deflate"}
+    headers = {"User-Agent": "binance-futures-suite/4.0", "Accept-Encoding": "gzip, deflate"}
     out: dict[tuple[str, str], pd.DataFrame] = {}
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout, headers=headers) as session:
@@ -358,7 +425,7 @@ def fetch_klines_batch(
     pairs: list[tuple[str, str]],
     lookback_days: dict[str, int],
     base_url: str = PUBLIC_FAPI_URL,
-    max_concurrency: int = 25,
+    max_concurrency: int = 28,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """Fetch batch of live klines using asyncio+aiohttp, falling back to threads if unavailable."""
     try:
@@ -371,8 +438,8 @@ def fetch_klines_batch(
                 max_concurrency=max_concurrency,
             )
         )
-    except ImportError:
-        logger.debug("aiohttp unavailable; falling back to ThreadPoolExecutor.")
+    except (ImportError, RuntimeError):
+        logger.debug("Falling back to ThreadPoolExecutor for batch kline fetch.")
         out: dict[tuple[str, str], pd.DataFrame] = {}
 
         def _sync(pair: tuple[str, str]) -> tuple[tuple[str, str], pd.DataFrame | None]:

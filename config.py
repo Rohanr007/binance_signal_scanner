@@ -63,7 +63,6 @@ MAINTENANCE_MARGIN_RATE: Final[float] = 0.005  # 0.5% approx.
 DEFAULT_RECV_WINDOW: Final[int] = 5000
 POLL_INTERVAL_SECONDS: Final[int] = int(os.getenv("POLL_INTERVAL_SECONDS", "30"))
 RISK_PER_TRADE_PCT: Final[float] = float(os.getenv("RISK_PER_TRADE_PCT", "0.02"))
-MAX_OPEN_POSITIONS: Final[int] = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
 LOG_LEVEL: Final[str] = os.getenv("LOG_LEVEL", "INFO").upper()
 DRY_RUN: Final[bool] = os.getenv("DRY_RUN", "false").lower() in ("1", "true", "yes")
 

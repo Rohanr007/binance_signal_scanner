@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from config import BASE_DIR, PUBLIC_FAPI_URL, SIGNAL_SYMBOLS, TIMEFRAME_TO_MS
+from data_fetcher import WEIGHT_TRACKER
 from logger_setup import setup_logger
 
 logger = logging.getLogger("binance_futures_bot.data_lake")
@@ -436,6 +437,7 @@ class BinanceVisionDataLake:
             )
             try:
                 async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    WEIGHT_TRACKER.record(resp.headers)
                     if resp.status in (418, 451):
                         _BLOCKED_REST_HOSTS.add(self.rest_base_url)
                         break
@@ -484,6 +486,7 @@ class BinanceVisionDataLake:
         url = f"{self.rest_base_url}/fapi/v1/fundingRate?symbol={symbol}&startTime={start_ms}&limit=1000"
         try:
             async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                WEIGHT_TRACKER.record(resp.headers)
                 if resp.status in (418, 451):
                     _BLOCKED_REST_HOSTS.add(self.rest_base_url)
                     return pd.DataFrame(columns=list(FUNDING_COLUMNS))
@@ -688,8 +691,6 @@ class BinanceVisionDataLake:
         now_dt = now_utc or datetime.now(timezone.utc)
         stats = SyncStats()
         entries: dict[str, dict[str, Any]] = {}
-        min_dates: list[str] = []
-        max_dates: list[str] = []
 
         connector = aiohttp.TCPConnector(limit=self.concurrency, ttl_dns_cache=300)
         timeout = aiohttp.ClientTimeout(total=25)
@@ -706,10 +707,6 @@ class BinanceVisionDataLake:
                 results = await asyncio.gather(*tf_tasks, fr_task)
                 for tf, info in zip(self.timeframes, results[:-1], strict=True):
                     sym_info["timeframes"][tf] = info
-                    if info["min_ts"]:
-                        min_dates.append(info["min_ts"])
-                    if info["max_ts"]:
-                        max_dates.append(info["max_ts"])
                 sym_info["funding"] = results[-1]
                 entries[sym] = sym_info
                 if any(v["rows"] > 0 for v in sym_info["timeframes"].values()):

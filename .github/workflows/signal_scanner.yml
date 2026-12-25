@@ -9,6 +9,11 @@ on:
         required: false
         default: true
         type: boolean
+      test_alert:
+        description: "Send [SYSTEM VERIFICATION TEST] HTML card without touching state"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: signal-scanner
@@ -41,7 +46,7 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install --no-cache-dir -r requirements.txt
 
-      - name: Restore signal cooldown state
+      - name: Restore signal dedup state
         uses: actions/cache@v4
         with:
           path: signal_state.json
@@ -49,14 +54,17 @@ jobs:
           restore-keys: |
             signal-state-v2-
 
-      - name: Run Confluence Signal Engine (v3)
+      - name: Run Confluence Signal Engine (v4)
         env:
           HEARTBEAT: ${{ inputs.heartbeat }}
+          TEST_ALERT: ${{ inputs.test_alert }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           COINGLASS_API_KEY: ${{ secrets.COINGLASS_API_KEY }}
         run: |
-          if [ "$HEARTBEAT" = "true" ]; then
+          if [ "$TEST_ALERT" = "true" ]; then
+            .venv/bin/python signal_bot.py --send-test-alert
+          elif [ "$HEARTBEAT" = "true" ]; then
             .venv/bin/python signal_bot.py --heartbeat
           else
             .venv/bin/python signal_bot.py

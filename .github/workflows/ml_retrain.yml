@@ -85,7 +85,7 @@ jobs:
           fi
 
       - name: Sync incremental Parquet data lake (Binance Vision)
-        run: .venv-ml/bin/python data_lake.py --years 5
+        run: .venv-ml/bin/python data_lake.py --years 5 --concurrency 32
 
       - name: Run 5Y Purged Walk-Forward Training & Champion/Challenger Gate
         env:
