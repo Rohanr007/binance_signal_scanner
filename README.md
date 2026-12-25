@@ -1,5 +1,8 @@
 # Binance Signal Scanner v6 (Dual-Timeframe 1H + 4H, Spot-Parity Engine)
 
+> **Production hardening (review branch):** The live eligibility contract is finite, funding-aware predicted Net-R strictly greater than zero, plus any higher DEV-selected threshold. Rules-only, invalid/missing models, missing funding history, and non-positive predictions are excluded from entry alerts. PSI reference profiles use the same frozen model, reject incomplete/non-finite data, and include maximum individual-feature drift. Historical metrics below describe the previous policy; they must not be interpreted as results of this branch until an independent backtest completes.
+
+
 Public signal scanner triggered at `:00` and `:30` UTC by the `binance-signal-cron` Cloudflare Worker into GitHub Actions, with zero embedded credentials or private execution code.
 Consumes only public market-data endpoints (`data-api.binance.vision`, `data.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
 
@@ -28,7 +31,7 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 - **Weekly Telegram Scoreboard:** Reports Champion vs. Challenger metrics, per-model Holdout Scoreboard (`Lin/LGB/XGB/MLP/TCN/ENS/Rules`), **Holdout & Live Timeframe Breakdowns (`1H` / `4H` / `1H+4H` / `ALL`)**, Live Shadow Scoreboard (incl. `rule_pass` vs `rule_vetoed`), and warns clearly if ML trails the rules baseline while keeping ML ON.
 - **Rollback safety:** Retains last `5` versioned Champions under `models/vYYYYMMDD_HHMM/`, persists live drawdown rollbacks to git (`AUTO_ROLLBACK_PERSIST=1`), and never rolls back to pre-audit legacy models (`schema_version < 5`).
 
-## Verified 5-Year Uncontaminated Holdout Results (2021-12-01 → 2026-12-25)
+## Archived 5-Year Holdout Results (previous policy) (2021-12-01 → 2026-12-25)
 Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, realistic fees (`0.02%` maker limit / `0.04%` taker + `0.05%` slippage) and `8h` funding, `0.5%` risk + portfolio caps, and hostile no-same-bar-TP1 fills:
 
 | Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD | Return |
@@ -57,7 +60,7 @@ Same 30 Spot pairs, fees + slippage + `8h` funding, `0.5%` risk + portfolio caps
 | **`4h` (`8d`, live @ `0.25%`)** | **`0.033R`** | **`+0.225R`** | **`+24.0%` (`9.4%`)** | **`+0.147R`** | **`+18.2%` (`7.7%`)** | **`-0.105R`** |
 | `1d` (`21d`) | `0.028R` | `-0.435R` | `-7.5%` (`11.1%`) | `-0.159R` | `-7.0%` (`8.7%`) | `-0.239R` |
 
-## Unified Dual-Timeframe (`1H` + `4H`) Holdout (`2025-10-18 → 2026-12-24`, `431` days, `8d` embargo)
+## Archived Unified Dual-Timeframe (`1H` + `4H`) Holdout (`2025-10-18 → 2026-12-24`, `431` days, `8d` embargo)
 Exact close-timestamp causality (`ref_close_ts <= df_close_ts`), closed `1d` HTF from complete 6-bar closed `4h` UTC days, same-symbol exposure lock, maker `0.02%` limit entry, and `1h+4h` confluence merging (`21,229` candidates: `16,779` `1h` + `4,450` `4h`):
 
 | Model / Sleeve | Trades (Rate) | Win Rate | Avg R | 95% CI | PF | Sharpe | DD | Return |
@@ -89,3 +92,16 @@ Rollback tags on both repos: `pre-finalpass-20261225-1352`, `pre-phase12-2026122
 git checkout pre-finalpass-20261225-1352
 ```
 
+
+## Reproducible research (no live alerts)
+
+Use the extended public Binance Vision archive, limited by actual listing dates and data availability. Explicit backfill re-requests historical archive months even if an existing cache begins later. Spot candles and futures funding remain separately identified; missing archives are not fabricated.
+
+```bash
+python -m pip install -r requirements-ml.txt
+python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 24
+python train_ml.py --years 10 --skip-sync --dry-run --save-report research_report.json
+python -m pytest -q tests
+```
+
+The research report is not a live trading result. Do not change the Champion or risk policy until independent holdout and walk-forward evidence passes the promotion gates. The existing Cloudflare trigger dispatches the live scanner at :00 and :30 UTC; entry signals use closed 1H/4H candles only. GitHub runner start and upstream data latency are not guaranteed. No test alert or credential is required for the isolated quality workflow.
