@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import random
 import sys
@@ -428,13 +429,13 @@ def _score_all_ml_models(
     gates: dict[str, bool] = {}
     for k, v in preds.items():
         th_k = float(ml_model.model_thresholds.get(k, default_th))
-        gates[k] = bool(v >= th_k)
+        gates[k] = bool(math.isfinite(v) and math.isfinite(th_k) and (v > 0.0 if ml_model.is_regression else True) and v >= th_k)
     agree = compute_model_agreement(preds, is_regression=ml_model.is_regression, thresholds=ml_model.model_thresholds)
     if ml_model.is_regression:
-        pred_r = float(preds.get(ml_model.active_model_name, preds.get("ensemble", 0.0)))
+        pred_r = float(preds.get(ml_model.active_model_name, float("nan")))
         return {
-            "ml_prob": round(pred_r, 4), "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
-            "expected_r": round(pred_r, 3), "ml_active": True, "ml_task": "regression",
+            "ml_prob": pred_r, "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
+            "expected_r": pred_r, "ml_active": True, "ml_task": "regression",
             "model_version": ver, "model_label": label, "model_preds": preds,
             "model_gates": gates, "model_agreement": str(agree.get("label", "")),
         }
@@ -444,7 +445,7 @@ def _score_all_ml_models(
     return {
         "ml_prob": round(p_ens, 4), "ml_lr_prob": round(p_lr, 4),
         "ml_gbdt_prob": round(p_gb, 4) if p_gb is not None else None,
-        "expected_r": round(exp_r, 3), "ml_active": True, "ml_task": "classification",
+        "expected_r": float(exp_r), "ml_active": True, "ml_task": "classification",
         "model_version": ver, "model_label": label, "model_preds": preds,
         "model_gates": gates, "model_agreement": str(agree.get("label", "")),
     }
@@ -730,7 +731,7 @@ def _ml_conviction_label(s: TradeSignal) -> str:
             return "🟢 High Confidence"
         if s.expected_r >= ML_MED_EDGE_R:
             return "🟡 Medium Edge"
-        return "🔴 Low Edge"
+        return "🟡 Positive Edge" if s.expected_r > 0 else "🔴 Low Edge"
     if s.ml_prob >= ML_HIGH_CONF_PROB:
         return "🟢 High Confidence"
     if s.ml_prob >= ML_MED_EDGE_PROB:
@@ -742,11 +743,12 @@ def _ml_status_badge(s: TradeSignal) -> str:
     if not s.ml_active:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
+    edge_display = "<0.001R" if 0.0 < s.expected_r < 0.0005 else f"{clean_r:+.3f}R"
     conv = _ml_conviction_label(s)
     ver_part = f"<code>{_html_escape(s.model_version)}</code> · " if s.model_version else ""
     lbl = _html_escape(s.model_label) if s.model_label else "LGB+XGB"
     if s.ml_task == "regression":
-        return f"{ver_part}E[R] <code>{clean_r:+.3f}R</code> · {conv} ({lbl} Net-R)"
+        return f"{ver_part}E[R] <code>{_html_escape(edge_display)}</code> · {conv} ({lbl} Net-R)"
     return f"{ver_part}<code>{s.ml_prob * 100:.1f}%</code> (<code>{clean_r:+.3f}R</code>) · {conv}"
 
 
@@ -762,12 +764,16 @@ def _ml_agreement_line(s: TradeSignal) -> str:
     parts: list[str] = []
     for k in base_keys:
         v = float(s.model_preds[k])
+        if not math.isfinite(v):
+            continue
         short = MODEL_DISPLAY_NAMES.get(k, k[:3].upper())
         if s.ml_task == "regression":
             cv = 0.0 if abs(v) < 0.005 else v
             parts.append(f"{short} {cv:+.2f}")
         else:
             parts.append(f"{short} {v * 100:.0f}%")
+    if not parts:
+        return ""
     icon = "✅" if agree_lbl.startswith("Agree") else ("⚖️" if agree_lbl.startswith("Split") else "🤝")
     return f"{icon} <b>{_html_escape(agree_lbl)}</b> · <code>{' | '.join(parts)}</code>\n"
 
@@ -790,12 +796,13 @@ def format_signal_card(s: TradeSignal) -> str:
     spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
     date_str = _format_ist(s.bar_ts, s.timeframe)
     session_str = _active_session_label()
-    warn_block = ("\n⚠️ " + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
+    context_block = ("\n" + " · ".join(_html_escape(n) for n in s.notes)) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
+    elif s.funding_rate_pct is not None and math.isfinite(s.funding_rate_pct):
+        intel_section = f"💸 Fund <code>{s.funding_rate_pct:+.3f}%</code>"
     else:
-        fund_str = f"{s.funding_rate_pct:+.3f}%" if s.funding_rate_pct is not None else "N/A"
-        intel_section = f"💸 Fund <code>{fund_str}</code> (z <code>{s.funding_z:+.2f}</code>)"
+        intel_section = ""
 
     regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
@@ -811,17 +818,22 @@ def format_signal_card(s: TradeSignal) -> str:
     tf_lo = s.timeframe.lower()
     tf_badge = "4H SWING" if tf_lo == "4h" else ("1H+4H" if tf_lo == "1h+4h" else s.timeframe.upper())
     htf_lbl = "1D" if tf_lo == "4h" else "4H"
+    stop_distance = abs(s.entry - s.stop_loss)
+    def target_r(target: float) -> str:
+        if not math.isfinite(stop_distance) or stop_distance <= 0 or not math.isfinite(target):
+            return "—"
+        return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {tf_badge}</b>  [<b>{s.grade}</b> · {s.score}]\n"
         f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>\n"
         f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
         f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
         f"🎯 <b>TARGETS</b>\n"
-        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({DEFAULT_TP1_R:.1f}R | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({DEFAULT_TP2_R:.1f}R | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({DEFAULT_TP3_R:.1f}R ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
+        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({target_r(s.tp1)} | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
+        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({target_r(s.tp2)} | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
+        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({target_r(s.tp3)} ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{ml_line}"
         f"{agree_line}"
@@ -830,7 +842,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
-        f"{warn_block}"
+        f"{context_block}"
         f"{plan_block}\n"
         f"⏳ Valid {valid_str} · No chase &gt;{skip_pct:.1f}%\n"
         f"📅 {date_str} · {session_str}"
@@ -992,7 +1004,7 @@ def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
 
 
 def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, float]:
-    """Return (utc_day_realized_r, current_drawdown_pct_at_0.5pct_risk)."""
+    """Return realized UTC-day R and equity drawdown using recorded risk and exit order."""
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         return 0.0, 0.0
@@ -1000,10 +1012,10 @@ def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, fl
     daily_r = 0.0
     eq = 1.0
     peak = 1.0
-    risk_frac = PORTFOLIO_RISK_CFG.risk_per_trade_pct
-    for rec in ledger:
-        if not isinstance(rec, dict):
-            continue
+    resolved = sorted((rec for rec in ledger if isinstance(rec, dict)), key=lambda rec: float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0))
+    for rec in resolved:
+        default_risk = PORTFOLIO_RISK_CFG.risk_per_trade_4h_pct if rec.get("tf") == "4h" else PORTFOLIO_RISK_CFG.risk_per_trade_pct
+        risk_frac = float(rec.get("risk_pct", default_risk * 100.0)) / 100.0
         if rec.get("status", "OPEN") in ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"):
             r_val = float(rec.get("r", 0.0) or 0.0)
             eq = max(0.01, eq * (1.0 + r_val * risk_frac))
@@ -1237,11 +1249,12 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "setup": sig.setup_type,
         "grade": sig.grade,
         "score": sig.score,
-        "ml_prob": round(sig.ml_prob, 4),
+        "ml_prob": float(sig.ml_prob) if math.isfinite(sig.ml_prob) else None,
+        "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
         "model_version": sig.model_version,
         "active_model": sig.model_label,
-        "model_preds": {k: round(float(v), 4) for k, v in (sig.model_preds or {}).items()},
+        "model_preds": {k: float(v) for k, v in (sig.model_preds or {}).items() if math.isfinite(float(v))},
         "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
         "rule_vetoed": bool(sig.rule_vetoed),
         "bar_ts": sig.bar_ts,
@@ -1353,7 +1366,14 @@ def _passes_stage2_quality_gate(
     atr_cap = HIGH_VOL_ATR_PCT_CAP.get(sig.timeframe, 2.0) * 1.4
     if sig.atr_pct > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
-    if sig.ml_active and sig.ml_prob < min_ml_prob:
+    # Fail closed: only a finite, positive, funding-aware Net-R can issue a live alert.
+    if not sig.ml_active or sig.ml_task != "regression":
+        return False, "ml_unavailable_or_not_net_r"
+    if not all(math.isfinite(float(v)) for v in (sig.ml_prob, sig.expected_r, min_ml_prob)):
+        return False, "invalid_ml_edge"
+    if sig.ml_prob <= 0.0 or sig.expected_r <= 0.0:
+        return False, "non_positive_edge"
+    if sig.ml_prob < max(0.0, min_ml_prob):
         if sig.ml_task == "regression":
             return False, f"ML E[R] {sig.ml_prob:+.3f}R < gate {min_ml_prob:+.3f}R"
         return False, f"ML {sig.ml_prob * 100.0:.1f}% < threshold {min_ml_prob * 100.0:.1f}%"
@@ -1522,6 +1542,8 @@ def scan_market_once(
         champ_eval_th = float(
             (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
         ) if ml_enabled else 0.0
+        if ml_enabled and ml_model.is_regression and math.isfinite(champ_eval_th):
+            champ_eval_th = max(0.0, champ_eval_th)
 
         t_comp = time.monotonic()
         active_map, _active_risk, _total_open = _get_live_position_map(state)
@@ -1706,6 +1728,15 @@ def scan_market_once(
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
+        if fr_dec is None or fz_val is None or not all(math.isfinite(float(v)) for v in (fr_dec, fz_val)):
+            sig.ml_active = False
+            sig.ml_prob = float("nan")
+            sig.expected_r = float("nan")
+            sig.model_preds = {}
+            sig.model_gates = {}
+            if _record_shadow_entry(state, sig, wall_start, "missing_funding_features"):
+                state_changed = True
+            continue
         if fr_dec is not None:
             sig.funding_rate_pct = round(fr_dec * 100.0, 4)
             sig.funding_z = float(fz_val or 0.0)
@@ -2006,7 +2037,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heartbeat", action="store_true", help="Send short status ping if 0 setups found")
     parser.add_argument("--no-telegram", action="store_true", help="Print signals without calling Telegram API")
     parser.add_argument("--allow-stale-bar", action="store_true", help="Allow scanning older closed 1h bar (dry-run only)")
-    parser.add_argument("--send-test-alert", action="store_true", help="Send [SYSTEM VERIFICATION TEST] card without touching state")
+    parser.add_argument("--send-test-alert", action="store_true", help="Print a local-only synthetic verification card; never send to Telegram")
     parser.add_argument("--state-file", type=Path, default=STATE_FILE)
     return parser.parse_args()
 
@@ -2018,14 +2049,12 @@ def main() -> None:
     chat_id = os.getenv("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID).strip()
     try:
         if args.send_test_alert:
-            card, markup = build_verification_test_card()
+            card, _ = build_verification_test_card()
             print("\n" + card + "\n")
-            if not args.no_telegram:
-                ok = send_telegram_alert(token, chat_id, card, reply_markup=markup)
-                if not ok:
-                    raise RuntimeError("Telegram test alert delivery failed")
-                logger.info("Sent [SYSTEM VERIFICATION TEST] Telegram card successfully.")
+            logger.info("Synthetic verification card is local-only; no Telegram delivery.")
             return
+        if args.allow_stale_bar and not args.no_telegram:
+            raise ValueError("--allow-stale-bar requires --no-telegram")
         scan_market_once(
             symbols=args.symbols,
             timeframes=args.timeframes,

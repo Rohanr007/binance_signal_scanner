@@ -101,7 +101,7 @@ from signal_core import (
 logger = logging.getLogger("binance_futures_bot.train_ml")
 SCHEMA_VERSION: int = 6
 TIMEFRAMES: list[str] = ["1h", "4h"]
-LOOKBACK_YEARS: int = 5
+LOOKBACK_YEARS: int = 10
 MAX_PARAM_REL_SHIFT: float = 0.20
 DEFAULT_CANDIDATE_BLENDS: dict[str, dict[str, float]] = {
     "linear": {"linear": 1.0},
@@ -418,7 +418,9 @@ def build_dataset_for_pair(
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
         )
-        i = exit_idx + 1
+        # Candidate discovery must not depend on the hypothetical exit of an earlier setup.
+        # Portfolio simulation applies actual exposure locks after model selection.
+        i += 1
 
     return records
 
@@ -477,7 +479,7 @@ def run_portfolio_simulation(
 
     # Filter first so a rejected 1h signal doesn't swallow a passing 4h signal (or vice versa)
     if scores is not None:
-        elig_idx = [idx for idx in range(len(records)) if float(scores[idx]) >= threshold]
+        elig_idx = [idx for idx in range(len(records)) if np.isfinite(scores[idx]) and float(scores[idx]) > 0.0 and float(scores[idx]) >= max(0.0, threshold)]
         elig_recs = [records[idx] for idx in elig_idx]
         elig_scores: np.ndarray | None = np.asarray([float(scores[idx]) for idx in elig_idx], dtype=np.float64)
     else:
@@ -565,8 +567,11 @@ def run_portfolio_simulation(
     ys = np.array([t["y"] for t in taken], dtype=np.float64)
     rs = np.array([t["r"] for t in taken], dtype=np.float64)
     ets = np.array([t["entry_ts"] for t in taken], dtype=np.int64)
-    ps = np.full(len(taken), max(threshold, 0.5), dtype=np.float64)
-    metrics = compute_oos_metrics(ys, ps, rs, ets, threshold=threshold, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0)
+    # Selection is already complete: do not run a probability filter on Net-R again.
+    ps = np.full(len(taken), 0.5, dtype=np.float64)
+    metrics = compute_oos_metrics(ys, ps, rs, ets, threshold=0.5, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0)
+    metrics["threshold"] = float(threshold)
+    metrics["log_loss"] = None  # regression, not probability classification
     metrics["portfolio_max_dd_pct"] = round(max_dd_pct, 2)
     metrics["portfolio_return_pct"] = round((equity - 1.0) * 100.0, 2)
     metrics["ci95"] = compute_mean_r_ci95(rs)
@@ -971,12 +976,12 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         f"<code>{active_ver}</code> · Active <b>{active_model}</b> · {html.escape(families)} · "
         f"Half-life <code>{float(manifest.get('half_life_days', DEFAULT_HALF_LIFE_DAYS)):.0f}d</code>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🗄️ <b>5Y Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
+        f"🗄️ <b>Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
         f"   Funding <code>{n_fr:,}</code> · Gaps <code>{n_gaps}</code> · <code>{d_min}→{d_max}</code>\n\n"
         f"<pre>{html.escape(table)}</pre>\n"
         f"{rules_line}{ho_block}{tf_block}{sh_block}"
-        f"📉 PSI pred <code>{float(psi.get('pred_psi', 0.0)):.3f}</code> · "
-        f"feat <code>{float(psi.get('mean_feature_psi', 0.0)):.3f}</code> · "
+        f"📉 PSI pred <code>{(format(psi['pred_psi'], '.3f') if psi.get('pred_psi') is not None else 'N/A')}</code> · "
+        f"feat <code>{(format(psi['mean_feature_psi'], '.3f') if psi.get('mean_feature_psi') is not None else 'N/A')}</code> · "
         f"WF+ <code>{float(manifest.get('wf_positive_frac', 0.0)) * 100:.0f}%</code>\n"
         f"{shadow_gate_line}{shadow_ref_line}{clamp_line}{reason_block}{rb_block}"
         f"🧭 <b>Macro:</b> {regime_str}\n"
@@ -1287,8 +1292,8 @@ def train_and_validate(
     cand_cv_summary: dict[str, dict[str, float]] = {}
     for cname, bw in DEFAULT_CANDIDATE_BLENDS.items():
         p_c = sum(w * cv_preds[k] for k, w in bw.items())
-        q50 = float(np.quantile(p_c, 0.50))
-        sel = p_c >= q50
+        q50 = max(0.0, float(np.quantile(p_c, 0.50)))
+        sel = np.isfinite(p_c) & (p_c > 0.0) & (p_c >= q50)
         cv_avg = float(np.mean(r_cv[sel])) if sel.sum() >= 10 else -999.0
         cv_rmse = float(np.sqrt(np.mean((r_cv - p_c) ** 2)))
         cand_cv_summary[cname] = {"q50": q50, "cv_avg_r": round(cv_avg, 4), "cv_rmse": round(cv_rmse, 4)}
@@ -1300,8 +1305,8 @@ def train_and_validate(
     chosen_weights = dict(DEFAULT_CANDIDATE_BLENDS[best_cand_name])
     active_model_name = best_cand_name if best_cand_name in BASE_MODEL_ORDER else "ensemble"
     p_cv_win = sum(w * cv_preds[k] for k, w in chosen_weights.items())
-    eval_th = round(float(np.quantile(p_cv_win, 0.50)), 5)
-    model_thresholds = {k: round(float(np.quantile(cv_preds[k], 0.50)), 5) for k in BASE_MODEL_ORDER}
+    eval_th = max(0.0, round(float(np.quantile(p_cv_win, 0.50)), 5))
+    model_thresholds = {k: max(0.0, round(float(np.quantile(cv_preds[k], 0.50)), 5)) for k in BASE_MODEL_ORDER}
     model_thresholds["ensemble"] = eval_th
     clamped_params["eval_threshold"] = eval_th
     clamped_params["active_model"] = active_model_name
@@ -1310,12 +1315,9 @@ def train_and_validate(
     fold_pos_flags = []
     for f_id in range(len(cv_folds)):
         fm = fid_cv == f_id
-        sel = fm & (p_cv_win >= eval_th)
-        if sel.sum() >= 5:
-            fold_pos_flags.append(float(np.mean(r_cv[sel])) > 0.0)
-        elif fm.sum() > 0:
-            q60 = float(np.quantile(p_cv_win[fm], 0.60))
-            fold_pos_flags.append(float(np.mean(r_cv[fm & (p_cv_win >= q60)])) > 0.0)
+        sel = fm & np.isfinite(p_cv_win) & (p_cv_win > 0.0) & (p_cv_win >= eval_th)
+        if fm.sum() > 0:
+            fold_pos_flags.append(bool(sel.sum() >= 5 and float(np.mean(r_cv[sel])) > 0.0))
     wf_pos_frac = float(np.mean(fold_pos_flags)) if fold_pos_flags else 0.0
     cv_win_rmse = float(np.sqrt(np.mean((r_cv - p_cv_win) ** 2)))
 
@@ -1369,11 +1371,8 @@ def train_and_validate(
     model_holdout_board["rules_only"] = rules_oos
 
     p_dev_ch = oos_challenger.predict_expected_r_batch(X_dev, S=S_dev)
-    ref_profile = (
-        champ_eval_model.metadata.get("reference_profile")
-        if champ_eval_model is not None and champ_eval_model.metadata.get("reference_profile")
-        else build_reference_profile(X_dev, p_dev_ch)
-    )
+    # Compare distributions generated by the same frozen candidate weights.
+    ref_profile = build_reference_profile(X_dev, p_dev_ch)
     psi_stats = compute_psi_against_profile(ref_profile, X_te, p_te_ch)
 
     champion_oos: dict[str, Any] | None = None
@@ -1478,7 +1477,7 @@ def train_and_validate(
     }
 
     logger.info(
-        "5Y Spot Multi-Model (%s winner=%s) | DEV=%d HO=%d | "
+        "Spot Multi-Model (%s winner=%s) | DEV=%d HO=%d | "
         "Rules: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% | "
         "Chall: N=%d AvgR=%+.3fR PF=%.2f DD=%.1f%% Sh=%.2f | ML_beats_rules=%s | shadow=%s | %s",
         ",".join(model_families), best_cand_name, len(X_dev), len(X_te),
@@ -1559,7 +1558,7 @@ def train_and_validate(
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="5-year Binance Spot walk-forward ML training pipeline")
+    p = argparse.ArgumentParser(description="Extended-history Binance Spot walk-forward ML training pipeline")
     p.add_argument("--years", type=int, default=LOOKBACK_YEARS)
     p.add_argument("--lake-dir", type=Path, default=DEFAULT_LAKE_DIR)
     p.add_argument("--symbols", nargs="+", default=None)

@@ -1066,114 +1066,96 @@ def compute_model_agreement(
     }
 
 
-def compute_psi(
-    expected: np.ndarray,
-    actual: np.ndarray,
-    bins: int = 10,
-    edges: np.ndarray | None = None,
-) -> float:
-    """Compute Population Stability Index (PSI) between reference and current arrays."""
-    exp = np.asarray(expected, dtype=np.float64)
-    act = np.asarray(actual, dtype=np.float64)
-    exp = exp[np.isfinite(exp)]
-    act = act[np.isfinite(act)]
-    if len(exp) < 20 or len(act) < 20:
-        return 0.0
+def _psi_histogram(values: np.ndarray, inner: np.ndarray) -> np.ndarray:
+    counts, _ = np.histogram(values, bins=np.r_[-np.inf, inner, np.inf])
+    p = np.maximum(counts / counts.sum(), 1e-4)
+    return p / p.sum()
+
+
+def _psi_sample(values: np.ndarray) -> np.ndarray | None:
+    arr = np.asarray(values, dtype=np.float64)
+    return arr if arr.ndim == 1 and len(arr) >= 20 and np.isfinite(arr).all() else None
+
+
+def _psi_edges(values: np.ndarray, bins: int) -> np.ndarray:
+    # Keep endpoints as cuts, so movement away from a constant or tied
+    # reference has a separate bucket. Never round edges before inference.
+    q = np.unique(np.quantile(values, np.linspace(0., 1., bins + 1)))
+    upper = np.nextafter(q[-1], np.inf)
+    return np.unique(np.r_[q, upper]) if np.isfinite(upper) else q
+
+
+def _psi_divergence(exp: np.ndarray, act: np.ndarray) -> float:
+    return float(np.sum((act - exp) * np.log(act / exp)))
+
+
+def compute_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10,
+                edges: np.ndarray | None = None) -> float:
+    """Return NaN for unavailable/invalid drift, never a false zero."""
+    exp, act = _psi_sample(expected), _psi_sample(actual)
+    if exp is None or act is None or bins < 2:
+        return float("nan")
     if edges is None:
-        qs = np.linspace(0.0, 1.0, bins + 1)
-        edges = np.unique(np.quantile(exp, qs))
-        if len(edges) < 3:
-            return 0.0
-        edges[0] = -np.inf
-        edges[-1] = np.inf
-    exp_counts, _ = np.histogram(exp, bins=edges)
-    act_counts, _ = np.histogram(act, bins=edges)
-    exp_pct = np.maximum(exp_counts / max(exp_counts.sum(), 1), 1e-4)
-    act_pct = np.maximum(act_counts / max(act_counts.sum(), 1), 1e-4)
-    exp_pct = exp_pct / exp_pct.sum()
-    act_pct = act_pct / act_pct.sum()
-    return float(np.sum((act_pct - exp_pct) * np.log(act_pct / exp_pct)))
+        inner = _psi_edges(exp, bins)
+    else:
+        full = np.asarray(edges, dtype=np.float64)
+        if full.ndim != 1 or len(full) < 3 or not np.isneginf(full[0]) or not np.isposinf(full[-1]):
+            return float("nan")
+        inner = full[1:-1]
+    if not len(inner) or not np.isfinite(inner).all() or not np.all(np.diff(inner) > 0):
+        return float("nan")
+    return _psi_divergence(_psi_histogram(exp, inner), _psi_histogram(act, inner))
 
 
 def build_reference_profile(X: np.ndarray, probs: np.ndarray, bins: int = 10) -> dict[str, Any]:
-    """Store compact quantile edges & histograms so drift (PSI) runs without raw training rows."""
-    qs = np.linspace(0.0, 1.0, bins + 1)
-    feat_edges: dict[str, list[float]] = {}
-    feat_pcts: dict[str, list[float]] = {}
+    """Versioned, full-coverage reference from one model and development data."""
+    X = np.asarray(X, dtype=np.float64)
+    pred = _psi_sample(probs)
+    if X.ndim != 2 or X.shape[1] != len(FEATURE_NAMES) or pred is None or len(pred) != len(X):
+        return {}
+    feat_edges, feat_pcts = {}, {}
     for idx, name in enumerate(FEATURE_NAMES):
-        col = X[:, idx]
-        col = col[np.isfinite(col)]
-        if len(col) < 20:
-            continue
-        edges = np.unique(np.quantile(col, qs))
-        if len(edges) < 3:
-            continue
-        inner = [round(float(v), 6) for v in edges[1:-1]]
-        full_edges = np.array([-np.inf, *inner, np.inf], dtype=np.float64)
-        counts, _ = np.histogram(col, bins=full_edges)
-        pcts = np.maximum(counts / max(counts.sum(), 1), 1e-4)
-        pcts = pcts / pcts.sum()
-        feat_edges[name] = inner
-        feat_pcts[name] = [round(float(v), 6) for v in pcts]
-
-    p_clean = probs[np.isfinite(probs)]
-    pred_edges = np.unique(np.quantile(p_clean, qs)) if len(p_clean) >= 20 else np.array([])
-    pred_inner: list[float] = []
-    pred_pcts: list[float] = []
-    if len(pred_edges) >= 3:
-        pred_inner = [round(float(v), 6) for v in pred_edges[1:-1]]
-        full_pe = np.array([-np.inf, *pred_inner, np.inf], dtype=np.float64)
-        pc, _ = np.histogram(p_clean, bins=full_pe)
-        pp = np.maximum(pc / max(pc.sum(), 1), 1e-4)
-        pp = pp / pp.sum()
-        pred_pcts = [round(float(v), 6) for v in pp]
-
-    return {
-        "feature_edges": feat_edges,
-        "feature_pcts": feat_pcts,
-        "pred_edges": pred_inner,
-        "pred_pcts": pred_pcts,
-    }
+        col = _psi_sample(X[:, idx])
+        if col is None:
+            return {}
+        inner = _psi_edges(col, bins)
+        feat_edges[name] = inner.tolist()
+        feat_pcts[name] = _psi_histogram(col, inner).tolist()
+    inner = _psi_edges(pred, bins)
+    return {"schema_version": 2, "feature_edges": feat_edges, "feature_pcts": feat_pcts,
+            "pred_edges": inner.tolist(), "pred_pcts": _psi_histogram(pred, inner).tolist()}
 
 
-def compute_psi_against_profile(
-    ref_profile: dict[str, Any] | None,
-    X_cur: np.ndarray,
-    probs_cur: np.ndarray,
-) -> dict[str, float]:
-    """Compute mean/max feature PSI and prediction PSI vs a saved reference profile."""
-    if not ref_profile:
-        return {"pred_psi": 0.0, "mean_feature_psi": 0.0, "max_feature_psi": 0.0}
-
-    def _hist_psi(inner_edges: list[float], ref_pcts: list[float], vals: np.ndarray) -> float:
-        clean = vals[np.isfinite(vals)]
-        if len(clean) < 20 or not inner_edges or len(ref_pcts) != len(inner_edges) + 1:
-            return 0.0
-        full = np.array([-np.inf, *inner_edges, np.inf], dtype=np.float64)
-        counts, _ = np.histogram(clean, bins=full)
-        act = np.maximum(counts / max(counts.sum(), 1), 1e-4)
-        act = act / act.sum()
-        exp = np.maximum(np.asarray(ref_pcts, dtype=np.float64), 1e-4)
-        exp = exp / exp.sum()
-        return float(np.sum((act - exp) * np.log(act / exp)))
-
-    f_edges = ref_profile.get("feature_edges") or {}
-    f_pcts = ref_profile.get("feature_pcts") or {}
-    f_psis: list[float] = []
-    for idx, name in enumerate(FEATURE_NAMES):
-        if name in f_edges and name in f_pcts:
-            f_psis.append(_hist_psi(f_edges[name], f_pcts[name], X_cur[:, idx]))
-
-    pred_psi = _hist_psi(
-        ref_profile.get("pred_edges") or [],
-        ref_profile.get("pred_pcts") or [],
-        probs_cur,
-    )
-    return {
-        "pred_psi": round(pred_psi, 4),
-        "mean_feature_psi": round(float(np.mean(f_psis)) if f_psis else 0.0, 4),
-        "max_feature_psi": round(float(np.max(f_psis)) if f_psis else 0.0, 4),
-    }
+def compute_psi_against_profile(ref_profile: dict[str, Any] | None,
+                                X_cur: np.ndarray, probs_cur: np.ndarray) -> dict[str, Any]:
+    """Return JSON-safe null metrics when coverage, samples or profile are invalid."""
+    invalid = {"pred_psi": None, "mean_feature_psi": None, "max_feature_psi": None,
+               "valid": False, "feature_psi": {}}
+    X_cur = np.asarray(X_cur, dtype=np.float64)
+    pred = _psi_sample(probs_cur)
+    if (not isinstance(ref_profile, dict) or ref_profile.get("schema_version") != 2
+            or X_cur.ndim != 2 or X_cur.shape[1] != len(FEATURE_NAMES)
+            or pred is None or len(pred) != len(X_cur)):
+        return invalid
+    def hist_psi(edges, pcts, vals):
+        clean = _psi_sample(vals)
+        inner = np.asarray(edges, dtype=np.float64)
+        exp = np.asarray(pcts, dtype=np.float64)
+        if (clean is None or inner.ndim != 1 or not len(inner) or not np.isfinite(inner).all()
+                or not np.all(np.diff(inner) > 0) or exp.shape != (len(inner) + 1,)
+                or not np.isfinite(exp).all() or np.any(exp <= 0)
+                or not np.isclose(exp.sum(), 1.0, atol=1e-5)):
+            raise ValueError("invalid PSI histogram")
+        return _psi_divergence(exp / exp.sum(), _psi_histogram(clean, inner))
+    try:
+        fe, fp = ref_profile["feature_edges"], ref_profile["feature_pcts"]
+        values = {name: hist_psi(fe[name], fp[name], X_cur[:, idx])
+                  for idx, name in enumerate(FEATURE_NAMES)}
+        p = hist_psi(ref_profile["pred_edges"], ref_profile["pred_pcts"], pred)
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return invalid
+    return {"pred_psi": p, "mean_feature_psi": float(np.mean(list(values.values()))),
+            "max_feature_psi": max(values.values()), "valid": True, "feature_psi": values}
 
 
 class MLMetaRanker:
@@ -1232,7 +1214,8 @@ class MLMetaRanker:
         ew: dict[str, float] = {}
         if ensemble_weights:
             for k, v in ensemble_weights.items():
-                if k in available and float(v) > 0.0:
+                # Keep required components even if an artifact is incomplete; inference fails closed.
+                if float(v) > 0.0:
                     ew[k] = float(v)
         elif self.is_regression:
             if self.gbdt is not None and self.gbdt_weight > 0.0:
@@ -1424,11 +1407,11 @@ class MLMetaRanker:
                     if k in preds and w > 0.0:
                         num += w * preds[k]
                         den += w
-                if den > 0.0:
+                required = {k for k, w in self.ensemble_weights.items() if w > 0.0}
+                if den > 0.0 and required.issubset(preds) and all(np.isfinite(preds[k]) for k in required):
                     preds["ensemble"] = float(num / den)
-            if "ensemble" not in preds and preds:
-                preds["ensemble"] = float(np.mean(list(preds.values())))
-            return {k: round(v, 5) for k, v in preds.items()}
+            # Never substitute shadow models for a missing calling component.
+            return {k: float(v) for k, v in preds.items()}
 
         p_ens, p_lr, _ = self.predict_components(x_arr)
         preds["linear"] = round(p_lr, 5)
@@ -1463,31 +1446,24 @@ class MLMetaRanker:
                 if k in out and w > 0.0:
                     num = num + w * out[k]
                     den += w
-            if den > 0.0:
+            required = {k for k, w in self.ensemble_weights.items() if w > 0.0}
+            if den > 0.0 and required.issubset(out):
                 out["ensemble"] = num / den
         return out
 
     def predict_expected_r(self, x: np.ndarray, seq: np.ndarray | None = None) -> float:
         """Predict Net-R expectancy using the active Champion model or weighted ensemble."""
-        if not self.loaded:
-            return 0.0
+        if not self.loaded or not self.is_regression:
+            return float("nan")
         preds = self.predict_all_models(x, seq=seq)
-        if self.active_model_name in preds:
-            return float(preds[self.active_model_name])
-        if "ensemble" in preds:
-            return float(preds["ensemble"])
-        xn = (np.asarray(x, dtype=np.float64) - self.mean) / self.std
-        return float(xn @ self.weights + self.bias)
+        return float(preds.get(self.active_model_name, float("nan")))
 
     def predict_expected_r_batch(self, X: np.ndarray, S: np.ndarray | None = None) -> np.ndarray:
         X_arr = np.asarray(X, dtype=np.float64)
         out = self.predict_all_models_batch(X_arr, S=S)
         if self.active_model_name in out:
             return out[self.active_model_name]
-        if "ensemble" in out:
-            return out["ensemble"]
-        Xn = (X_arr - self.mean) / self.std
-        return Xn @ self.weights + self.bias
+        return np.full(X_arr.shape[0], np.nan, dtype=np.float64)
 
     def expected_value_r(self, p_win: float, tp1_r: float = 1.5, tp2_r: float = 2.5, fee_r: float = 0.12) -> float:
         """Conservative E[R]: assumes 50% closed at TP1 and runner hits TP2 half the time (else BE)."""

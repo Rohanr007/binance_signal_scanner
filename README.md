@@ -1,5 +1,24 @@
 # Binance Signal Scanner v6 (Dual-Timeframe 1H + 4H, Spot-Parity Engine)
 
+> **Production hardening:** The live eligibility contract is finite, funding-aware predicted Net-R strictly greater than zero, plus any higher DEV-selected threshold. Rules-only, invalid/missing models, missing funding history, and non-positive predictions are excluded from entry alerts. PSI reference profiles use the same frozen model, reject incomplete/non-finite data, and include maximum individual-feature drift. Archived metrics describe previous policies; the extended-history evaluation below is a separate experiment.
+
+## Latest extended-history evaluation — 2026-12-25
+
+Data: 30/30 pairs, 2,205,620 spot candles, 193,653 funding records, 1,449 reported gaps; archive range 2017-08-17 to 2026-12-25 (individual listings differ). [Reproducible run](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/51825497233).
+
+| Holdout metric | Retained Champion | Challenger |
+|---|---:|---:|
+| Trades | 1,021 | 926 |
+| Win rate | 46.9% | 46.8% |
+| Profit factor | 1.19 | 1.20 |
+| Mean Net-R | +0.104 | +0.107 |
+| Sharpe | 1.75 | 1.68 |
+| Portfolio max DD | 11.9% | 12.14% |
+
+Challenger rejected: drawdown above 12%, max feature PSI 0.827 above 0.50, and inadequate improvement. TCN's holdout score is exploratory, not a promotion criterion. Limit-fill selection, spot/perpetual parity, missing historical funding, exact shadow identity and live drift coverage still require separate validation. No new weights promoted. The scan schedule is not a persistent WebSocket connection.
+
+
+
 Public signal scanner triggered at `:00` and `:30` UTC by the `binance-signal-cron` Cloudflare Worker into GitHub Actions, with zero embedded credentials or private execution code.
 Consumes only public market-data endpoints (`data-api.binance.vision`, `data.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
 
@@ -7,8 +26,8 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 - **Dual-Timeframe (`1H` + `4H SWING` + `1H+4H`):** Runs both `1h` (`4h` HTF/BTC bias) and standalone `4h` (`1d` HTF/BTC bias resampled strictly from complete 6-bar closed `4h` UTC days — **zero extra REST calls**, `cov=60/60`, `w=122/2400`).
   - Aligned same-symbol `1h` + `4h` setups merge into a single **`1H+4H`** confluence card (`1h` execution plan, single `0.50%` risk slot).
   - Conflicting directions suppress the lower-conviction timeframe (logged in `__shadow_ledger__` as `tf_conflict`).
-- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, `gate=-0.05222R`); all other models run in shadow inside `__shadow_ledger__`.
-- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🔴 Low Edge`), and live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`). No static validation-phase line is displayed.
+- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, legacy artifact threshold `-0.05222R`, overridden by strict `>0R` live policy); all other models run in shadow inside `__shadow_ledger__`.
+- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🟡 Positive Edge`), and live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`). No static validation-phase line is displayed.
 - **Entry & Exit Plan (`signal_core.py`):**
   - Resting **`-0.50 ATR` limit entry** (`1h` fill window on `1H`/`1H+4H`, `4h` fill window on `4H SWING`; canceled as `UNFILLED` at `0.0R` if missed)
   - Shared stop (`1.8x ATR` / structural) and target plan: `50%` @ `TP1 (1.5R)` (SL moves to breakeven on the **next** bar only), `50%` @ `TP2 (2.5R)`, `TP3 (3.5R ref)`, market-close expiry net of fees, slippage, and accrued `8h` funding (`48h` on `1H`/`1H+4H`, `192h [8d]` on `4H SWING`)
@@ -28,7 +47,7 @@ Consumes only public market-data endpoints (`data-api.binance.vision`, `data.bin
 - **Weekly Telegram Scoreboard:** Reports Champion vs. Challenger metrics, per-model Holdout Scoreboard (`Lin/LGB/XGB/MLP/TCN/ENS/Rules`), **Holdout & Live Timeframe Breakdowns (`1H` / `4H` / `1H+4H` / `ALL`)**, Live Shadow Scoreboard (incl. `rule_pass` vs `rule_vetoed`), and warns clearly if ML trails the rules baseline while keeping ML ON.
 - **Rollback safety:** Retains last `5` versioned Champions under `models/vYYYYMMDD_HHMM/`, persists live drawdown rollbacks to git (`AUTO_ROLLBACK_PERSIST=1`), and never rolls back to pre-audit legacy models (`schema_version < 5`).
 
-## Verified 5-Year Uncontaminated Holdout Results (2021-12-01 → 2026-12-25)
+## Archived 5-Year Holdout Results (previous policy) (2021-12-01 → 2026-12-25)
 Evaluated across `30` pairs, `1,570,219` Spot bars, `160,393` funding rows, realistic fees (`0.02%` maker limit / `0.04%` taker + `0.05%` slippage) and `8h` funding, `0.5%` risk + portfolio caps, and hostile no-same-bar-TP1 fills:
 
 | Variant | Trades | Win Rate | Avg R | 95% CI | PF | Sharpe | Portfolio DD | Return |
@@ -57,7 +76,7 @@ Same 30 Spot pairs, fees + slippage + `8h` funding, `0.5%` risk + portfolio caps
 | **`4h` (`8d`, live @ `0.25%`)** | **`0.033R`** | **`+0.225R`** | **`+24.0%` (`9.4%`)** | **`+0.147R`** | **`+18.2%` (`7.7%`)** | **`-0.105R`** |
 | `1d` (`21d`) | `0.028R` | `-0.435R` | `-7.5%` (`11.1%`) | `-0.159R` | `-7.0%` (`8.7%`) | `-0.239R` |
 
-## Unified Dual-Timeframe (`1H` + `4H`) Holdout (`2025-10-18 → 2026-12-24`, `431` days, `8d` embargo)
+## Archived Unified Dual-Timeframe (`1H` + `4H`) Holdout (`2025-10-18 → 2026-12-24`, `431` days, `8d` embargo)
 Exact close-timestamp causality (`ref_close_ts <= df_close_ts`), closed `1d` HTF from complete 6-bar closed `4h` UTC days, same-symbol exposure lock, maker `0.02%` limit entry, and `1h+4h` confluence merging (`21,229` candidates: `16,779` `1h` + `4,450` `4h`):
 
 | Model / Sleeve | Trades (Rate) | Win Rate | Avg R | 95% CI | PF | Sharpe | DD | Return |
@@ -89,3 +108,16 @@ Rollback tags on both repos: `pre-finalpass-20261225-1352`, `pre-phase12-2026122
 git checkout pre-finalpass-20261225-1352
 ```
 
+
+## Reproducible research (no live alerts)
+
+Use the extended public Binance Vision archive, limited by actual listing dates and data availability. Explicit backfill re-requests historical archive months even if an existing cache begins later. Spot candles and futures funding remain separately identified; missing archives are not fabricated.
+
+```bash
+python -m pip install -r requirements-ml.txt
+python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 24
+python train_ml.py --years 10 --skip-sync --dry-run --save-report research_report.json
+python -m pytest -q tests
+```
+
+The research report is not a live trading result. Do not change the Champion or risk policy until independent holdout and walk-forward evidence passes the promotion gates. The existing Cloudflare trigger dispatches the live scanner at :00 and :30 UTC; entry signals use closed 1H/4H candles only. GitHub runner start and upstream data latency are not guaranteed. No test alert or credential is required for the isolated quality workflow.
