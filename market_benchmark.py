@@ -7,6 +7,7 @@ predeclared; no selection on holdout results.
 import math
 import numpy as np
 import pandas as pd
+from entry_policy import MIN_ENTRY_R
 
 from market_signals import FEATURES, fit
 
@@ -16,7 +17,7 @@ BOOTSTRAP_SEED = 20261226
 
 def positive_portfolio(rows, require_both=False):
     """Filter before portfolio selection, not after selection of another policy."""
-    candidates=rows[np.isfinite(rows.edge)&(rows.edge>0)].copy()
+    candidates=rows[np.isfinite(rows.edge)&(rows.edge >= MIN_ENTRY_R)].copy()
     if require_both:
         identity=["market","symbol","decision","side"]
         count=candidates.groupby(identity)["tf"].transform("nunique")

@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import math
+from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
 import os
 import random
 import sys
@@ -427,7 +428,8 @@ def _score_all_ml_models(
     meta = ml_model.metadata or {}
     ver = str(meta.get("model_version") or "untrained")
     label = ml_model.active_components_label()
-    default_th = float(meta.get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB))
+    raw_gate = meta.get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
+    default_th = float(raw_gate) if finite_real(raw_gate) else math.nan
     gates: dict[str, bool] = {}
     for k, v in preds.items():
         th_k = float(ml_model.model_thresholds.get(k, default_th))
@@ -722,7 +724,7 @@ def _format_validity(mins: int) -> str:
 # Dynamic conviction thresholds aligned with live Net-R DEV-CV deciles
 # (p60≈0.00R, p70≈+0.024R, p80≈+0.053R) and classification probability bands.
 ML_HIGH_CONF_R: float = 0.05
-ML_MED_EDGE_R: float = 0.01
+ML_MED_EDGE_R: float = MIN_ENTRY_R
 ML_HIGH_CONF_PROB: float = 0.58
 ML_MED_EDGE_PROB: float = 0.50
 
@@ -1375,18 +1377,14 @@ def _passes_stage2_quality_gate(
     atr_cap = HIGH_VOL_ATR_PCT_CAP.get(sig.timeframe, 2.0) * 1.4
     if sig.atr_pct > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
-    # Fail closed: only a finite, positive, funding-aware Net-R can issue a live alert.
+    veto = _entry_veto(sig, min_ml_prob)
+    return not veto, veto
+
+
+def _entry_veto(sig: TradeSignal, threshold: float) -> str:
     if not sig.ml_active or sig.ml_task != "regression":
-        return False, "ml_unavailable_or_not_net_r"
-    if not all(math.isfinite(float(v)) for v in (sig.ml_prob, sig.expected_r, min_ml_prob)):
-        return False, "invalid_ml_edge"
-    if sig.ml_prob <= 0.0 or sig.expected_r <= 0.0:
-        return False, "non_positive_edge"
-    if sig.ml_prob < max(0.0, min_ml_prob):
-        if sig.ml_task == "regression":
-            return False, f"ML E[R] {sig.ml_prob:+.3f}R < gate {min_ml_prob:+.3f}R"
-        return False, f"ML {sig.ml_prob * 100.0:.1f}% < threshold {min_ml_prob * 100.0:.1f}%"
-    return True, ""
+        return "ml_unavailable_or_not_net_r"
+    return entry_veto(sig.ml_prob, sig.expected_r, threshold)
 
 
 def _resolve_cross_tf_candidates(
@@ -1549,11 +1547,12 @@ def scan_market_once(
         ml_model = MLMetaRanker.load()
         model_fingerprints = ml_model.model_fingerprints()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
-        champ_eval_th = float(
-            (ml_model.metadata or {}).get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
+        raw_gate = (ml_model.metadata or {}).get(
+            "eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB
         ) if ml_enabled else 0.0
+        champ_eval_th = float(raw_gate) if finite_real(raw_gate) else math.nan
         if ml_enabled and ml_model.is_regression and math.isfinite(champ_eval_th):
-            champ_eval_th = max(0.0, champ_eval_th)
+            champ_eval_th = max(MIN_ENTRY_R, champ_eval_th)
 
         t_comp = time.monotonic()
         active_map, _active_risk, _total_open = _get_live_position_map(state)
@@ -1736,14 +1735,9 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, "missing_funding_features"):
                 state_changed = True
             continue
-        if fr_dec is not None:
-            sig.funding_rate_pct = round(fr_dec * 100.0, 4)
-            sig.funding_z = float(fz_val or 0.0)
-            sig.funding_source = f_src
-        elif cd.funding_pct is not None:
-            sig.funding_rate_pct = cd.funding_pct
-            sig.funding_z = 0.0
-            sig.funding_source = "spot_ref_fallback"
+        sig.funding_rate_pct = round(fr_dec * 100.0, 4)
+        sig.funding_z = float(fz_val)
+        sig.funding_source = f_src
         if sig._raw_eval is not None and ml_enabled:
             ml_out = _score_all_ml_models(
                 sig._raw_eval,
@@ -1874,6 +1868,11 @@ def scan_market_once(
             prev_dec = _price_decimals(prev_entry) if prev_entry > 0 else _price_decimals(sig.entry)
             sig.notes.insert(0, f"Replaces prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})")
 
+        # Recheck after cross-timeframe resolution and replacement selection.
+        veto = _entry_veto(sig, champ_eval_th)
+        if veto:
+            logger.warning("Blocked entry for %s before delivery: %s", sig.symbol, veto)
+            continue
         card = format_signal_card(sig)
         markup = build_signal_reply_markup(sig.symbol)
         ml_log_val = (

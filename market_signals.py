@@ -9,6 +9,7 @@ import sqlite3
 import json
 import numpy as np
 import pandas as pd
+from entry_policy import allowed_entry
 
 TF_H = {"1h": 1, "4h": 4}
 FEATURES = ("r1", "r6", "r24", "ema_gap", "atr_pct", "volume_ratio", "htf_gap", "funding")
@@ -16,9 +17,6 @@ FEATURES = ("r1", "r6", "r24", "ema_gap", "atr_pct", "volume_ratio", "htf_gap", 
 COSTS = {"spot": (.001, .0005), "futures": (.0005, .0005)}
 HORIZON = 6
 RISK_ATR = 2.0
-
-def allowed_entry(edge: float) -> bool:
-    return math.isfinite(edge) and edge > 0
 
 def market_sides(market: str) -> tuple[int, ...]:
     if market == "spot": return (1,)
@@ -211,8 +209,7 @@ def combined_candidates(candidates: list[dict]) -> list[dict]:
     separate positive predictions for both timeframes and the same direction."""
     groups={}
     for c in candidates:
-        if not allowed_entry(float(c["edge"])): continue
-        if not entry_action(c["market"],int(c["side"]),float(c["edge"])): continue
+        if not entry_action(c["market"],int(c["side"]),c.get("edge")): continue
         key=(c["market"],c["symbol"],pd.Timestamp(c["decision"]).tz_convert("UTC"))
         groups.setdefault(key,[]).append(c)
     result=[]
