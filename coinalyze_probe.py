@@ -111,7 +111,16 @@ def compare(live, archive):
     overlap=sorted(live.keys() & archive.keys())
     prices=sum(all(math.isclose(a,b,rel_tol=1e-8,abs_tol=1e-9) for a,b in zip(live[t][:4],archive[t][:4])) for t in overlap)
     volume=sum(math.isclose(live[t][4],archive[t][4],rel_tol=1e-8,abs_tol=1e-9) for t in overlap)
+    errors={}
+    for i,name in enumerate(("open","high","low","close","base_volume")):
+        bps=sorted(10000*abs(live[t][i]-archive[t][i])/abs(archive[t][i])
+                   for t in overlap if archive[t][i]!=0)
+        errors[name]={"max_bps":round(bps[-1],6) if bps else None,
+                     "p95_bps":round(bps[math.ceil(.95*len(bps))-1],6) if bps else None,
+                     "over_1bp":sum(v>1 for v in bps),"over_10bps":sum(v>10 for v in bps),
+                     "zero_reference":len(overlap)-len(bps)}
     return {"overlap":len(overlap),"price_match":prices,"base_volume_match":volume,
+            "errors":errors,
             "status":"pass" if len(overlap)>=24 and prices==volume==len(overlap) else "unverified_or_mismatch"}
 
 
