@@ -1,4 +1,4 @@
-name: Coinalyze one-shot read-only data validation
+name: Coinalyze one-shot candle error magnitude validation
 on:
   push:
     branches: ['chatgpt/coinalyze-one-shot-research']
