@@ -9,26 +9,38 @@ import numpy as np
 import pandas as pd
 from entry_policy import MIN_ENTRY_R
 
-from market_signals import FEATURES, fit
+from market_signals import FEATURES, fit, robust_edge
 
 EXTRA_COST_PER_LEG = .0005
 BOOTSTRAP_SEED = 20261226
 
 
-def positive_portfolio(rows, require_both=False):
+def positive_portfolio(rows, require_both=False, *, cooldown=False):
     """Filter before portfolio selection, not after selection of another policy."""
     candidates=rows[np.isfinite(rows.edge)&(rows.edge >= MIN_ENTRY_R)].copy()
     if require_both:
         identity=["market","symbol","decision","side"]
         count=candidates.groupby(identity)["tf"].transform("nunique")
         candidates=candidates[count==2]
+    return _replay(candidates, cooldown=cooldown)
+
+
+def _replay(candidates, *, cooldown=False):
     selected=[]
     busy=None
+    resume = {}
     for row in candidates.sort_values(["decision","edge","symbol","tf","side"],
                                     ascending=[True,False,True,True,True]).itertuples():
         if busy is not None and row.decision<busy: continue
         if row.end<=row.decision: raise ValueError("invalid evaluation interval")
-        selected.append(row); busy=row.end
+        key = (row.market, row.symbol)
+        if cooldown and key in resume and row.decision < resume[key]:
+            continue
+        selected.append(row)
+        busy = row.end
+        if cooldown and row.r < 0:
+            # The loss is known only after close. The busy check above excludes overlap.
+            resume[key] = row.end + pd.Timedelta(hours=4)
     return selected
 
 
@@ -63,9 +75,18 @@ def run_benchmarks(train, hold):
     Volume is explicitly ablated before fitting and prediction, not imputed
     from the candidate provider or treated as genuine zero volume.
     """
+    robust = hold.copy()
+    robust["edge"] = np.nan
     challenger=hold.copy(); challenger["edge"]=np.nan
     for (tf,side),group in train.groupby(["tf","side"]):
         if len(group)<200: continue
+        reference = fit(group)
+        matching = (hold.tf == tf) & (hold.side == side) & (hold.edge >= MIN_ENTRY_R)
+        features = hold.loc[matching, list(FEATURES)].to_numpy(float)
+        robust.loc[matching, "edge"] = [
+            robust_edge(reference, x, side, edge) or np.nan
+            for x, edge in zip(features, hold.loc[matching, "edge"], strict=True)
+        ]
         g=group.copy(); g["volume_ratio"]=0.0
         model=fit(g)
         mask=(challenger.tf==tf)&(challenger.side==side)
@@ -73,6 +94,9 @@ def run_benchmarks(train, hold):
         challenger.loc[mask,"edge"]=model.predict(x)
     return {"status":"exploratory_observed_holdouts","promotion_allowed":False,
             "cost_stress_extra_per_leg":EXTRA_COST_PER_LEG,
+            "prior_positive_only":summarize(_replay(hold[np.isfinite(hold.edge) & (hold.edge > 0)])),
+            "baseline":summarize(positive_portfolio(hold)),
+            "trend_stress_cooldown":summarize(positive_portfolio(robust, cooldown=True)),
             "independent_confluence_portfolio":summarize(positive_portfolio(hold,True)),
             "volume_ablated_portfolio":summarize(positive_portfolio(challenger)),
             "volume_ablated_independent_confluence":summarize(positive_portfolio(challenger,True)),

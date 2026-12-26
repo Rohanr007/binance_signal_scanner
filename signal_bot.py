@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import math
+from setup_watch import notify_updates
 from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
 import os
 import random
@@ -797,7 +798,6 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
 def format_signal_card(s: TradeSignal) -> str:
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
-    spot_badge = "Spot ✅" if s.direction == "LONG" else "Futures Only"
     date_str = _format_ist(s.bar_ts, s.timeframe)
     session_str = _active_session_label()
     def _fmt_note(n: str) -> str:
@@ -835,7 +835,7 @@ def format_signal_card(s: TradeSignal) -> str:
         return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     return (
         f"{emoji} <b>{s.direction} · {s.symbol} · {tf_badge}</b>  [<b>{s.grade}</b> · {s.score}]\n"
-        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · {spot_badge}\n"
+        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · Futures (spot reference)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
         f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
@@ -1291,11 +1291,13 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
     return rec
 
 
-def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float) -> None:
+def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float, *, delivered: bool = False) -> None:
     ledger = state.get("__ledger__")
     if not isinstance(ledger, list):
         ledger = []
-    ledger.append(_build_ledger_dict(sig, now_ts))
+    row = _build_ledger_dict(sig, now_ts)
+    row.update(market="futures", watch_enabled=delivered)
+    ledger.append(row)
     state["__ledger__"] = _prune_ledger(ledger)
 
 
@@ -1924,12 +1926,20 @@ def scan_market_once(
                 state[f"{sig.symbol}:4h"] = dict(cd_entry, tf="4h", bar_ts=sig._merged_4h_bar_ts or sig.bar_ts)
             else:
                 state[f"{sig.symbol}:{sig.timeframe.lower()}"] = cd_entry
-            _record_ledger_entry(state, sig, wall_start)
+            _record_ledger_entry(state, sig, wall_start, delivered=send_telegram)
             open_pre_tp1_dirs.append(sig.direction)
             open_pre_tp1_risks.append(eff_risk)
             selected.append(sig)
             sent_count += 1
             state_changed = True
+
+    updates_sent = False
+    if send_telegram and token and chat_id:
+        updates_sent = notify_updates(
+            state.get("__ledger__") or [], data_cache, wall_start,
+            lambda message: send_telegram_alert(token, chat_id, message, max_retries=1),
+        )
+        state_changed |= updates_sent
 
     _send_data_degraded_alert(state, token, chat_id, degraded_reasons, wall_start, send_telegram)
     save_state(state, state_path)
@@ -1957,7 +1967,7 @@ def scan_market_once(
         daily_r, current_dd_pct, proof["label"], proof["n"], ml_tag,
     )
 
-    if send_heartbeat and not selected:
+    if send_heartbeat and not selected and not updates_sent:
         date_footer = f"{_format_ist('', None)} · {_active_session_label()}"
         msg = format_macro_heartbeat(
             macro=macro or MacroIntel(),
