@@ -7,6 +7,9 @@ import numpy as np
 import pandas as pd
 
 from entry_policy import MIN_ENTRY_R
+from config import SIGNAL_SYMBOLS
+from data_lake import BinanceVisionDataLake
+from universe_review import study
 from ml_ranker import (MLMetaRanker, PureNumpyLinear, FEATURE_NAMES, build_reference_profile,
                        compute_psi_against_profile)
 from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard
@@ -102,6 +105,9 @@ def main():
         raise RuntimeError("Missing frozen comparator")
     fixed = snapshot[0].predict_raw_batch(x)
     light = preds["lgbm"]
+    study(records, valid, x, policies["incumbent"][0], fixed, light, half, PORTFOLIO_RISK_CFG,
+          run_portfolio_simulation, BinanceVisionDataLake(market="spot", use_rest_tail=False),
+          SIGNAL_SYMBOLS, state)
     blend = np.minimum(light, fixed)
     dates = np.array([t["entry_ts"] for t in valid])
     split = pd.Timestamp("2026-05-01T00:00Z").value
