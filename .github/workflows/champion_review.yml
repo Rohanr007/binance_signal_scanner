@@ -1,0 +1,28 @@
+name: Matched Champion evaluation
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'champion_review.py'
+      - '.github/workflows/champion_review.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-ml.txt
+      - run: python data_lake.py --market spot --years 3 --timeframes 1h 4h --concurrency 12 --no-rest-tail
+      - name: Read live validation evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download signal-ledger --pattern signal_state.json --clobber
+      - run: python champion_review.py
