@@ -24,9 +24,9 @@ import json
 import logging
 import math
 from setup_watch import notify_updates
+from live_safety import completed_minutes, delivery_store, send_once, setup_key, timely
 from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
 import os
-import random
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -941,7 +941,7 @@ def send_telegram_alert(
 
     for attempt in range(1, max_retries + 1):
         try:
-            resp = _get_tg_session().post(url, json=payload, timeout=12)
+            resp = _get_tg_session().post(url, json=payload, timeout=12, allow_redirects=False)
             if resp.status_code == 200:
                 return True
             if resp.status_code == 429 and attempt < max_retries:
@@ -951,16 +951,10 @@ def send_telegram_alert(
                     retry_after = 2.0
                 time.sleep(min(10.0, max(0.5, retry_after)))
                 continue
-            if resp.status_code >= 500 and attempt < max_retries:
-                time.sleep(1.0 * random.uniform(0.5, 1.0))
-                continue
-            logger.error("Telegram API HTTP %d: %s", resp.status_code, resp.text[:250])
+            logger.error("Telegram HTTP %d, no ambiguous retry", resp.status_code)
             return False
         except requests.RequestException as exc:
-            if attempt < max_retries:
-                time.sleep(0.8 * random.uniform(0.5, 1.0))
-                continue
-            logger.error("Telegram send error: %s", exc)
+            logger.error("Telegram transport failure (%s), no ambiguous retry", type(exc).__name__)
             return False
     return False
 
@@ -1185,7 +1179,12 @@ def _replay_ledger_list(
         prev_st = rec.get("status", "OPEN")
         sym = str(rec.get("sym", "")).upper()
         tf = str(rec.get("tf", "1h")).lower()
-        if bars_1m_by_symbol and sym in bars_1m_by_symbol:
+        if rec.get("full_minutes_only"):
+            bars_df = completed_minutes(rec, (bars_1m_by_symbol or {}).get(sym), now_ts)
+            if bars_df is None:
+                logger.warning("Awaiting complete closed minutes for %s", sym)
+                continue
+        elif bars_1m_by_symbol and sym in bars_1m_by_symbol:
             bars_df = bars_1m_by_symbol[sym]
         else:
             bars_df = data_cache.get((sym, "1h" if tf == "1h+4h" else tf))
@@ -1278,6 +1277,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "funding_z": round(sig.funding_z, 3),
         "risk_pct": sig.risk_pct,
         "limit_entry": True,
+        "full_minutes_only": True,
         "filled": False,
         "fill_window_s": signal_fill_window_seconds(sig.timeframe),
         "expiry_s": signal_expiry_seconds(sig.timeframe),
@@ -1450,7 +1450,10 @@ def scan_market_once(
     hour_floor = (int(wall_start) // 3600) * 3600
     close_to_start_ms = max(0.0, (wall_start - hour_floor) * 1000.0)
 
+    claims = delivery_store(os.environ) if send_telegram and os.getenv("SIGNAL_PRODUCTION") == "1" else None
     state = load_state(state_path)
+    if claims is not None and not isinstance(state.get("__ledger__"), list):
+        raise RuntimeError("Production ledger missing or invalid, refusing a fresh start")
     state_changed = archive_legacy_ledger_if_needed(state, wall_start)
     if state_changed:
         logger.info("Archived legacy pre-v2 ledger and initialized fresh v2 ledger.")
@@ -1535,7 +1538,7 @@ def scan_market_once(
             if (wall_start - last_btc4_ts) > 6 * 3600:
                 degraded_reasons.append(f"BTCUSDT 4h stale ({(wall_start - last_btc4_ts) / 60:.0f}m behind UTC)")
 
-        rb_event = check_live_drawdown_rollback(state_path=state_path)
+        rb_event = check_live_drawdown_rollback(state_path=state_path) if send_telegram else None
         if rb_event and send_telegram and token and chat_id:
             rb_msg = (
                 f"⚠️ <b>ML AUTO-ROLLBACK TRIGGERED</b>\n"
@@ -1606,10 +1609,12 @@ def scan_market_once(
                     if pd.notna(bar_open_ts_obj):
                         try:
                             bar_close_ts = float(pd.Timestamp(bar_open_ts_obj).timestamp()) + (TIMEFRAME_TO_MS.get(tf, 3_600_000) / 1000.0)
-                            if (wall_start - bar_close_ts) > entry_delay_cap:
+                            if not 0 <= wall_start - bar_close_ts <= entry_delay_cap:
                                 continue
                         except (ValueError, TypeError, OverflowError):
-                            pass
+                            continue
+                    else:
+                        continue
                 pre = (closed, compute_indicator_frame(closed))
                 htf_name = HTF_MAP.get(tf)
                 if tf == "4h":
@@ -1692,6 +1697,11 @@ def scan_market_once(
 
     # Record rule-vetoed shadow candidates (no extra HTTP calls needed)
     for sh_v in rule_vetoed_shadow:
+        # Preliminary predictions used synthetic funding and cannot support promotion.
+        sh_v.ml_active = False
+        sh_v.ml_prob = sh_v.expected_r = math.nan
+        sh_v.model_preds = {}
+        sh_v.model_gates = {}
         if _record_shadow_entry(state, sh_v, wall_start, "rule_vetoed"):
             state_changed = True
 
@@ -1728,7 +1738,7 @@ def scan_market_once(
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
-        if fr_dec is None or fz_val is None or not all(math.isfinite(float(v)) for v in (fr_dec, fz_val)):
+        if not all(finite_real(v) for v in (fr_dec, fz_val)) or sig._raw_eval is None or not ml_enabled:
             sig.ml_active = False
             sig.ml_prob = float("nan")
             sig.expected_r = float("nan")
@@ -1893,13 +1903,23 @@ def scan_market_once(
         print("\n" + card + "\n")
 
         t_tg = time.monotonic()
-        sent_ok = send_telegram_alert(token, chat_id, card, reply_markup=markup) if send_telegram else True
+        sent_ok = True
+        if send_telegram:
+            if not timely(sig, time.time(), MAX_ENTRY_DELAY_SECONDS):
+                logger.warning("Skipped stale or misaligned delivery for %s", sig.symbol)
+                continue
+            key = setup_key(sig.symbol, sig.timeframe, sig.bar_ts)
+            sent_ok = send_once(claims, key, lambda: (
+                timely(sig, time.time(), MAX_ENTRY_DELAY_SECONDS)
+                and send_telegram_alert(token, chat_id, card, reply_markup=markup)
+            ))
         if send_telegram:
             tg_send_ms += (time.monotonic() - t_tg) * 1000.0
             if sent_ok and close_to_tg_ms == 0.0:
                 close_to_tg_ms = max(0.0, (time.time() - hour_floor) * 1000.0)
 
         if sent_ok:
+            sent_at = time.time() if send_telegram else wall_start
             if ov is not None:
                 _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, wall_start)
                 prev_d = str(ov[1].get("dir", "")).upper()
@@ -1912,7 +1932,7 @@ def scan_market_once(
             cd_entry = {
                 "bar_ts": sig.bar_ts,
                 "dir": sig.direction,
-                "sent_at": wall_start,
+                "sent_at": sent_at,
                 "date": today_key,
                 "entry": sig.entry,
                 "atr": round(sig.entry * (sig.atr_pct / 100.0), 8),
@@ -1926,7 +1946,7 @@ def scan_market_once(
                 state[f"{sig.symbol}:4h"] = dict(cd_entry, tf="4h", bar_ts=sig._merged_4h_bar_ts or sig.bar_ts)
             else:
                 state[f"{sig.symbol}:{sig.timeframe.lower()}"] = cd_entry
-            _record_ledger_entry(state, sig, wall_start, delivered=send_telegram)
+            _record_ledger_entry(state, sig, sent_at, delivered=send_telegram)
             open_pre_tp1_dirs.append(sig.direction)
             open_pre_tp1_risks.append(eff_risk)
             selected.append(sig)
@@ -1937,7 +1957,7 @@ def scan_market_once(
     if send_telegram and token and chat_id:
         updates_sent = notify_updates(
             state.get("__ledger__") or [], data_cache, wall_start,
-            lambda message: send_telegram_alert(token, chat_id, message, max_retries=1),
+            lambda message: send_telegram_alert(token, chat_id, message), claims=claims,
         )
         state_changed |= updates_sent
 
@@ -1954,7 +1974,7 @@ def scan_market_once(
     elif ml_enabled:
         ml_tag = f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
     else:
-        ml_tag = "RULES_ONLY"
+        ml_tag = "ML_UNAVAILABLE_ENTRIES_BLOCKED"
     sh_open_n = sum(1 for r in state.get("__shadow_ledger__", []) if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN")
     tf_mix = ",".join(f"{s.timeframe.upper()}" for s in selected) if selected else "-"
     logger.info(
@@ -2096,7 +2116,7 @@ def main() -> None:
         scan_market_once(
             symbols=args.symbols,
             timeframes=args.timeframes,
-            state_path=args.state_file,
+            state_path=(args.state_file.with_suffix(".dry.json") if args.no_telegram and args.state_file == STATE_FILE else args.state_file),
             send_telegram=not args.no_telegram,
             send_heartbeat=args.heartbeat,
             token=token,

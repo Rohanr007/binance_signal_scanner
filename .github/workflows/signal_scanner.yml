@@ -26,6 +26,7 @@ permissions:
 
 jobs:
   scan:
+    if: github.ref == 'refs/heads/main' && (github.repository == 'Rohanr007/binance_signal_scanner' || inputs.test_alert)
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
@@ -70,12 +71,15 @@ jobs:
             if gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null; then
               echo "Restored durable signal_state.json from signal-ledger release."
             else
-              echo "No durable ledger release found yet; starting fresh v2 ledger."
+              echo "::error::Could not restore durable signal ledger"
+              exit 1
             fi
           fi
 
       - name: Run Signal Engine (v6 Dual-TF Spot Parity)
         env:
+          SIGNAL_PRODUCTION: "1"
+          SIGNAL_CLAIM_TOKEN: ${{ github.token }}
           HEARTBEAT: ${{ inputs.heartbeat }}
           TEST_ALERT: ${{ inputs.test_alert }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
