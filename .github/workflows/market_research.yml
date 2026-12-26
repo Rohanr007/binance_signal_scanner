@@ -1,5 +1,9 @@
 name: Dedicated market research (no alerts)
 on:
+  workflow_run:
+    workflows: ["Weekly extended-history ML research & scoreboard"]
+    branches: [main]
+    types: [completed]
   pull_request:
     types: [opened, reopened, synchronize]
     paths:
@@ -22,7 +26,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   research:
-    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    if: >-
+      github.repository == 'Rohanr007/binance_signal_scanner' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.event == 'schedule' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -50,6 +59,7 @@ jobs:
           name: dedicated-market-research
           path: |
             market_research_summary.json
+            challenger_metrics.json
             market_shadow_summary.json
           if-no-files-found: error
           retention-days: 7

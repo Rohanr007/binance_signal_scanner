@@ -9,6 +9,7 @@ import pandas as pd
 from entry_policy import MIN_ENTRY_R
 from market_validation import drift
 from market_rotation import compare
+from market_challenger import studies
 from market_benchmark import run_benchmarks
 from market_access import research_summary
 from data_lake import BinanceVisionDataLake
@@ -84,6 +85,9 @@ def main():
         if not records: raise RuntimeError(f"No usable {market} data")
         rows=pd.concat(records,ignore_index=True)
         rows=rows[rows.decision>=pd.Timestamp("2021-12-01T00:00:00Z")].copy()
+        diagnostics = studies(rows, market)
+        print("Challengers", market, json.dumps(diagnostics, allow_nan=False), flush=True)
+        result.setdefault("challengers", {})[market] = diagnostics
         start,end=rows.decision.min(),rows.decision.max()
         # Fixed chronological partitions; no holdout parameter selection.
         folds=[]
@@ -110,6 +114,8 @@ def main():
             print(market,"fold",i+1,json.dumps({k:v for k,v in fold.items() if k!="models"},allow_nan=False),flush=True)
     result["rotation"] = [compare(s, f) for s, f in zip(pools["spot"], pools["futures"], strict=True)]
     print("Rotation diagnostics", json.dumps(result["rotation"], allow_nan=False), flush=True)
+    args.output.with_name("challenger_metrics.json").write_text(
+        json.dumps(result["challengers"], indent=2, allow_nan=False)+"\n")
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
     args.output.with_name("market_research_summary.json").write_text(json.dumps(research_summary(result),indent=2,allow_nan=False)+"\n")
 if __name__=="__main__": main()
