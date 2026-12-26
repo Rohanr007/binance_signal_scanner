@@ -112,12 +112,20 @@ jobs:
           fi
           .venv-ml/bin/python train_ml.py $FLAGS
 
+      - name: Review weekly liquidity and exit candidates without promotion
+        if: github.event_name == 'schedule' && github.repository == 'Rohanr007/binance_signal_scanner'
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: .venv-ml/bin/python champion_review.py
+
       - name: Upload weekly research report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: weekly-ml-research
-          path: research_report.json
+          path: |
+            research_report.json
+            universe_report.json
           if-no-files-found: warn
           retention-days: 14
 

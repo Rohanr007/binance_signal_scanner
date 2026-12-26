@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'champion_review.py'
+      - 'universe_review.py'
       - '.github/workflows/champion_review.yml'
 permissions:
   contents: read
@@ -26,3 +27,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download signal-ledger --pattern signal_state.json --clobber
       - run: python champion_review.py
+        env:
+          EXPORT_DRIFT_REFERENCE: "1"
+          OPENBLAS_NUM_THREADS: "1"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weekly-universe-comparison
+          path: universe_report.json
+          if-no-files-found: error
+          retention-days: 30
