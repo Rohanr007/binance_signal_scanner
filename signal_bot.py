@@ -73,7 +73,7 @@ from ml_ranker import (
     extract_feature_vector,
     extract_sequence_features,
 )
-from drift_monitor import observe_candidate
+from drift_monitor import observe_candidate, frozen_reference
 from model_registry import check_live_drawdown_rollback, compute_live_shadow_scoreboard
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -1539,15 +1539,14 @@ def scan_market_once(
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
         needed_pairs = _monitor_pairs(since_1m)
-    paper_book = state.get(paper_review.KEY, {})
     paper_candidates = []
-    if claims is not None:
+    for book_key in (paper_review.BOOKS if claims is not None else ()):
         try:
-            for sym, since in paper_review.pending(paper_book).items():
+            for sym, since in paper_review.pending(state.get(book_key, {})).items():
                 if finite_real(since) and since > 0 and sym in symbols:
                     since_1m[sym] = min(since, since_1m.get(sym, since))
         except Exception:
-            logger.warning("Paper minute requests skipped", exc_info=True)
+            logger.warning("Paper minute requests skipped for %s", book_key, exc_info=True)
     discard_macro = False
     pool = ThreadPoolExecutor(max_workers=3)
     try:
@@ -1842,6 +1841,9 @@ def scan_market_once(
                     funding_z=sig.funding_z,
                 )
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
+                reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
+                if not profiles:
+                    reference = frozen_reference(sig.timeframe, fingerprint)
                 drift = observe_candidate(
                     state,
                     sig.timeframe,
@@ -1849,9 +1851,12 @@ def scan_market_once(
                     fingerprint,
                     feat,
                     sig.expected_r,
-                    profiles.get(sig.timeframe),
+                    reference,
                 )
-                logger.info("Live PSI %s: %s", sig.timeframe, drift.get("status"))
+                state_changed = True
+                logger.info("Live PSI %s | %s n=%s pred=%s max_feature=%s reason=%s", sig.timeframe,
+                            drift.get("status"), drift.get("samples"), drift.get("pred_psi"),
+                            drift.get("max_feature_psi"), drift.get("reason", "-"))
 
         if claims is not None and sig._ridge_observation is not None:
             try:
@@ -2031,22 +2036,29 @@ def scan_market_once(
         state_changed |= updates_sent
 
     # Independent paper results never enter alert gating, live proof or promotion.
-    if claims is not None and (paper_book or paper_candidates):
+    for book_key in (paper_review.BOOKS if claims is not None else ()):
+        paper_book = state.get(book_key, {})
+        if not paper_book and not paper_candidates:
+            continue
         try:
             light = model_fingerprints.get("lgbm")
             identity = [light, ridge_snapshot[1]] if light and ridge_snapshot else None
+            observations = paper_candidates
+            if book_key == paper_review.LIQUID_KEY:
+                observations = paper_review.liquid_candidates(
+                    paper_candidates, data_cache, SIGNAL_SYMBOLS, wall_start)
             reviewed = paper_review.advance(
-                paper_book, paper_candidates, bars_1m, wall_start, identity,
+                paper_book, observations, bars_1m, wall_start, identity,
                 PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, observed_at=time.time())
             if reviewed:
                 json.dumps(reviewed, allow_nan=False)
-                logger.info("Paper agreement 0.9R | gap=%s changed=%s stats=%s",
-                            reviewed["gap"], reviewed["model_changed"], reviewed["stats"])
+                logger.info("Paper agreement 0.9R | %s gap=%s changed=%s stats=%s",
+                            book_key, reviewed["gap"], reviewed["model_changed"], reviewed["stats"])
                 if reviewed != paper_book:
-                    state[paper_review.KEY] = reviewed
+                    state[book_key] = reviewed
                     state_changed = True
         except Exception:
-            logger.warning("Paper study unavailable. Retained previous checkpoint.", exc_info=True)
+            logger.warning("Paper study unavailable for %s. Retained checkpoint.", book_key, exc_info=True)
 
     _send_data_degraded_alert(state, token, chat_id, degraded_reasons, wall_start, send_telegram)
     save_state(state, state_path)

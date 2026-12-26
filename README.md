@@ -51,9 +51,34 @@ The forward comparison needs at least 20 resolved fills on each side, with the e
 
 The last row traded some return for a higher hit rate. In the later window from May 2026, it earned +1.98% with 56.31% net wins over 483 fills. Both windows have been examined during development. Repeating the replay checks reproducibility and supplies no new forward evidence.
 
-**Paper tracking only** · [Exit study](paper_review.py) takes the first 500 eligible observations at most. It uses the existing scored shortlist, requires both frozen scores to clear +0.010R, and tracks a 50% first exit at 0.90R with the rest targeting 2.50R. It uses complete one-minute candles with an independent simulated risk budget. Missing minutes or changed model fingerprints pause new observations. See `Paper agreement 0.9R` in the scanner logs when observations exist.
+### Does a shorter watchlist help?
 
-Archive scores were trained on the original exit policy. The experiment changes exits without refitting, so its scores are entry filters only. The paper sample inherits live shortlist filters and a funding estimate. It cannot promote itself, issue alerts or place orders.
+[Weekly liquidity replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52026399264) · Each Sunday, rank the original 30 symbols by median hourly USDT turnover over the prior 28 days. Require at least 99% coverage and the last closed hourly candle. The 30-symbol context still supplies market breadth. The filter changes entry eligibility only.
+
+| Eligible pairs | Champion return | Paper fills | Paper win rate | Paper return | Paper max DD | Paper return with extra costs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Top 5 | −4.85% | 268 | 53.73% | +4.45% | 4.65% | +1.12% |
+| Top 10 | −1.55% | 441 | 55.10% | +6.49% | 6.38% | −1.03% |
+| Top 15 | −9.37% | 560 | 56.79% | +5.34% | 6.94% | −2.33% |
+| All 30 | +28.19% | 818 | 57.21% | +13.30% | 9.27% | +0.79% |
+
+**Interpretation** · All 30 stay eligible for the live scanner. The top five produced lower drawdown in the paper strategy. The extra cost replay deducts another 0.05R per fill and recalculates risk limits. This can change which trades qualify. At that cost the all-pair paper profit factor fell to 0.991 despite a positive sized return. These results are sensitive to costs, the selected universe and the period studied.
+
+**Paper tracking only** · The [exit study](paper_review.py) keeps separate top-five and all-pair ledgers, up to 500 observations each. Both require LightGBM and Ridge to predict at least +0.010R. They use half risk, take 50% at 0.90R and target 2.50R on the remainder. Ranking reuses downloaded candles. Missing minutes or changed model fingerprints pause new observations. Search for `Paper agreement 0.9R` in the scanner logs.
+
+Archive scores for the frozen pair of models were trained on the original exits. The earlier first target is a sensitivity test. Forward monitoring uses complete one-minute candles and a funding estimate. These ledgers cannot promote a model, issue alerts or place orders.
+
+## What changes each week
+
+The [Sunday research job](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/ml_retrain.yml) runs in the public repository at 05:30 IST. Its [comparison code](universe_review.py) writes `universe_report.json` inside the weekly artifact. No additional signal scheduler is needed.
+
+1. Rebuild historical weekly rankings and train a separate Ridge model on the earlier exit policy. Each fit uses only resolved examples entered more than 192 hours before that week. Older examples lose half their weight every 180 days.
+2. Review delivered, filled alerts for the same model. Estimate forecast error over 12 weeks, putting more weight on recent observations. Compare prior-week outcomes with the correction available before each alert. Missing history stays unknown.
+3. Save a research snapshot, historical scores and extra-cost results. Check the latest archive date because funding data can lag live alerts. Current weights stay frozen unless a replacement passes independent checks.
+
+### Drift monitoring
+
+The incumbent uses separate 1H and 4H reference histograms reconstructed from pre-evaluation candidates. They require the same model fingerprint. Each timeframe needs 50 distinct observations before reporting PSI and retains the latest 256. Unknown drift is never recorded as a zero reading. Drift telemetry does not certify the expected return of an individual alert.
 
 ### Research jobs
 

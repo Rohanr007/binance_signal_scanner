@@ -179,11 +179,37 @@ def render(report):
                     f'{pct(m["filled_win_rate_pct"])} | {pct(m["portfolio_return_pct"])} | '
                     f'{pct(m["portfolio_max_dd_pct"])} | {pct(result["later"]["portfolio_return_pct"])} | '
                     f'{pct(result["stress"]["portfolio_return_pct"])} |')
-    rows += ["", "All retains the original 30 pairs. Numeric sizes use lagged volume ranks. "
+    rows += ["", "The all-pairs control retains the original 30 symbols. Numeric sizes use lagged volume ranks. "
              "The extra cost test charges an additional 0.05R per fill. The later window begins May 2026."]
     rows.append(f'Last mature training entry {report["next_fit"]["latest_training_entry"][:10]} UTC. '
                 'The research snapshot cannot publish alerts or replace active weights.')
+    rows += ["", "### Forward paper tracking", "",
+             "| Universe | Resolved fills | Net win rate | Return | Max DD | Status |",
+             "| --- | ---: | ---: | ---: | ---: | --- |"]
+    for label, book in report["forward_books"].items():
+        m = book["stats"]
+        rows.append(f'| {label} | {m.get("fills", 0)} | {pct(m.get("win_pct"))} | '
+                    f'{pct(m.get("return_pct"))} | {pct(m.get("max_dd_pct"))} | {book["status"]} |')
     return "\n".join(rows) + "\n"
+
+
+def forward_books(state):
+    output = {}
+    for name, key in (("All 30", "__paper_agreement_v1__"), ("Top 5", "__paper_top5_v1__")):
+        book = state.get(key, {})
+        stats = book.get("stats") or {}
+        if book.get("gap"):
+            status = "Missing minutes"
+        elif book.get("model_changed"):
+            status = "Model changed"
+        elif not stats.get("fills"):
+            status = "Awaiting outcomes"
+        else:
+            status = "Paper only"
+        output[name] = dict(stats={k:stats[k] for k in ("fills", "win_pct", "return_pct", "max_dd_pct",
+                                                       "profit_factor", "avg_r", "open", "unfilled")
+                                   if finite_real(stats.get(k))}, status=status)
+    return output
 
 
 def study(records, valid, x, champion, fixed, light, half, baseline, simulate, lake, symbols, state,
@@ -199,7 +225,7 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
                   fits=fits, feedback=feedback(state, boundary, fingerprint) if fingerprint else
                   dict(last_week_fills=0, trailing_fills=0, experimental_bias_r=None),
                   forward_error=previous_week(state, boundary, fingerprint),
-                  paper=state.get("__paper_agreement_v1__", {}).get("stats"),
+                  forward_books=forward_books(state),
                   results={})
     print("WEEKLY", json.dumps({k:v for k,v in report.items() if k not in ("fits", "results")}), flush=True)
     split = pd.Timestamp("2026-05-01T00:00Z").value
