@@ -38,7 +38,10 @@ def main():
     meta = next(x for x in reg["versions"] if x["version"] == version)
     cutoff = max(int(meta["holdout_start_ts"]), int(end) + pd.Timedelta("192h").value)
     print("Evaluation snapshot",version,champion.active_model_name, pd.Timestamp(cutoff,unit="ns",tz="UTC"),flush=True)
-    records, _, _ = load_spot_lake_and_build_records(years=3, use_rest_tail=False, apply_live_filters=True)
+    targets = (0.9, 1.0, 1.2)
+    records, _, _ = load_spot_lake_and_build_records(
+        years=3, use_rest_tail=False, apply_live_filters=True, research_targets=targets
+    )
     valid = [t for t in records if t["entry_ts"] >= cutoff]
     if not valid:
         raise RuntimeError("No matched OOS rows")
@@ -75,9 +78,6 @@ def main():
     profile = build_reference_profile(features, frozen.predict_raw_batch(features))
     drift = compute_psi_against_profile(profile, x, pred)
     print("RIDGE_PSI",json.dumps({k:v for k,v in drift.items() if k!="feature_psi"}, allow_nan=False))
-    print("RIDGE_PARAMS",json.dumps(dict(features=list(FEATURE_NAMES), model=params,
-                                        cutoff=int(cutoff), floor=MIN_ENTRY_R),allow_nan=False))
-
     half = replace(PORTFOLIO_RISK_CFG, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
     ledger = Path("signal_state.json")
     state = json.loads(ledger.read_text()) if ledger.exists() else {}
@@ -92,6 +92,41 @@ def main():
             board = compute_live_shadow_scoreboard(state,exact_model=(key,fingerprints[key]))
             stats["shadow"] = {k:v for k,v in board.get(key,{}).items() if isinstance(v,(int,float))}
         print("REVIEW",name,json.dumps(stats,allow_nan=False),flush=True)
+
+
+    # Exploratory only. Each model and threshold is fixed before scoring.
+    # Both windows were previously observed. Never select or promote here.
+    from ridge_shadow import load_snapshot
+    snapshot = load_snapshot()
+    if snapshot is None:
+        raise RuntimeError("Missing frozen comparator")
+    fixed = snapshot[0].predict_raw_batch(x)
+    light = preds["lgbm"]
+    blend = np.minimum(light, fixed)
+    dates = np.array([t["entry_ts"] for t in valid])
+    split = pd.Timestamp("2026-05-01T00:00Z").value
+    embargo = pd.Timedelta("192h").value
+    windows = {"all":np.ones(len(valid), dtype=bool), "early":dates < split-embargo, "later":dates >= split}
+    def compare(rows, name, values, threshold):
+        report = {}
+        for label, mask in windows.items():
+            subset = [rows[i] for i in np.flatnonzero(mask)]
+            metrics = summarize(subset, values[mask], threshold, half)
+            report[label] = {k:metrics.get(k) for k in ("filled_trades", "filled_win_rate_pct",
+                "portfolio_return_pct", "portfolio_max_dd_pct", "profit_factor", "avg_r_per_filled")}
+        print("TARGET", name, threshold, json.dumps(report, allow_nan=False), flush=True)
+
+    for name, values in (("lightgbm", light), ("ridge", fixed), ("agreement", blend)):
+        for threshold in (.01, .10, .20, .30):
+            compare(valid, name, values, threshold)
+
+    # Scores still estimate the original payoff. Use as a frozen entry mask
+    # only. Changed payoffs require new training and independent forward data.
+    for first in targets:
+        rows = [{**t, **t["exit_variants"][first]} for t in valid]
+        for name, values in (("ensemble", policies["incumbent"][0]), ("ridge", fixed),
+                             ("agreement", blend), ("lightgbm", light)):
+            compare(rows, f"{name}_tp{first}", values, MIN_ENTRY_R)
 
 
 if __name__=="__main__":

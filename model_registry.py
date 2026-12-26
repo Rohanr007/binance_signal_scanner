@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from config import BASE_DIR
-from entry_policy import allowed_entry
+from entry_policy import allowed_entry, finite_real
 from ml_ranker import WEIGHTS_PATH
 from signal_core import atomic_write_json as _atomic_write_json
 from signal_core import atomic_write_text as _atomic_write_text
@@ -273,6 +273,7 @@ class GateConfig:
     min_wf_positive_frac: float = 0.50
     min_shadow_trades: int = 20
     require_exact_shadow: bool = False
+    require_profit_targets: bool = False
 
 
 @dataclass
@@ -369,6 +370,7 @@ def compute_live_shadow_scoreboard(
             out = {
                 "scored_n": scored_n or n,
                 "taken_n": n,
+                "filled_wins": len(wins),
                 "win_rate_pct": round(float(len(wins) / n * 100.0), 1),
                 "avg_r": round(float(np.mean(arr)), 4),
                 "total_r": round(float(np.sum(arr)), 2),
@@ -494,6 +496,26 @@ def compute_live_timeframe_breakdown(state: dict[str, Any] | None) -> dict[str, 
     return out
 
 
+def _profit_target_failures(metrics, minimum, *, shadow=False):
+    """Require integer counts. Rounded percentages cannot authorize promotion."""
+    count = metrics.get("taken_n" if shadow else "filled_trades")
+    wins = metrics.get("filled_wins")
+    failures = []
+    if (type(count) is not int or type(wins) is not int or not 0 <= wins <= count
+            or count < minimum or 100 * wins < 51 * count):
+        failures.append(f"Need at least {minimum} fills and 51% net wins")
+    pf = metrics.get("profit_factor")
+    avg = metrics.get("avg_r" if shadow else "avg_r_per_filled")
+    if not (finite_real(pf) and pf > 1 and finite_real(avg) and avg > 0):
+        failures.append("Need positive net expectancy and profit factor above one")
+    if not shadow:
+        ret = metrics.get("portfolio_return_pct")
+        dd = metrics.get("portfolio_dd_unrounded_pct")
+        if not (finite_real(ret) and ret > 0 and finite_real(dd) and 0 <= dd <= 12):
+            failures.append("Need positive portfolio return and at most 12% modeled drawdown")
+    return failures
+
+
 def evaluate_promotion_gate(
     champion_metrics: dict[str, Any] | None,
     challenger_metrics: dict[str, Any],
@@ -523,6 +545,9 @@ def evaluate_promotion_gate(
     pred_psi = drift_value("pred_psi")
     feat_psi = drift_value("mean_feature_psi")
     max_feat_psi = drift_value("max_feature_psi")
+
+    if cfg.require_profit_targets:
+        reasons.extend(_profit_target_failures(challenger_metrics, max(120, cfg.min_oos_trades)))
 
     # 1. Sample size guard
     if ch_trades < cfg.min_oos_trades:
@@ -593,6 +618,10 @@ def evaluate_promotion_gate(
             live_pf = float(live_s.get("profit_factor", 0.0))
             cand_pf = float(cand_s.get("profit_factor", 0.0))
             deltas["shadow_avg_r_delta"] = round(cand_avg - live_avg, 4)
+            forward_failures = []
+            if cfg.require_profit_targets:
+                forward_failures = _profit_target_failures(cand_s, cfg.min_shadow_trades, shadow=True)
+                reasons.extend("Forward: " + reason for reason in forward_failures)
             if cand_avg < live_avg and cand_pf < live_pf:
                 shadow_status = f"failed ({cand_n} vs {live_n})"
                 reasons.append(
@@ -600,11 +629,12 @@ def evaluate_promotion_gate(
                     f"{live_avg:+.3f}R/PF {live_pf:.2f} over {cand_n}/{live_n} trades)"
                 )
             else:
-                shadow_status = f"passed ({cand_n} vs {live_n})"
+                result = "failed" if forward_failures else "passed"
+                shadow_status = f"{result} ({cand_n} vs {live_n})"
         else:
             shadow_status = f"insufficient ({min(live_n, cand_n)}/{cfg.min_shadow_trades})"
 
-    if cfg.require_exact_shadow and shadow_status.startswith(("no_data", "insufficient")):
+    if (cfg.require_exact_shadow or cfg.require_profit_targets) and shadow_status.startswith(("no_data", "insufficient")):
         reasons.append("Insufficient resolved shadow outcomes for exact frozen candidate")
 
     promoted = len(reasons) == 0

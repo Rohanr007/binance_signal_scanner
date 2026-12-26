@@ -610,7 +610,7 @@ def evaluate_symbol_timeframe(
         else GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
     )
     total_risk_with_fee = margin_risk_pct + sl_fee_margin_pct
-    suggested_wallet_margin_pct = min(35.0, max(2.0, (target_risk / total_risk_with_fee) * 100.0))
+    suggested_wallet_margin_pct = _margin_budget(target_risk, total_risk_with_fee)
 
     notes = list(raw["notes"])
     if funding_rate_pct is not None:
@@ -667,14 +667,14 @@ def evaluate_symbol_timeframe(
         tp2=tp2_px,
         tp3=tp3_px,
         stop_pct=round(stop_pct, 2),
-        margin_risk_pct=round(margin_risk_pct, 1),
+        margin_risk_pct=margin_risk_pct,
         tp1_price_pct=round(tp1_p, 2),
         tp2_price_pct=round(tp2_p, 2),
         tp3_price_pct=round(tp3_p, 2),
         tp1_net_margin_pct=round(tp1_net_m, 1),
         tp2_net_margin_pct=round(tp2_net_m, 1),
         tp3_net_margin_pct=round(tp3_net_m, 1),
-        suggested_wallet_margin_pct=round(suggested_wallet_margin_pct, 0),
+        suggested_wallet_margin_pct=suggested_wallet_margin_pct,
         approx_liq_price=approx_liq,
         validity_mins=VALIDITY_MINUTES.get(timeframe, 60),
         notes=notes,
@@ -800,6 +800,10 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
     }
 
 
+def _risk_label(pct: float) -> str:
+    return f"{pct:.2f}" if pct == round(pct, 2) else f"{pct:.3f}"
+
+
 def format_signal_card(s: TradeSignal) -> str:
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
@@ -853,7 +857,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"{ml_line}"
         f"{agree_line}"
         f"{thesis_line}"
-        f"💼 Size ~{s.suggested_wallet_margin_pct:.0f}% ({s.risk_pct:.2f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
+        f"💼 Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"
@@ -1012,28 +1016,51 @@ def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
     return set(active_map.keys()), active_risk, total_open
 
 
+def _margin_budget(risk_pct, stop_and_fee_pct):
+    """Round down. A minimum margin floor can overstate the allowed risk."""
+    return math.floor(min(35.0, risk_pct * 100.0 / stop_and_fee_pct) * 100) / 100
+
+
+def _monitor_pairs(open_symbols):
+    return {(sym, tf) for sym in {"BTCUSDT", *open_symbols} for tf in ("1h", "4h")}
+
+
+def _exit_time(row: dict[str, Any]) -> float:
+    return float(row.get("resolved_at", row.get("sent_at", 0.0)) or 0.0)
+
+
+def _equity_stats(state, rows, today):
+    """Fold resolved rows in exit order, starting at the retained history boundary."""
+    checkpoint = state.get("__equity_checkpoint__", {"equity": 1.0, "peak": 1.0})
+    eq, peak = checkpoint["equity"], checkpoint["peak"]
+    if not (finite_real(eq) and finite_real(peak) and 0 < eq <= peak):
+        raise ValueError("Invalid ledger checkpoint")
+    daily = 0.0
+    for row in rows:
+        if row.get("status", "OPEN") in ("OPEN", "UNFILLED"):
+            continue
+        default = PORTFOLIO_RISK_CFG.risk_per_trade_4h_pct if row.get("tf") == "4h" else PORTFOLIO_RISK_CFG.risk_per_trade_pct
+        risk = row.get("risk_pct", default * 100.0)
+        outcome = row.get("r")
+        if not (finite_real(risk) and 0 < risk <= 100 and finite_real(outcome)):
+            raise ValueError("Invalid resolved risk or outcome")
+        eq *= 1.0 + outcome * (risk / 100.0)
+        if not finite_real(eq) or eq <= 0:
+            raise ValueError("Invalid modeled equity")
+        peak = max(peak, eq)
+        if today and _utc_date_key(_exit_time(row)) == today:
+            daily += outcome
+    return eq, peak, daily
+
+
 def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, float]:
-    """Return realized UTC-day R and equity drawdown using recorded risk and exit order."""
-    ledger = state.get("__ledger__")
-    if not isinstance(ledger, list):
-        return 0.0, 0.0
-    today = _utc_date_key(now_ts)
-    daily_r = 0.0
-    eq = 1.0
-    peak = 1.0
-    resolved = sorted((rec for rec in ledger if isinstance(rec, dict)), key=lambda rec: float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0))
-    for rec in resolved:
-        default_risk = PORTFOLIO_RISK_CFG.risk_per_trade_4h_pct if rec.get("tf") == "4h" else PORTFOLIO_RISK_CFG.risk_per_trade_pct
-        risk_frac = float(rec.get("risk_pct", default_risk * 100.0)) / 100.0
-        if rec.get("status", "OPEN") in ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"):
-            r_val = float(rec.get("r", 0.0) or 0.0)
-            eq = max(0.01, eq * (1.0 + r_val * risk_frac))
-            peak = max(peak, eq)
-            res_ts = float(rec.get("resolved_at", rec.get("sent_at", 0.0)) or 0.0)
-            if _utc_date_key(res_ts) == today:
-                daily_r += r_val
-    dd_pct = ((peak - eq) / peak) * 100.0 if peak > 0 else 0.0
-    return round(daily_r, 3), round(dd_pct, 2)
+    try:
+        rows = sorted(state.get("__ledger__", []), key=_exit_time)
+        eq, peak, daily = _equity_stats(state, rows, _utc_date_key(now_ts))
+        return daily, (peak - eq) / peak * 100.0
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError, OSError):
+        logger.error("Invalid equity history. Pausing new entries pending review.")
+        return math.nan, math.nan
 
 
 def _active_override_reason(
@@ -1151,14 +1178,25 @@ def _is_on_cooldown(
     return entry.get("bar_ts") == bar_ts and prev_dir == direction
 
 
-def _prune_ledger(ledger: list[dict[str, Any]], max_resolved: int = 250) -> list[dict[str, Any]]:
-    """Keep ALL OPEN trades plus last 250 resolved (>=200 needed for 95% live proof)."""
-    closed_indices = [i for i, r in enumerate(ledger) if isinstance(r, dict) and r.get("status", "OPEN") != "OPEN"]
-    keep_closed = set(closed_indices[-max_resolved:])
-    return [
-        r for i, r in enumerate(ledger)
-        if isinstance(r, dict) and (r.get("status", "OPEN") == "OPEN" or i in keep_closed)
-    ]
+def _prune_ledger(ledger, max_resolved=250, *, state=None, now_ts=None):
+    """Keep open setups and today's results. Carry older equity and peak across trims."""
+    try:
+        closed = sorted((r for r in ledger if r.get("status", "OPEN") != "OPEN"), key=_exit_time)
+        if len(closed) <= max_resolved:
+            return ledger
+        trim = closed[:-max_resolved]
+        if state is not None:
+            day_start = int(time.time() if now_ts is None else now_ts) // 86400 * 86400
+            trim = [r for r in trim if _exit_time(r) < day_start]
+            if not trim:
+                return ledger
+            eq, peak, _ = _equity_stats(state, trim, None)
+            state["__equity_checkpoint__"] = {"equity": eq, "peak": peak}
+        removed = {id(r) for r in trim}
+        return [r for r in ledger if id(r) not in removed]
+    except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+        logger.error("Cannot checkpoint ledger. Retaining all records.")
+        return ledger
 
 
 def _prune_shadow_ledger(
@@ -1247,7 +1285,7 @@ def _update_live_ledger(
             invalidated += 1
             total_r += float(rec.get("r", 0.0))
 
-    state["__ledger__"] = _prune_ledger(ledger)
+    state["__ledger__"] = _prune_ledger(ledger, state=state, now_ts=now_ts)
     if wins + losses + invalidated + expired == 0:
         return ""
     inv_txt = f"/{invalidated}X" if invalidated > 0 else ""
@@ -1308,7 +1346,7 @@ def _record_ledger_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float,
     row = _build_ledger_dict(sig, now_ts)
     row.update(market="futures", watch_enabled=delivered)
     ledger.append(row)
-    state["__ledger__"] = _prune_ledger(ledger)
+    state["__ledger__"] = _prune_ledger(ledger, state=state, now_ts=now_ts)
 
 
 def _record_shadow_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float, reason: str) -> bool:
@@ -1497,6 +1535,9 @@ def scan_market_once(
         for tf in timeframes
     )
     need_macro_prefetch = send_heartbeat or allow_stale_bar or in_fresh_window
+    if not need_macro_prefetch:
+        # Outside the entry window only monitoring, replay and BTC health need candles.
+        needed_pairs = _monitor_pairs(since_1m)
     discard_macro = False
     pool = ThreadPoolExecutor(max_workers=3)
     try:
@@ -1645,7 +1686,7 @@ def scan_market_once(
                     df=df,
                     htf_bias=htf_bias,
                     btc_bias=btc_bias_tf,
-                    ml_model=ml_model if ml_enabled else None,
+                    ml_model=None,  # Score once after funding is known.
                     mkt_breadth=mkt_breadth,
                     btc_ret_6=br6,
                     btc_ret_24=br24,
@@ -1662,7 +1703,7 @@ def scan_market_once(
                             df=df,
                             htf_bias=htf_bias,
                             btc_bias=btc_bias_tf,
-                            ml_model=ml_model if ml_enabled else None,
+                            ml_model=None,  # Score once after funding is known.
                             mkt_breadth=mkt_breadth,
                             btc_ret_6=br6,
                             btc_ret_24=br24,
@@ -1684,11 +1725,6 @@ def scan_market_once(
                 sig.btc_1h_bias = _bias_label(btc_4h_bias if tf == "4h" else btc_1h_bias)
                 stage1_candidates.append(sig)
 
-        stage1_candidates.sort(
-            key=lambda s: ((s.ml_prob if s.ml_active else s.score / 100.0), s.score),
-            reverse=True,
-        )
-        # Never prune candidates using preliminary scores with synthetic funding.
         shortlist = stage1_candidates
         shortlist_syms = {c.symbol for c in shortlist}
         compute_ms = (time.monotonic() - t_comp) * 1000.0
@@ -1708,7 +1744,7 @@ def scan_market_once(
 
     # Record rule-vetoed shadow candidates (no extra HTTP calls needed)
     for sh_v in rule_vetoed_shadow:
-        # Preliminary predictions used synthetic funding and cannot support promotion.
+        # Rule vetoes carry no promotion evidence.
         sh_v.ml_active = False
         sh_v.ml_prob = sh_v.expected_r = math.nan
         sh_v.model_preds = {}
@@ -1855,9 +1891,14 @@ def scan_market_once(
                 state_changed = True
             continue
         ov = sig._override_info
+        gate_day, gate_dd = daily_r, current_dd_pct
         dirs_for_gate = list(open_pre_tp1_dirs)
         risks_for_gate = list(open_pre_tp1_risks)
         if ov is not None:
+            # Include the estimated exit before approving its replacement.
+            preview = {**state, "__ledger__": [r.copy() for r in state["__ledger__"]]}
+            _invalidate_open_positions(preview, sig.symbol, ov[0], sig.entry, wall_start)
+            gate_day, gate_dd = _daily_and_dd_stats(preview, wall_start)
             prev_rec = ov[1]
             prev_d = str(prev_rec.get("dir", "")).upper()
             prev_r = float(prev_rec.get("risk_pct", 0.5) or 0.5) / 100.0
@@ -1869,8 +1910,8 @@ def scan_market_once(
         ok_risk, risk_reason, eff_risk = check_portfolio_risk_gate(
             sig.direction,
             dirs_for_gate,
-            daily_r,
-            current_dd_pct,
+            gate_day,
+            gate_dd,
             cfg=PORTFOLIO_RISK_CFG,
             timeframe=sig.timeframe,
             open_pre_tp1_risks=risks_for_gate,
@@ -1883,7 +1924,7 @@ def scan_market_once(
         sig.risk_pct = round(eff_risk * 100.0, 3 if eff_risk < 0.002 else 2)
         fee_margin_pct = ROUND_TRIP_FEE_RATE * 100.0 * sig.leverage
         total_risk_with_fee = sig.margin_risk_pct + fee_margin_pct
-        sig.suggested_wallet_margin_pct = round(min(35.0, max(2.0, (sig.risk_pct / total_risk_with_fee) * 100.0)), 0)
+        sig.suggested_wallet_margin_pct = _margin_budget(sig.risk_pct, total_risk_with_fee)
 
         if ov is not None:
             ov_reason, prev_rec = ov
@@ -1934,6 +1975,7 @@ def scan_market_once(
             sent_at = time.time() if send_telegram else wall_start
             if ov is not None:
                 _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, wall_start)
+                daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
                 prev_d = str(ov[1].get("dir", "")).upper()
                 prev_r = float(ov[1].get("risk_pct", 0.5) or 0.5) / 100.0
                 for idx_rm, (d_rm, r_rm) in enumerate(zip(open_pre_tp1_dirs, open_pre_tp1_risks, strict=False)):
