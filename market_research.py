@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from entry_policy import MIN_ENTRY_R
 from market_validation import drift
+from market_rotation import compare
 from market_benchmark import run_benchmarks
 from market_access import research_summary
 from data_lake import BinanceVisionDataLake
@@ -24,7 +25,7 @@ def report_metrics(rows):
             "win_rate_pct":float((r>0).mean()*100),"max_dd_pct":float(dd.max()*100),
             "sharpe_per_trade":float(r.mean()/r.std()) if r.std()>0 else None}
 
-def evaluate(rows, cutoff):
+def evaluate(rows, cutoff, *, pools=None):
     train=rows[rows.end<cutoff]; hold=rows[rows.decision>=cutoff].copy()
     models={}; drift_reports={}
     hold["edge"]=np.nan
@@ -34,6 +35,9 @@ def evaluate(rows, cutoff):
         mask=(hold.tf==tf)&(hold.side==side)
         hold.loc[mask,"edge"]=model.predict(hold.loc[mask,list(FEATURES)])
         drift_reports[f"{tf}:{side}"]=drift(r,hold.loc[mask],model)
+    if pools is not None:
+        pools.append(hold[["market","symbol","tf","decision","side","edge","entry",
+                           "stop","end","exit_px","risk","r","reason"]].copy())
     eligible=hold[np.isfinite(hold.edge)&(hold.edge >= MIN_ENTRY_R)]
     # Chronological portfolio: one open position, select strongest causal prediction at same bar.
     aligned=eligible.groupby(["symbol","decision","side"]).tf.nunique()
@@ -63,6 +67,7 @@ def evaluate(rows, cutoff):
 def main():
     p=argparse.ArgumentParser(); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); p.add_argument("--output",type=Path,default=Path("market_research.json")); p.add_argument("--freeze-cutoff", default="2026-12-26T00:00:00Z"); args=p.parse_args()
     result={"status":"research_only","cost_assumptions":COSTS,"markets":{}}
+    pools = {"spot": [], "futures": []}
     for market in ("spot","futures"):
         lake=BinanceVisionDataLake(lake_dir=args.lake_dir,symbols=args.symbols,market=market)
         records=[]; coverage={}
@@ -86,7 +91,7 @@ def main():
             cutoff=start+(end-start)*frac
             # Bound first fold to next split, preventing repeated holdout periods.
             upper=start+(end-start)*.80 if frac==.60 else end+pd.Timedelta(seconds=1)
-            folds.append({"cutoff":str(cutoff),**evaluate(rows[(rows.decision<upper)&(rows.end<=upper)],cutoff)})
+            folds.append({"cutoff":str(cutoff),**evaluate(rows[(rows.decision<upper)&(rows.end<=upper)],cutoff,pools=pools[market])})
         freeze=pd.Timestamp(args.freeze_cutoff)
         frozen=evaluate(rows,freeze)
         frozen["cutoff"]=str(freeze)
@@ -103,6 +108,8 @@ def main():
                                    "promotion_allowed":False}
         for i,fold in enumerate(folds):
             print(market,"fold",i+1,json.dumps({k:v for k,v in fold.items() if k!="models"},allow_nan=False),flush=True)
+    result["rotation"] = [compare(s, f) for s, f in zip(pools["spot"], pools["futures"], strict=True)]
+    print("Rotation diagnostics", json.dumps(result["rotation"], allow_nan=False), flush=True)
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
     args.output.with_name("market_research_summary.json").write_text(json.dumps(research_summary(result),indent=2,allow_nan=False)+"\n")
 if __name__=="__main__": main()
