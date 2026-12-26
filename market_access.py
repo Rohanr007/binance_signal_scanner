@@ -38,7 +38,7 @@ def guarded_market_scan(market,symbols,scan):
 
 def research_summary(report):
     """Allowlist aggregate evaluation metrics, never datasets, models, previews or positions."""
-    keys=("cutoff","portfolio","by_tf","by_side","independent_1h_4h_confirmed","1h_4h_trend_aligned",
+    keys=("cutoff","benchmarks","portfolio","by_tf","by_side","independent_1h_4h_confirmed","1h_4h_trend_aligned",
           "training_rows","holdout_rows","eligible_rows","drift","first_decision","last_decision","model_sha256")
     def fold_summary(f):
         return {k:f[k] for k in keys if k in f}
