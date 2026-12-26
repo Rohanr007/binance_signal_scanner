@@ -332,6 +332,24 @@ _FAPI_LOCK = threading.Lock()
 _FAPI_BLOCKED: bool = False
 
 
+def _funding_window(rows: list[dict], now_ms: int) -> list[float]:
+    """Use the training window, minimum observations and 12h as-of tolerance."""
+    import math
+
+    try:
+        points = sorted((int(row["fundingTime"]), float(row["fundingRate"])) for row in rows)
+    except (TypeError, ValueError, KeyError, OverflowError):
+        return []
+    if len(points) < 15 or not 0 <= now_ms - points[-1][0] <= 43_200_000:
+        return []
+    window = points[-90:]
+    if len({ts for ts, _ in window}) != len(window):
+        return []
+    if any(ts <= 0 or not math.isfinite(rate) for ts, rate in window):
+        return []
+    return [rate for _, rate in window]
+
+
 def fetch_funding_history_and_z(
     symbol: str,
     limit: int = 100,
@@ -354,7 +372,6 @@ def fetch_funding_history_and_z(
 
     for src in sources:
         try:
-            rates: list[float] = []
             if src == "binance":
                 r = _get_session().get(
                     f"{PUBLIC_FAPI_URL}/fapi/v1/fundingRate",
@@ -369,8 +386,6 @@ def fetch_funding_history_and_z(
                 if r.status_code != 200:
                     continue
                 rows = r.json()
-                if isinstance(rows, list) and rows:
-                    rates = [float(x["fundingRate"]) for x in rows if x.get("fundingRate") is not None]
                 src_label = "binance_fapi"
             else:
                 r = _get_session().get(
@@ -382,23 +397,17 @@ def fetch_funding_history_and_z(
                 if r.status_code != 200:
                     continue
                 rows = r.json().get("data") or []
-                if rows:
-                    # OKX returns newest-first -> reverse to chronological order
-                    rates = [float(x["fundingRate"]) for x in reversed(rows) if x.get("fundingRate") is not None]
                 src_label = "okx_swap_ref"
 
-            if not rates:
+            window = _funding_window(rows, int(datetime.now(timezone.utc).timestamp() * 1000))
+            if not window:
                 continue
-            latest = rates[-1]
-            window = rates[-90:]
-            if len(window) >= 15:
-                mean_r = sum(window) / len(window)
-                var_r = sum((v - mean_r) ** 2 for v in window) / len(window)
-                std_r = math.sqrt(var_r)
-                fz = max(-4.0, min(4.0, (latest - mean_r) / std_r)) if std_r > 1e-12 else 0.0
-            else:
-                fz = 0.0
-            return latest, round(fz, 4), src_label
+            latest = window[-1]
+            mean_r = sum(window) / len(window)
+            var_r = sum((v - mean_r) ** 2 for v in window) / len(window)
+            std_r = math.sqrt(var_r)
+            fz = max(-4.0, min(4.0, (latest - mean_r) / std_r)) if std_r > 1e-12 else 0.0
+            return latest, fz, src_label
         except Exception as exc:
             logger.debug("Funding history (%s) failed for %s: %s", src, sym, exc)
             continue

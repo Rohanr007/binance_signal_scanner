@@ -42,3 +42,16 @@ class EntryPolicyTests(unittest.TestCase):
             self.assertEqual(not _entry_veto(sig, -.1), accepted)
         sig.expected_r = .001
         self.assertTrue(_entry_veto(sig, -.1))
+
+    def test_funding_window(self):
+        from market_intel import _funding_window
+        now = 1_800_000_000_000
+        rows = [{"fundingTime": str(now - i * 28_800_000), "fundingRate": str(i / 1e5)}
+                for i in range(15)]
+        self.assertEqual(_funding_window(rows, now)[-1], 0.)
+        self.assertEqual(_funding_window(rows[::-1], now), _funding_window(rows, now))
+        self.assertFalse(_funding_window(rows, now + 43_200_001))
+        self.assertFalse(_funding_window(rows, now - 1))
+        self.assertFalse(_funding_window(rows[:-1], now))
+        self.assertFalse(_funding_window(rows + rows[:1], now))
+        self.assertFalse(_funding_window([dict(rows[0], fundingRate="nan")] + rows[1:], now))

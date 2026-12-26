@@ -1735,7 +1735,7 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, "missing_funding_features"):
                 state_changed = True
             continue
-        sig.funding_rate_pct = round(fr_dec * 100.0, 4)
+        sig.funding_rate_pct = fr_dec * 100.0
         sig.funding_z = float(fz_val)
         sig.funding_source = f_src
         if sig._raw_eval is not None and ml_enabled:
@@ -1745,7 +1745,7 @@ def scan_market_once(
                 utc_hour=sig._utc_hour,
                 htf_bias_int=sig._htf_bias_int,
                 btc_bias_int=sig._btc_bias_int,
-                funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0,
+                funding_rate_8h=fr_dec,
                 funding_z=sig.funding_z,
                 seq_feats=sig._seq_feats,
             )
@@ -1769,7 +1769,7 @@ def scan_market_once(
                     utc_hour=sig._utc_hour,
                     htf_bias_int=sig._htf_bias_int,
                     btc_bias_int=sig._btc_bias_int,
-                    funding_rate_8h=(sig.funding_rate_pct or 0.0) / 100.0,
+                    funding_rate_8h=fr_dec,
                     funding_z=sig.funding_z,
                 )
                 drift = observe_candidate(
