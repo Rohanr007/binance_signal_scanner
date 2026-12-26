@@ -10,6 +10,8 @@ def export():
     result={}
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         for item in z.infolist():
+            # Finder resource forks masquerade as CSV members; never parse them.
+            if "__MACOSX" in item.filename.split("/") or item.filename.rsplit("/",1)[-1].startswith("._"): continue
             matches=[s for s in KRAKEN if re.search(r"(?<![A-Za-z0-9])"+s+r"(?![A-Za-z0-9])",item.filename,re.I)]
             if not matches or not item.filename.lower().endswith(".csv") or item.file_size>100_000_000: continue
             with z.open(item) as member:
