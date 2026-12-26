@@ -28,3 +28,15 @@ data_lake/
 .vscode/
 .idea/
 .DS_Store
+
+# Local checks, simulations and generated research reports
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+/signal_state.dry.json
+/research_report.json
+/market_research_summary.json
+/challenger_metrics.json
+/market_shadow_summary.json

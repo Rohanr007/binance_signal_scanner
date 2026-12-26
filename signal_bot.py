@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import ridge_shadow
+import paper_review
 from setup_watch import notify_updates
 from live_safety import completed_minutes, delivery_store, send_once, setup_key, timely
 from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
@@ -1538,6 +1539,15 @@ def scan_market_once(
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
         needed_pairs = _monitor_pairs(since_1m)
+    paper_book = state.get(paper_review.KEY, {})
+    paper_candidates = []
+    if claims is not None:
+        try:
+            for sym, since in paper_review.pending(paper_book).items():
+                if finite_real(since) and since > 0 and sym in symbols:
+                    since_1m[sym] = min(since, since_1m.get(sym, since))
+        except Exception:
+            logger.warning("Paper minute requests skipped", exc_info=True)
     discard_macro = False
     pool = ThreadPoolExecutor(max_workers=3)
     try:
@@ -1843,6 +1853,11 @@ def scan_market_once(
                 )
                 logger.info("Live PSI %s: %s", sig.timeframe, drift.get("status"))
 
+        if claims is not None and sig._ridge_observation is not None:
+            try:
+                paper_candidates.append(_build_ledger_dict(sig, wall_start))
+            except Exception:
+                logger.warning("Paper observation skipped", exc_info=True)
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
         sig.notes.extend(analyze_headline_warnings(sig.direction, cd.matched_headlines))
@@ -2014,6 +2029,24 @@ def scan_market_once(
             lambda message: send_telegram_alert(token, chat_id, message), claims=claims,
         )
         state_changed |= updates_sent
+
+    # Independent paper results never enter alert gating, live proof or promotion.
+    if claims is not None and (paper_book or paper_candidates):
+        try:
+            light = model_fingerprints.get("lgbm")
+            identity = [light, ridge_snapshot[1]] if light and ridge_snapshot else None
+            reviewed = paper_review.advance(
+                paper_book, paper_candidates, bars_1m, wall_start, identity,
+                PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, observed_at=time.time())
+            if reviewed:
+                json.dumps(reviewed, allow_nan=False)
+                logger.info("Paper agreement 0.9R | gap=%s changed=%s stats=%s",
+                            reviewed["gap"], reviewed["model_changed"], reviewed["stats"])
+                if reviewed != paper_book:
+                    state[paper_review.KEY] = reviewed
+                    state_changed = True
+        except Exception:
+            logger.warning("Paper study unavailable. Retained previous checkpoint.", exc_info=True)
 
     _send_data_degraded_alert(state, token, chat_id, degraded_reasons, wall_start, send_telegram)
     save_state(state, state_path)

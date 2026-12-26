@@ -73,3 +73,29 @@ def test_risk_card_keeps_fractional_budget_visible():
     assert "(0.50% risk)" in card
     assert bot._risk_label(.25) == "0.25"
     assert bot._risk_label(.125) == "0.125"
+
+
+def test_monitor_scan_skips_inactive_symbols_but_keeps_replay(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    now = 1800000000 // 3600 * 3600 + 1800
+    state = {"__ledger_version__": bot.LEDGER_SCHEMA_VERSION,
+             "__ledger__": [dict(sym="ETHUSDT", status="OPEN", sent_at=now-240)],
+             "__shadow_ledger__": [dict(sym="SOLUSDT", status="OPEN", sent_at=now-60)]}
+    candles = Mock(return_value={})
+    minutes = Mock(return_value={})
+    replay = Mock(return_value="")
+    macro = Mock()
+    monkeypatch.setattr(bot, "load_state", lambda _: state)
+    monkeypatch.setattr(bot, "fetch_klines_batch", candles)
+    monkeypatch.setattr(bot, "fetch_1m_klines_batch", minutes)
+    monkeypatch.setattr(bot, "fetch_macro_intel", macro)
+    monkeypatch.setattr(bot, "_update_live_ledger", replay)
+    monkeypatch.setattr(bot.time, "time", lambda: now)
+    result = bot.scan_market_once(symbols=["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"],
+                                  state_path=tmp_path/"state.json", send_telegram=False)
+    assert result == []
+    assert set(candles.call_args.kwargs["pairs"]) == bot._monitor_pairs(["ETHUSDT", "SOLUSDT"])
+    assert set(minutes.call_args.args[0]) == {"ETHUSDT", "SOLUSDT"}
+    replay.assert_called_once()
+    macro.assert_not_called()
