@@ -800,6 +800,10 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
     }
 
 
+def _risk_label(pct: float) -> str:
+    return f"{pct:.2f}" if pct == round(pct, 2) else f"{pct:.3f}"
+
+
 def format_signal_card(s: TradeSignal) -> str:
     dec = _price_decimals(s.entry)
     emoji = "🟢" if s.direction == "LONG" else "🔴"
@@ -853,7 +857,7 @@ def format_signal_card(s: TradeSignal) -> str:
         f"{ml_line}"
         f"{agree_line}"
         f"{thesis_line}"
-        f"💼 Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({s.risk_pct:.3f}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
+        f"💼 Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
         f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
         f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
         f"{intel_section}"

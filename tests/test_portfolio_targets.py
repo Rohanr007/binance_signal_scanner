@@ -66,3 +66,10 @@ def test_exact_win_floor_and_profit_controls():
     decision = evaluate_promotion_gate(None, dict(stats, trades=200, sharpe=2),
         dict(pred_psi=.1, mean_feature_psi=.1, max_feature_psi=.1), config=cfg)
     assert not decision.promoted and "insufficient" in str(decision.reasons).lower()
+
+
+def test_risk_card_keeps_fractional_budget_visible():
+    card, _ = bot.build_verification_test_card()
+    assert "(0.50% risk)" in card
+    assert bot._risk_label(.25) == "0.25"
+    assert bot._risk_label(.125) == "0.125"
