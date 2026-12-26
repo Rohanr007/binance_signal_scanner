@@ -72,7 +72,7 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from drift_monitor import observe_candidate
-from model_registry import check_live_drawdown_rollback
+from model_registry import check_live_drawdown_rollback, compute_live_shadow_scoreboard
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     DEFAULT_RISK_PER_TRADE_PCT,
@@ -433,8 +433,11 @@ def _score_all_ml_models(
     default_th = float(raw_gate) if finite_real(raw_gate) else math.nan
     gates: dict[str, bool] = {}
     for k, v in preds.items():
-        th_k = float(ml_model.model_thresholds.get(k, default_th))
-        gates[k] = bool(math.isfinite(v) and math.isfinite(th_k) and (v > 0.0 if ml_model.is_regression else True) and v >= th_k)
+        th_k = ml_model.model_thresholds.get(k, default_th)
+        if ml_model.is_regression:
+            gates[k] = not entry_veto(v, v, th_k)
+        else:
+            gates[k] = bool(finite_real(v) and finite_real(th_k) and v >= th_k)
     agree = compute_model_agreement(preds, is_regression=ml_model.is_regression, thresholds=ml_model.model_thresholds)
     if ml_model.is_regression:
         pred_r = float(preds.get(ml_model.active_model_name, float("nan")))
@@ -1966,6 +1969,22 @@ def scan_market_once(
     if state_changed:
         _flag_ledger_upload_if_needed()
 
+    # Score the exact frozen LightGBM challenger separately from the live ensemble.
+    # This is observational only. It never authorizes a promotion or an alert.
+    if ml_enabled and ml_model.is_regression and model_fingerprints.get("lgbm"):
+        try:
+            board = compute_live_shadow_scoreboard(state, exact_model=("lgbm", model_fingerprints["lgbm"]))
+            challenger = board.get("lgbm", {})
+            logger.info(
+                "Champion review | LGBM fingerprint=%s filled=%s unfilled=%s live_filled=%s "
+                "win_pct=%s avg_r=%s pf=%s",
+                model_fingerprints["lgbm"][:12], challenger.get("taken_n", 0),
+                challenger.get("unfilled_n", 0), board.get("live", {}).get("taken_n", 0),
+                *(challenger.get(k) if challenger.get("taken_n") else None
+                  for k in ("win_rate_pct", "avg_r", "profit_factor")),
+            )
+        except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError):
+            logger.warning("Shadow comparison unavailable due to invalid ledger fields")
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if ml_enabled and ml_model.is_regression:
         avail_tag = ",".join(ml_model.available_base_models())
