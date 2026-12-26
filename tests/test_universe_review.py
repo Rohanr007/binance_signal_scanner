@@ -37,3 +37,31 @@ def test_only_completed_delivered_fills_train_error_estimate_once():
     assert out["last_week_fills"] == out["trailing_fills"] == 1
     assert -.04 < out["experimental_bias_r"] < 0
     assert feedback({}, START)["experimental_bias_r"] is None
+
+
+def test_error_correction_only_uses_information_known_before_alert():
+    from universe_review import previous_week
+    def row(sym, sent, end, outcome, model="same"):
+        return dict(sym=sym, bar_ts=sym, tf="1h", dir="LONG", status="EXPIRED",
+                    filled=True, watch_enabled=True, sent_at=sent/1e9, resolved_at=end/1e9,
+                    r=outcome, expected_r=.2, model_fingerprints={"ensemble":model})
+    prior = row("A", START-10*DAY, START-9*DAY, -.8)
+    current = row("B", START-6*DAY, START-DAY, -.8)
+    different = row("C", START-10*DAY, START-9*DAY, 100, model="other")
+    assert previous_week({"__ledger__":[current]}, START, "same")["n"] == 0
+    result = previous_week({"__ledger__":[current, current, different, prior]}, START, "same")
+    assert result["n"] == 1 and .96 < result["adjusted_mae_r"] < result["raw_mae_r"] == 1
+
+
+def test_next_snapshot_has_the_same_forecasts_as_the_walk_forward_model():
+    from universe_review import fit_next, FEATURE_NAMES, PureNumpyLinear
+    rng = np.random.default_rng(47)
+    x = rng.normal(size=(260,len(FEATURE_NAMES)))
+    records = [dict(entry_ts=START-i*DAY, feat=feat,
+                    exit_variants={.9:dict(exit_ts=START-(i-2)*DAY, r=float(feat[0]))})
+               for i,feat in enumerate(x)]
+    artifact = fit_next(records, START)
+    assert artifact["training_rows"] == 251 and artifact["research_only"]
+    model = PureNumpyLinear.from_dict(artifact["model"])
+    expected, _ = weekly_scores(records, np.array([START]), x[:1])
+    np.testing.assert_allclose(model.predict_raw_batch(x[:1]), expected, rtol=0, atol=1e-12)

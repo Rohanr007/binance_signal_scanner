@@ -1,5 +1,6 @@
 """Read-only, matched replay of the registered evaluation snapshot. No model writes."""
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,6 +31,26 @@ def summarize(records, scores, threshold, risk=PORTFOLIO_RISK_CFG):
     stats["by_side"] = {side:round(sum(t["r"] for t in run["taken"] if t["dir"] == side),3)
                         for side in ("LONG","SHORT")}
     return stats
+
+
+def check_drift_baseline(model, fingerprint, dev, cutoff):
+    """Rebuild monitoring histograms from pre-evaluation candidates only."""
+    for tf in ("1h", "4h"):
+        rows = [t for t in dev if t["tf"] == tf]
+        if not fingerprint or len(rows) < 200 or max(t["exit_ts"] for t in rows) >= cutoff:
+            raise ValueError("Insufficient development coverage for the drift baseline")
+        features = np.array([t["feat"] for t in rows])
+        scores = model.predict_expected_r_batch(features, S=np.array([t["seq"] for t in rows]))
+        profile = build_reference_profile(features, scores)
+        summary = compute_psi_against_profile(profile, features, scores)
+        if not summary["valid"] or max(summary["pred_psi"], summary["max_feature_psi"]) > 1e-10:
+            raise ValueError("Drift baseline failed its self-check")
+        payload = dict(fingerprint=fingerprint, timeframe=tf, n=len(rows), profile=profile,
+                       last_exit=int(max(t["exit_ts"] for t in rows)), cutoff=int(cutoff))
+        print("DRIFT_CHECK", tf, len(rows), fingerprint[:12], flush=True)
+        if os.getenv("EXPORT_DRIFT_REFERENCE") == "1":
+            # Only aggregate development distributions. No live data or model weights.
+            print("DRIFT_REFERENCE", tf, json.dumps(payload, separators=(",", ":"), allow_nan=False), flush=True)
 
 
 def main():
@@ -65,6 +86,8 @@ def main():
     dev = [t for t in records if t["exit_ts"] < end and t["entry_ts"] < end-pd.Timedelta("192h").value]
     if len(dev) < 200:
         raise RuntimeError("Insufficient matured development data")
+    if eligible.get(champion.active_model_name) == fingerprints.get(champion.active_model_name):
+        check_drift_baseline(champion, eligible.get(champion.active_model_name), dev, end)
     sw = compute_sample_weights(np.array([t["entry_ts"] for t in dev]),
                                 np.array([t["exit_ts"] for t in dev]),
                                 np.array([t["symbol"] for t in dev]))
@@ -107,7 +130,7 @@ def main():
     light = preds["lgbm"]
     study(records, valid, x, policies["incumbent"][0], fixed, light, half, PORTFOLIO_RISK_CFG,
           run_portfolio_simulation, BinanceVisionDataLake(market="spot", use_rest_tail=False),
-          SIGNAL_SYMBOLS, state)
+          SIGNAL_SYMBOLS, state, fingerprint=eligible.get("ensemble"))
     blend = np.minimum(light, fixed)
     dates = np.array([t["entry_ts"] for t in valid])
     split = pd.Timestamp("2026-05-01T00:00Z").value
