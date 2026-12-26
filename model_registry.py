@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from config import BASE_DIR
+from entry_policy import allowed_entry
 from ml_ranker import WEIGHTS_PATH
 from signal_core import atomic_write_json as _atomic_write_json
 from signal_core import atomic_write_text as _atomic_write_text
@@ -425,7 +426,7 @@ def compute_live_shadow_scoreboard(
             all_p.append(pv)
             all_r.append(rv)
             mg = rec.get("model_gates")
-            took = bool(mg[mname]) if isinstance(mg, dict) and mname in mg else pv > 0.0
+            took = allowed_entry(pv) and (not isinstance(mg, dict) or mg.get(mname, True) is True)
             if took:
                 taken_r.append(rv)
         unfilled_taken = 0
@@ -435,7 +436,7 @@ def compute_live_shadow_scoreboard(
                 continue
             pv = float(mp[mname])
             mg = rec.get("model_gates")
-            took = bool(mg[mname]) if isinstance(mg, dict) and mname in mg else pv > 0.0
+            took = allowed_entry(pv) and (not isinstance(mg, dict) or mg.get(mname, True) is True)
             if took:
                 unfilled_taken += 1
         entry = _summarize(taken_r, scored_n=len(all_r), unfilled_n=unfilled_taken)
