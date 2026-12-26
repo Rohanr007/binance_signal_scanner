@@ -1,4 +1,4 @@
-name: Coinalyze one-shot candle error magnitude validation
+name: Coinalyze fixed-month parity and funding research
 on:
   push:
     branches: ['chatgpt/coinalyze-one-shot-research']
@@ -20,4 +20,4 @@ jobs:
       - name: Validate authenticated market data (aggregate results only)
         env:
           COINALYZE_API_KEY: ${{ secrets.COINALYZE_API_KEY }}
-        run: python coinalyze_probe.py
+        run: python coinalyze_extended.py
