@@ -975,6 +975,9 @@ def evaluate_bar_signal(
     }
 
 
+MAX_PROJECTED_DD_PCT = 14.99
+
+
 @dataclass(frozen=True)
 class PortfolioRiskConfig:
     risk_per_trade_pct: float = DEFAULT_RISK_PER_TRADE_PCT
@@ -1011,10 +1014,18 @@ def check_portfolio_risk_gate(
 ) -> tuple[bool, str, float]:
     """Enforce daily loss stop, total open risk, correlated risk, and DD risk throttling."""
     c = cfg or PortfolioRiskConfig()
+    if not (math.isfinite(daily_realized_r) and 0 <= current_dd_pct <= 100):
+        return False, "invalid portfolio statistics", 0.0
     if daily_realized_r <= c.daily_loss_stop_r:
         return False, f"daily loss stop ({daily_realized_r:+.2f}R <= {c.daily_loss_stop_r:.1f}R)", 0.0
     trade_risk = effective_risk_pct(current_dd_pct, c, timeframe=timeframe)
-    if open_pre_tp1_risks is not None and len(open_pre_tp1_risks) == len(open_pre_tp1_dirs):
+    if not math.isfinite(trade_risk) or trade_risk <= 0:
+        return False, "invalid entry risk", 0.0
+    if open_pre_tp1_risks is not None:
+        if len(open_pre_tp1_risks) != len(open_pre_tp1_dirs) or any(
+            not math.isfinite(r) or r <= 0 for r in open_pre_tp1_risks
+        ):
+            return False, "invalid open risk", 0.0
         total_open_risk = sum(float(r) for r in open_pre_tp1_risks)
         corr_risk = sum(
             float(r)
@@ -1025,6 +1036,11 @@ def check_portfolio_risk_gate(
         total_open_risk = len(open_pre_tp1_dirs) * c.risk_per_trade_pct
         same_dir = sum(1 for d in open_pre_tp1_dirs if str(d).upper() == direction.upper())
         corr_risk = same_dir * c.risk_per_trade_pct
+    # Fractions are of current modeled equity. Reserve one stop for every
+    # pre-TP1 setup including this one. Gaps and execution costs can exceed it.
+    projected_dd = current_dd_pct + (100 - current_dd_pct) * (total_open_risk + trade_risk)
+    if not math.isfinite(projected_dd) or projected_dd > MAX_PROJECTED_DD_PCT:
+        return False, f"projected drawdown {projected_dd:.3f}% exceeds budget", 0.0
     if total_open_risk + trade_risk > c.max_total_open_risk_pct + 1e-9:
         return False, f"max total open risk ({total_open_risk * 100:.2f}%/{c.max_total_open_risk_pct * 100:.2f}%)", 0.0
     if corr_risk + trade_risk > c.max_correlated_open_risk_pct + 1e-9:

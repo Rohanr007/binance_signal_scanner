@@ -11,8 +11,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Inspect tracked files
-        run: git ls-files
+      - name: Reject tracked local state and Python caches
+        run: |
+          if git ls-files | grep -E '(^|/)(__pycache__|[.]pytest_cache|[.]ruff_cache)/|[.]py[co]$|^(signal_state([.]dry)?|bot_state)[.]json$'; then
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

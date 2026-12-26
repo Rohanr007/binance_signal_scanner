@@ -356,6 +356,7 @@ def build_dataset_for_pair(
     max_hold: int = DEFAULT_MAX_HOLD_BARS,
     stop_atr_mult: float = DEFAULT_STOP_ATR_MULT,
     tp1_r: float = DEFAULT_TP1_R,
+    research_targets: tuple[float, ...] = (),
     tp2_r: float = DEFAULT_TP2_R,
     tp3_r: float = DEFAULT_TP3_R,
     use_structural_stop: bool = True,
@@ -439,31 +440,34 @@ def build_dataset_for_pair(
             i += 1
             continue
 
-        filled, net_r, exit_idx, status, hit_tp1 = simulate_trade_path(
-            ind["open"],
-            ind["high"],
-            ind["low"],
-            ind["close"],
-            start_idx=i + 1,
-            max_hold_bars=max_hold,
-            entry=entry_px,
-            stop_dist=raw_ev["stop_dist"],
-            d_sign=d,
-            tp1_r=tp1_r,
-            tp2_r=tp2_r,
-            tp1_weight=DEFAULT_TP1_WEIGHT,
-            entry_cost_rate=entry_cost,
-            stop_cost_rate=stop_cost,
-            tp_cost_rate=tp_cost,
-            exit_mode=exit_mode,
-            trail_atr_arr=ind["atr"] if exit_mode == "trailing_atr" else None,
-            trail_atr_mult=trail_atr_mult,
-            fund_ts=fund_ts,
-            fund_csum=fund_csum,
-            bar_ts_ns=ts_ns,
-            tf_ns=tf_ns,
-            limit_entry=limit_entry,
-        )
+        def replay(first_target):
+            return simulate_trade_path(
+                ind["open"],
+                ind["high"],
+                ind["low"],
+                ind["close"],
+                start_idx=i + 1,
+                max_hold_bars=max_hold,
+                entry=entry_px,
+                stop_dist=raw_ev["stop_dist"],
+                d_sign=d,
+                tp1_r=first_target,
+                tp2_r=tp2_r,
+                tp1_weight=DEFAULT_TP1_WEIGHT,
+                entry_cost_rate=entry_cost,
+                stop_cost_rate=stop_cost,
+                tp_cost_rate=tp_cost,
+                exit_mode=exit_mode,
+                trail_atr_arr=ind["atr"] if exit_mode == "trailing_atr" else None,
+                trail_atr_mult=trail_atr_mult,
+                fund_ts=fund_ts,
+                fund_csum=fund_csum,
+                bar_ts_ns=ts_ns,
+                tf_ns=tf_ns,
+                limit_entry=limit_entry,
+            )
+
+        filled, net_r, exit_idx, status, hit_tp1 = replay(tp1_r)
         if not filled and status != "UNFILLED":
             i += 1
             continue
@@ -534,6 +538,16 @@ def build_dataset_for_pair(
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
         )
+        # Optional exit-only sensitivity study. No re-fit, label or feature changes.
+        if research_targets:
+            variants = {}
+            for first in research_targets:
+                alt_fill, alt_r, alt_idx, alt_status, alt_hit = replay(first)
+                if alt_fill != filled:
+                    raise ValueError("An exit variant changed entry eligibility")
+                variants[first] = dict(r=float(alt_r), y=int(alt_r > 0), status=alt_status,
+                                       hit_tp1=bool(alt_hit), exit_ts=int(ts_ns[alt_idx] + tf_ns))
+            records[-1]["exit_variants"] = variants
         # Candidate discovery must not depend on the hypothetical exit of an earlier setup.
         # Portfolio simulation applies actual exposure locks after model selection.
         i += 1
@@ -692,6 +706,7 @@ def run_portfolio_simulation(
     metrics = compute_oos_metrics(ys, ps, rs, ets, threshold=0.5, risk_per_trade_pct=cfg.risk_per_trade_pct * 100.0)
     metrics["threshold"] = float(threshold)
     metrics["log_loss"] = None  # regression, not probability classification
+    metrics["portfolio_dd_unrounded_pct"] = float(max_dd_pct)
     metrics["portfolio_max_dd_pct"] = round(max_dd_pct, 2)
     metrics["portfolio_return_pct"] = round((equity - 1.0) * 100.0, 2)
     metrics["ci95"] = compute_mean_r_ci95(rs)
@@ -700,6 +715,7 @@ def run_portfolio_simulation(
     filled_rs = np.asarray([t["r"] for t in filled_rows], dtype=np.float64)
     metrics["alerts"] = len(taken)
     metrics["filled_trades"] = len(filled_rows)
+    metrics["filled_wins"] = int(np.count_nonzero(filled_rs > 0))
     metrics["fill_rate_pct"] = round(100.0 * len(filled_rows) / len(taken), 2)
     metrics["filled_win_rate_pct"] = round(100.0 * float(np.mean(filled_rs > 0)), 2) if len(filled_rs) else None
     metrics["avg_r_per_filled"] = round(float(np.mean(filled_rs)), 4) if len(filled_rs) else None
@@ -1549,8 +1565,8 @@ def train_and_validate(
         if fingerprint
         else {}
     )
-    if champ_eval_model is not None:
-        gcfg.require_exact_shadow = True
+    gcfg.require_profit_targets = True
+    gcfg.require_exact_shadow = True
     decision: GateDecision = evaluate_promotion_gate(
         champion_metrics=champion_oos,
         challenger_metrics=challenger_oos,
