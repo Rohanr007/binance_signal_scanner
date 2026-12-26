@@ -25,11 +25,12 @@ def export():
                 fields=reader.fieldnames or []
                 readers={re.sub(r"[^a-z]","",k.lower()):k for k in fields}
                 t=next((readers[k] for k in ("timestamp","time","datetime","date") if k in readers),None)
-                rate=next((readers[k] for k in ("relativefundingrate","fundingrate","rate") if k in readers),None)
+                rate=next((readers[k] for k in ("relativerate","relativefundingrate") if k in readers),None)
                 status={"schema":fields[:12],"rows":0,"encoding":encoding}
                 if t and rate:
                     times=[]
                     for r in reader:
+                        if r.get("tradeable","").upper()!=matches[0]: raise ValueError("wrong contract in export")
                         num(r[rate]);v=r[t].strip()
                         if v.isdigit():
                             n=int(v); times.append(datetime.fromtimestamp(n/(1000 if n>10**11 else 1),timezone.utc))
