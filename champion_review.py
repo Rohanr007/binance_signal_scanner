@@ -7,7 +7,8 @@ import numpy as np
 import pandas as pd
 
 from entry_policy import MIN_ENTRY_R
-from ml_ranker import MLMetaRanker, PureNumpyLinear
+from ml_ranker import (MLMetaRanker, PureNumpyLinear, FEATURE_NAMES, build_reference_profile,
+                       compute_psi_against_profile)
 from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard
 from signal_bot import PORTFOLIO_RISK_CFG
 from train_ml import (compute_sample_weights, _load_champion_eval_model, load_spot_lake_and_build_records,
@@ -63,7 +64,20 @@ def main():
                                 np.array([t["symbol"] for t in dev]))
     ridge = PureNumpyLinear().fit(np.array([t["feat"] for t in dev]),
                                   np.array([t["r"] for t in dev]), sample_weight=sw)
-    policies["ridge_refit"] = ridge.predict_raw_batch(x), MIN_ENTRY_R
+    # Full precision, portable model data only. No ledger rows or prices.
+    params = dict(family="ridge_linear", l2_reg=ridge.l2_reg, bias=ridge.bias,
+                  weights=ridge.weights.tolist(), mean=ridge.mean.tolist(), std=ridge.std.tolist())
+    frozen = PureNumpyLinear.from_dict(json.loads(json.dumps(params, allow_nan=False)))
+    pred = frozen.predict_raw_batch(x)
+    np.testing.assert_allclose(pred, ridge.predict_raw_batch(x), rtol=0, atol=1e-12)
+    policies["ridge_refit"] = pred, MIN_ENTRY_R
+    features = np.array([t["feat"] for t in dev])
+    profile = build_reference_profile(features, frozen.predict_raw_batch(features))
+    drift = compute_psi_against_profile(profile, x, pred)
+    print("RIDGE_PSI",json.dumps({k:v for k,v in drift.items() if k!="feature_psi"}, allow_nan=False))
+    print("RIDGE_PARAMS",json.dumps(dict(features=list(FEATURE_NAMES), model=params,
+                                        cutoff=int(cutoff), floor=MIN_ENTRY_R),allow_nan=False))
+
     half = replace(PORTFOLIO_RISK_CFG, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
     ledger = Path("signal_state.json")
     state = json.loads(ledger.read_text()) if ledger.exists() else {}
