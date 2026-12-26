@@ -74,7 +74,7 @@ jobs:
             fi
           fi
 
-      - name: Run Signal Engine (v5 Spot Parity)
+      - name: Run Signal Engine (v6 Dual-TF Spot Parity)
         env:
           HEARTBEAT: ${{ inputs.heartbeat }}
           TEST_ALERT: ${{ inputs.test_alert }}

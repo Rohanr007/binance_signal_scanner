@@ -271,6 +271,7 @@ class GateConfig:
     max_feature_psi: float = 0.50  # severe single-feature drift guard; review with OOS evidence
     min_wf_positive_frac: float = 0.50
     min_shadow_trades: int = 20
+    require_exact_shadow: bool = False
 
 
 @dataclass
@@ -289,41 +290,72 @@ def _beats_by_pct(challenger_val: float, champion_val: float, gain_pct: float) -
     return challenger_val >= champion_val + max(0.05, abs(champion_val) * (gain_pct / 100.0))
 
 
-def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+def compute_live_shadow_scoreboard(
+    state: dict[str, Any] | None,
+    *,
+    exact_model: tuple[str, str] | None = None,
+) -> dict[str, dict[str, Any]]:
     """Aggregate resolved live & shadow outcomes separately for every model and baseline.
 
     Reads both `__ledger__` (alerted live calls) and `__shadow_ledger__` (non-alerted
     shadow candidates, including those filtered by ML gate or rule vetoes). Deduplicates
-    by `(sym, bar_ts, dir)` so each signal is counted once.
+    by `(sym, bar_ts, dir, tf)` so each timeframe signal is counted once. Keeps `UNFILLED`
+    limit opportunities separate from filled-trade `taken_n`, `win_rate_pct`, `avg_r`,
+    and `profit_factor` while also reporting `unfilled_n`, `fill_rate_pct`, and `avg_r_per_alert`.
     """
     if not isinstance(state, dict):
         return {}
     closed_statuses = ("WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED")
-    seen: set[tuple[str, str, str]] = set()
+    valid_statuses = (*closed_statuses, "UNFILLED")
+    seen: set[tuple[str, str, str, str]] = set()
     combined: list[tuple[bool, dict[str, Any]]] = []
+    unfilled_rows: list[tuple[bool, dict[str, Any]]] = []
     for is_live, key in ((True, "__ledger__"), (False, "__shadow_ledger__")):
         rows = state.get(key)
         if not isinstance(rows, list):
             continue
         for rec in rows:
-            if not isinstance(rec, dict) or rec.get("status", "OPEN") not in closed_statuses:
+            if not isinstance(rec, dict):
                 continue
-            dedup = (str(rec.get("sym", "")).upper(), str(rec.get("bar_ts", "")), str(rec.get("dir", "")).upper())
+            status = str(rec.get("status", "OPEN"))
+            if status not in valid_statuses:
+                continue
+            if exact_model and (rec.get("model_fingerprints") or {}).get(exact_model[0]) != exact_model[1]:
+                continue
+            dedup = (
+                str(rec.get("sym", "")).upper(),
+                str(rec.get("bar_ts", "")),
+                str(rec.get("dir", "")).upper(),
+                str(rec.get("tf", "1h")).lower(),
+            )
             if dedup[1] and dedup in seen:
                 continue
             if dedup[1]:
                 seen.add(dedup)
-            combined.append((is_live, rec))
+            if status == "UNFILLED":
+                unfilled_rows.append((is_live, rec))
+            else:
+                combined.append((is_live, rec))
 
-    if not combined:
+    if not combined and not unfilled_rows:
         return {}
 
-    def _summarize(rs: list[float], preds: list[float] | None = None, scored_n: int = 0) -> dict[str, Any]:
+    def _summarize(
+        rs: list[float],
+        preds: list[float] | None = None,
+        scored_n: int = 0,
+        unfilled_n: int = 0,
+    ) -> dict[str, Any]:
         n = len(rs)
+        total_alerts = n + unfilled_n
+        fill_rate = round(100.0 * n / total_alerts, 1) if total_alerts > 0 else None
+        avg_r_alert = round(float(sum(rs)) / total_alerts, 4) if total_alerts > 0 else 0.0
         if n == 0:
             out: dict[str, Any] = {
                 "scored_n": scored_n, "taken_n": 0, "win_rate_pct": 0.0,
                 "avg_r": 0.0, "total_r": 0.0, "profit_factor": 0.0, "max_dd_r": 0.0,
+                "unfilled_n": unfilled_n, "alerts_total": total_alerts,
+                "fill_rate_pct": fill_rate, "avg_r_per_alert": avg_r_alert,
             }
         else:
             arr = np.asarray(rs, dtype=np.float64)
@@ -341,6 +373,10 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
                 "total_r": round(float(np.sum(arr)), 2),
                 "profit_factor": round(pf, 3),
                 "max_dd_r": round(dd_r, 2),
+                "unfilled_n": unfilled_n,
+                "alerts_total": total_alerts,
+                "fill_rate_pct": fill_rate,
+                "avg_r_per_alert": avg_r_alert,
             }
         if preds is not None and len(preds) >= 5:
             pa = np.asarray(preds, dtype=np.float64)
@@ -350,21 +386,28 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
         return out
 
     live_rs = [float(r.get("r", 0.0)) for is_l, r in combined if is_l]
+    live_unfilled = sum(1 for is_l, _ in unfilled_rows if is_l)
     pass_items = [(is_l, r) for is_l, r in combined if not r.get("rule_vetoed", False)]
+    pass_unfilled = [r for _, r in unfilled_rows if not r.get("rule_vetoed", False)]
     pass_rs = [float(r.get("r", 0.0)) for _, r in pass_items]
     scoreboard: dict[str, dict[str, Any]] = {
-        "live": _summarize(live_rs, scored_n=len(live_rs)),
-        "rules_all": _summarize(pass_rs, scored_n=len(pass_rs)),
+        "live": _summarize(live_rs, scored_n=len(live_rs), unfilled_n=live_unfilled),
+        "rules_all": _summarize(pass_rs, scored_n=len(pass_rs), unfilled_n=len(pass_unfilled)),
     }
 
     # Filter-mode tracker: candidates that passed static rule vetoes vs rule-vetoed ones
     rule_veto_rs = [float(r.get("r", 0.0)) for _, r in combined if r.get("rule_vetoed", False)]
-    if rule_veto_rs:
-        scoreboard["rule_pass"] = _summarize(pass_rs, scored_n=len(pass_rs))
-        scoreboard["rule_vetoed"] = _summarize(rule_veto_rs, scored_n=len(rule_veto_rs))
+    rule_veto_unfilled = sum(1 for _, r in unfilled_rows if r.get("rule_vetoed", False))
+    if rule_veto_rs or rule_veto_unfilled:
+        scoreboard["rule_pass"] = _summarize(pass_rs, scored_n=len(pass_rs), unfilled_n=len(pass_unfilled))
+        scoreboard["rule_vetoed"] = _summarize(rule_veto_rs, scored_n=len(rule_veto_rs), unfilled_n=rule_veto_unfilled)
 
     model_names: set[str] = set()
     for _, rec in pass_items:
+        mp = rec.get("model_preds")
+        if isinstance(mp, dict):
+            model_names.update(str(k) for k in mp)
+    for rec in pass_unfilled:
         mp = rec.get("model_preds")
         if isinstance(mp, dict):
             model_names.update(str(k) for k in mp)
@@ -385,7 +428,17 @@ def compute_live_shadow_scoreboard(state: dict[str, Any] | None) -> dict[str, di
             took = bool(mg[mname]) if isinstance(mg, dict) and mname in mg else pv > 0.0
             if took:
                 taken_r.append(rv)
-        entry = _summarize(taken_r, scored_n=len(all_r))
+        unfilled_taken = 0
+        for rec in pass_unfilled:
+            mp = rec.get("model_preds")
+            if not isinstance(mp, dict) or mname not in mp:
+                continue
+            pv = float(mp[mname])
+            mg = rec.get("model_gates")
+            took = bool(mg[mname]) if isinstance(mg, dict) and mname in mg else pv > 0.0
+            if took:
+                unfilled_taken += 1
+        entry = _summarize(taken_r, scored_n=len(all_r), unfilled_n=unfilled_taken)
         if len(all_p) >= 5:
             pa = np.asarray(all_p, dtype=np.float64)
             ra = np.asarray(all_r, dtype=np.float64)
@@ -549,6 +602,9 @@ def evaluate_promotion_gate(
                 shadow_status = f"passed ({cand_n} vs {live_n})"
         else:
             shadow_status = f"insufficient ({min(live_n, cand_n)}/{cfg.min_shadow_trades})"
+
+    if cfg.require_exact_shadow and shadow_status.startswith(("no_data", "insufficient")):
+        reasons.append("Insufficient resolved shadow outcomes for exact frozen candidate")
 
     promoted = len(reasons) == 0
     summary = (

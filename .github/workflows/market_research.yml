@@ -9,8 +9,12 @@ on:
       - 'tests/test_delivery_claims.py'
       - '.github/workflows/market_research.yml'
   workflow_dispatch:
-  schedule:
-    - cron: '17 4 * * *'
+    inputs:
+      require_live_futures:
+        description: "Fail workflow if live futures feed parity is unavailable"
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -56,7 +60,7 @@ jobs:
           echo "Native feed parity FAILED — research only; deployment blocked." >> "$GITHUB_STEP_SUMMARY"
   native-parity:
     needs: research
-    if: github.repository == 'Rohanr007/binance_signal_scanner'
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && github.event_name == 'workflow_dispatch' && inputs.require_live_futures == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

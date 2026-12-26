@@ -1,44 +1,172 @@
-name: Weekly extended-history ML research
+name: Weekly extended-history ML research & scoreboard
+
 on:
   schedule:
+    # Weekly: Sunday at 00:00 UTC (05:30 AM India time)
     - cron: "0 0 * * 0"
   workflow_dispatch:
-permissions:
-  contents: read
+    inputs:
+      send_telegram:
+        description: "Send HTML Telegram weekly scoreboard digest"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Evaluate Challenger without promoting or committing"
+        required: false
+        default: true
+        type: boolean
+
 concurrency:
-  group: ml-research
+  group: ml-retrain-10y
   cancel-in-progress: false
+
+permissions:
+  contents: write
+
 jobs:
   research:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - run: python -m pip install -r requirements-ml.txt
-      - name: Restore incremental full-history cache
+          python-version: "3.12"
+
+      - name: Cache ML virtualenv (pyarrow + lightgbm + xgboost)
+        id: ml-venv-cache
+        uses: actions/cache@v4
+        with:
+          path: .venv-ml
+          key: ml-venv-py312-${{ hashFiles('requirements-ml.txt') }}
+
+      - name: Install ML dependencies (cache miss only)
+        if: steps.ml-venv-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 -m venv .venv-ml
+          .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
+
+      - name: Restore incremental full-history Spot Parquet lake
+        id: lake-cache
         uses: actions/cache@v4
         with:
           path: data_lake
           key: spot-full-history-v3-${{ github.run_id }}
-          restore-keys: spot-full-history-v3-
-      - name: Sync exchange history
+          restore-keys: |
+            spot-full-history-v3-
+
+      - name: Restore live signal ledger (for scoreboard and circuit breaker)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null || echo "No durable ledger release yet."
+
+      - name: Restore backup Spot data lake from GitHub Release if cache missed
+        if: steps.lake-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -f data_lake/spot_manifest.json ]; then
+            if gh release download ml-data-lake-spot --pattern "spot_data_lake.tar.gz" --clobber 2>/dev/null; then
+              mkdir -p data_lake
+              tar -xzf spot_data_lake.tar.gz -C data_lake
+              rm -f spot_data_lake.tar.gz
+              echo "Restored data_lake from ml-data-lake-spot release backup."
+            else
+              echo "No Spot release backup found; performing initial full-history Binance Vision ingestion."
+            fi
+          fi
+
+      - name: Sync incremental Spot Parquet lake (Binance Vision)
         run: |
           FLAGS=""
           if [ ! -f data_lake/.extended_backfill_done ]; then
             FLAGS="--backfill"
           fi
-          python data_lake.py --market spot --years 10 --timeframes 1h 4h --concurrency 24 $FLAGS
+          .venv-ml/bin/python data_lake.py --market spot --years 10 --timeframes 1h 4h --concurrency 24 $FLAGS
           touch data_lake/.extended_backfill_done
-      - name: Evaluate candidates without changing live weights
-        run: python train_ml.py --years 10 --skip-sync --dry-run --save-report research_report.json
-      - uses: actions/upload-artifact@v4
+
+      - name: Run 10Y Purged Walk-Forward Training & Integrity Gate
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TELEGRAM: ${{ inputs.send_telegram }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          # Scheduled runs default to dry_run=true (fail-closed until exact shadow evidence passes).
+          DRY_RUN="${DRY_RUN:-true}"
+          SEND_TELEGRAM="${SEND_TELEGRAM:-true}"
+          FLAGS="--years 10 --skip-sync --save-report research_report.json"
+          if [ "$DRY_RUN" = "true" ]; then
+            FLAGS="$FLAGS --dry-run"
+          fi
+          if [ "$SEND_TELEGRAM" != "false" ]; then
+            FLAGS="$FLAGS --send-telegram"
+          fi
+          .venv-ml/bin/python train_ml.py $FLAGS
+
+      - name: Upload weekly research report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
           name: weekly-ml-research
           path: research_report.json
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
+
+      - name: Back up Spot Parquet lake to rolling GitHub Release (ml-data-lake-spot)
+        if: ${{ github.repository == 'Rohanr007/binance_signal_scanner' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f data_lake/spot_manifest.json ]; then
+            tar -czf spot_data_lake.tar.gz -C data_lake spot_klines funding spot_manifest.json .extended_backfill_done 2>/dev/null || tar -czf spot_data_lake.tar.gz -C data_lake spot_klines funding spot_manifest.json
+            if ! gh release view ml-data-lake-spot >/dev/null 2>&1; then
+              gh release create ml-data-lake-spot --title "Spot Parquet Data Lake" --notes "Rolling compressed Binance Vision Spot Parquet lake (1h/4h) and historical funding rates (auto-updated weekly)."
+            fi
+            gh release upload ml-data-lake-spot spot_data_lake.tar.gz --clobber
+            rm -f spot_data_lake.tar.gz
+          fi
+
+      - name: Commit promoted Champion ML artifacts (never touches best_config.json)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add -A ml_weights.json models/ 2>/dev/null || true
+          if git diff --cached --quiet; then
+            echo "Champion retained; no ML artifact changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(ml): weekly Spot Champion/Challenger update [skip ci]"
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push
+
+      - name: Alert Telegram on failure
+        if: failure()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WF_NAME: ${{ github.workflow }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets unset; skipping failure alert."
+            exit 0
+          fi
+          SAFE_WF=$(printf '%s' "$WF_NAME" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+          MSG=$'🚨 <b>WEEKLY ML RETRAIN FAILED</b>\nWorkflow: <code>'"${SAFE_WF}"$'</code>\n<a href="'"${RUN_URL}"$'">Open failed run logs</a>'
+          curl -fsS --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "disable_web_page_preview=true" \
+            --data-urlencode "text=${MSG}" >/dev/null || echo "Warning: failure alert send failed."

@@ -22,28 +22,36 @@ Challenger rejected: drawdown above 12%, max feature PSI 0.827 above 0.50, and i
 Public signal scanner triggered at `:00` and `:30` UTC by the `binance-signal-cron` Cloudflare Worker into GitHub Actions, with zero embedded credentials or private execution code.
 Consumes only public market-data endpoints (`data-api.binance.vision`, `data.binance.vision`, `okx.com`, `alternative.me`, `coingecko.com`, DefiLlama, Yahoo Finance, and RSS/𝕏 feeds).
 
-## Active Production Mode
+## Active Production Mode (Hybrid Hardened Architecture)
 - **Dual-Timeframe (`1H` + `4H SWING` + `1H+4H`):** Runs both `1h` (`4h` HTF/BTC bias) and standalone `4h` (`1d` HTF/BTC bias resampled strictly from complete 6-bar closed `4h` UTC days — **zero extra REST calls**, `cov=60/60`, `w=122/2400`).
   - Aligned same-symbol `1h` + `4h` setups merge into a single **`1H+4H`** confluence card (`1h` execution plan, single `0.50%` risk slot).
   - Conflicting directions suppress the lower-conviction timeframe (logged in `__shadow_ledger__` as `tf_conflict`).
-- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`, legacy artifact threshold `-0.05222R`, overridden by strict `>0R` live policy); all other models run in shadow inside `__shadow_ledger__`.
-- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR` limit entry band, stop, TP1/TP2/TP3, active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🟡 Positive Edge`), and live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`). No static validation-phase line is displayed.
+- **Fail-Closed Safety & Integrity Layer:**
+  - Strict live eligibility: finite, funding-aware predicted Net-R **strictly `> 0.0R`** (overriding legacy artifact threshold `-0.05222R`). Zero silent calling-model fallbacks (`NaN` if a calling model is missing).
+  - **Closed-bar anchor parity:** Live and training both anchor limit setup evaluation at `close[i]`, remove premature shortlist truncation prior to live funding fetch, and defer active-position override checks until after funded Stage 2 scoring (shadow-logging skipped candidates as `active_position`).
+  - **Exact candidate identity & per-TF live drift:** SHA-256 `model_fingerprints()` stamped on every ledger record; bounded per-TF live PSI telemetry (`drift_monitor.py`) persisted via Actions Cache without causing Release upload churn on quiet scans.
+  - **PSI v2 fail-closed:** `valid: False` on missing/non-finite data, constant-feature bucket fix, and `max_feature_psi <= 0.50`.
+  - **Operational safety:** `--send-test-alert` is local-only (use `telegram_smoke.yml` for remote checks); `--allow-stale-bar` requires `--no-telegram`.
+- **AI/ML Live + Shadow Suite:** ML stays **ON** continuously; every candidate setup runs all 5 pure-NumPy models (`Linear` Ridge, `LightGBM`, `XGBoost`, `MLP`, dilated causal `1D TCN` over `16×8` stationary channels). Active Champion **`v20261225_0929`** calls live setups with `LGB+XGB Net-R` (`50%/50%`); all other models run in shadow inside `__shadow_ledger__`.
+- **Telegram Card Fields:** Clearly tags each alert **`1H`**, **`4H SWING`**, or **`1H+4H`** with dynamic HTF label (`4H` for `1H`/`1H+4H`, `1D` for `4H SWING`), direction, `-0.50 ATR pullback` limit entry band, stop, TP1/TP2/TP3 (computed from actual stop distance), active model version (`v20261225_0929`), dynamic conviction label (`🟢 High Confidence` / `🟡 Medium Edge` / `🟡 Positive Edge` / `🔴 Low Edge`), live 5-model agreement line (`✅ Agree` / `🤝 Mostly Agree` / `⚖️ Split`), `🔗` confluence badge, and `⚠️` risk/crowding warnings. No static validation-phase line is displayed.
 - **Entry & Exit Plan (`signal_core.py`):**
   - Resting **`-0.50 ATR` limit entry** (`1h` fill window on `1H`/`1H+4H`, `4h` fill window on `4H SWING`; canceled as `UNFILLED` at `0.0R` if missed)
   - Shared stop (`1.8x ATR` / structural) and target plan: `50%` @ `TP1 (1.5R)` (SL moves to breakeven on the **next** bar only), `50%` @ `TP2 (2.5R)`, `TP3 (3.5R ref)`, market-close expiry net of fees, slippage, and accrued `8h` funding (`48h` on `1H`/`1H+4H`, `192h [8d]` on `4H SWING`)
-- **Honest Live 1m Tracking (Live + Shadow):** Tracks both `OPEN` live trades (`__ledger__`) and shadow candidates (`__shadow_ledger__`, incl. ML-filtered, risk-skipped, `tf_conflict`, and up to 4 rule-vetoed setups/scan) incrementally via `1m` Binance Spot candles (`last_checked_ts - 120s`, `max_bars=12,000` fallback for 8-day `4h` trades; never skips the signal's first candle, skips bars before `filled_at` / `hit_tp1_at`). Stored durably via GitHub Actions Cache + rolling `signal-ledger` GitHub Release.
-- **Risk & Portfolio Controls:** **`0.50%` risk** on `1H` / `1H+4H`, **`0.25%` risk** on standalone `4H SWING` (rationale: strong 2025–2026 `4h` holdout vs. negative 5Y DEV CV and 8d hold), `2.5%` max total open pre-TP1 risk, `1.5%` max same-direction correlated risk, `-3.0R` UTC daily loss stop, and `6.0%` drawdown throttle (halves risk to `0.25%` / `0.125%`). Stops, risk limits, and data checks remain fixed rules.
+- **Honest Live 1m Tracking (Live + Shadow):** Tracks both `OPEN` live trades (`__ledger__`) and shadow candidates (`__shadow_ledger__`, incl. ML-filtered, risk-skipped, `active_position`, `tf_conflict`, and up to 4 rule-vetoed setups/scan) incrementally via `1m` Binance Spot candles (`last_checked_ts - 120s`, `max_bars=12,000` fallback for 8-day `4h` trades). `UNFILLED` limit opportunities remain strictly separated from filled-trade `taken_n`, `win_rate_pct`, `avg_r`, and `profit_factor` while reporting `unfilled_n`, `fill_rate_pct`, and `avg_r_per_alert`. Stored durably via GitHub Actions Cache + rolling `signal-ledger` GitHub Release.
+- **Risk & Portfolio Controls:** **`0.50%` risk** on `1H` / `1H+4H`, **`0.25%` risk** on standalone `4H SWING` (rationale: strong 2025–2026 `4h` holdout vs. negative 5Y DEV CV and 8d hold), `2.5%` max total open pre-TP1 risk, `1.5%` max same-direction correlated risk, `-3.0R` UTC daily loss stop (exit-ordered using stored per-trade `risk_pct`), and `6.0%` drawdown throttle (halves risk to `0.25%` / `0.125%`). Stops, risk limits, and data checks remain fixed rules.
 - **Live Funding Context:** Fetches real-time `8h` funding rate and rolling `90`-settlement z-score (Binance Futures when reachable, OKX perpetual reference fallback on US runners, with explicit source attribution on every card). Unproven whale/order-book/news feeds remain **informational only** (never veto technical signals).
 - **Schedule:** `:00` UTC evaluates newly closed `1h` bars every hour (`<= 10m` freshness guard) **plus** newly closed `4h` bars at `00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC` (`05:30, 09:30, 13:30, 17:30, 21:30, 01:30` IST); `:30` UTC refreshes `1m` tracking only without firing late entries.
 
 ## Model Artifacts & Rollback Consistency
 - **Root `ml_weights.json` (`97,561 B`, `version: 6`)** — Active runtime file loaded by `signal_bot.py` (`v20261225_0929` `LGB+XGB` calling boosters plus refreshed shadow-only slots `linear_model`, `mlp`, and `tcn`).
-- **`models/v20261225_0929/ml_weights.json` (`58,311 B`, `version: 4`)** — Immutable Champion rollback archive (byte-identical to `eval_weights.json`). Calling predictions (`LGB+XGB` 50/50, `eval_threshold=-0.05222R`) match root `ml_weights.json` with **`0.0` drift**.
+- **`models/v20261225_0929/ml_weights.json` (`58,311 B`, `version: 4`)** — Immutable Champion rollback archive (byte-identical to `eval_weights.json`). Calling predictions (`LGB+XGB` 50/50) match root `ml_weights.json` with **`0.0` drift**.
 
-## Weekly 5-Year Spot MLOps Pipeline (`ml_retrain.yml`)
-- Runs weekly (`0 0 * * 0`, Sunday `00:00 UTC` / `05:30 AM` IST) using incremental `zstd`-compressed Apache Parquet archives (`data_lake/spot_klines/`, `data_lake/funding/`, backed up to rolling `ml-data-lake-spot` Release).
-- **Anti-contamination split:** `75%` DEV / `192h (8d)` embargo / `25%` untouched final holdout across dual-TF (`1h` + `4h`) exact close-timestamp features with same-symbol exposure locking and `1h+4h` confluence merging. Every week trains all 5 families (`Linear`, `LightGBM`, `XGBoost`, `MLP`, `1D TCN`) in Net-R regression mode, picks the winner strictly on DEV purged CV, and deploys DEV-only weights (`eval_weights.json`), never refit on the holdout.
-- **Shadow-aware promotion gate:** Promotes only when Challenger beats Champion after fees, slippage, and `8h` funding on unseen holdout data (`+5%` Sharpe/PF without regression, portfolio DD `<= 12%` and `<= +1%` vs Champion, PSI drift & walk-forward stability guards) **and** does not trail the live model on live shadow results once `>= 20` closed shadow trades exist. If Champion is retained, only non-calling shadow slots are refreshed so live decisions stay frozen.
+## Weekly 10-Year Spot MLOps Pipeline (`ml_retrain.yml`)
+- Runs weekly (`0 0 * * 0`, Sunday `00:00 UTC` / `05:30 AM` IST) using `.venv-ml` caching, `zstd`-compressed Apache Parquet archives (`data_lake/spot_klines/`, `data_lake/funding/`, backed up to rolling `ml-data-lake-spot` Release), and `signal-ledger` Release download.
+- **Safe scheduled default:** Scheduled runs execute with `dry_run=true` (fail-closed — never auto-push weights without explicit `workflow_dispatch` `dry_run=false`), upload `weekly-ml-research` artifact, refresh the rolling Spot data lake Release backup, and deliver the Sunday HTML Telegram scoreboard digest clearly labeled `DRY-RUN RESEARCH — LIVE CHAMPION UNCHANGED`.
+- **Strict funding & unbiased opportunity modeling:** Historical funding requires valid data within `12h` of bar close (`NaN` exclusion prevents 2017–2019 missing funding from zero-filling and tripping PSI). Unfilled limit setups enter as `0.0R` opportunities (`filled=False`) while portfolio reporting separates `alerts`/`fill_rate_pct` from `filled_trades`/`filled_win_rate_pct`/`avg_r_per_filled`.
+- **Sample-uniqueness + time-decay weighting:** `compute_sample_weights` multiplies 18-month exponential decay weights by `O(N log N)` sweep-line symbol-level uniqueness weights (`1 / mean_concurrency`), down-weighting clustered consecutive `i += 1` overlapping bars without penalizing independent cross-asset setups.
+- **Anti-contamination split & exact-shadow gate:** `75%` DEV / `192h (8d)` embargo / `25%` untouched final holdout. `require_exact_shadow=True` blocks Champion replacement until the exact frozen candidate SHA-256 fingerprint accumulates `>= 20` resolved live shadow trades matching/beating live.
 - **Weekly Telegram Scoreboard:** Reports Champion vs. Challenger metrics, per-model Holdout Scoreboard (`Lin/LGB/XGB/MLP/TCN/ENS/Rules`), **Holdout & Live Timeframe Breakdowns (`1H` / `4H` / `1H+4H` / `ALL`)**, Live Shadow Scoreboard (incl. `rule_pass` vs `rule_vetoed`), and warns clearly if ML trails the rules baseline while keeping ML ON.
 - **Rollback safety:** Retains last `5` versioned Champions under `models/vYYYYMMDD_HHMM/`, persists live drawdown rollbacks to git (`AUTO_ROLLBACK_PERSIST=1`), and never rolls back to pre-audit legacy models (`schema_version < 5`).
 
@@ -93,21 +101,22 @@ Exact close-timestamp causality (`ref_close_ts <= df_close_ts`), closed `1d` HTF
 | ↳ `1h+4h` confluence *(small sample)* | 19 (`0.04/d`) | 63.2% | +0.650R | [+0.008, +1.291] | 2.649 | — | — | — |
 
 - **`0.25%` risk on standalone `4H SWING`:** Caps exposure while collecting live `1m` ledger data across `1H`, `4H SWING`, and `1H+4H` separately. `1H` and `1H+4H` stay at `0.50%` risk.
-- Active Champion (`v20261225_0929`, `96 KB` schema-v6 pure-NumPy export with refreshed shadow models `linear`, `mlp`, `tcn`): `LightGBM-Reg` (`50%`) + `XGBoost-Reg` (`50%`) predicting Net-R expectancy (`gate = -0.05222R`, DEV-CV `q50`, `4/4` positive folds). Shadow-only models run live on every setup without altering live trade decisions.
+- Active Champion (`v20261225_0929`, `96 KB` schema-v6 pure-NumPy export with refreshed shadow models `linear`, `mlp`, `tcn`): `LightGBM-Reg` (`50%`) + `XGBoost-Reg` (`50%`) predicting Net-R expectancy (overridden by strict live `> 0.0R` policy). Shadow-only models run live on every setup without altering live trade decisions.
 - Calendar-aligned rule-vs-ML ablation (`2025-10-18` holdout cutoff): standard rule filters (`ens_lgb_xgb +0.0760R`, `Ret +29.37%`) outperformed relaxing filters (`+0.0437R`, `Ret +16.00%`); rule-vetoed setups are tracked in `__shadow_ledger__` to validate continuously live.
 - All live intelligence (`OI`, `L/S`, `Whales`, `Book`, `Basis`, `Taker Buy`, `Liqs`, `F&G`, `BTC.D`, `DXY`, `VIX`, `𝕏`/RSS) is displayed on every card; live `funding_rate` + `funding_z` feed directly into model scoring. Unproven manual score vetoes remain disabled.
 - Statistical proof tracking continues internally in the ledger until `200+` closed live signals achieve net average `R > 0` at 95% confidence.
 
-## Reliability & Alerting
+## Reliability, Benchmarks & Alerting
 - Telegram alerts fire on workflow failure (`if: failure()`), stale or degraded Spot candle coverage (`DATA DEGRADED`), and weekly model promotion/retention/scoreboard/rollback events.
-- Scan runs emit stage-by-stage timing logs (`close->start`, `fetch`, `1m`, `compute`, `intel`, `tg`, `close->tg`, API weight usage, and active `tfs`/`sent` breakdown).
+- `market_research.yml` runs on manual dispatch or PR changes only (daily cron removed); `native-parity` failure gating requires explicit `require_live_futures=true` so US-runner `HTTP 451` blocks stay surfaced in warnings without breaking PR CI.
+- `market_benchmark.py` adds pre-selection `1H+4H` confluence checks, `+5 bps/leg` cost stress, calendar-month cluster bootstrap CIs (`>= 12` months, `>= 100` trades), and volume-ablation challengers.
+- Scan runs emit stage-by-stage timing logs (`close->start`, `fetch`, `1m`, `compute`, `intel`, `tg`, `close->tg`, API weight usage, live PSI status, and active `tfs`/`sent` breakdown).
 
 ## Rollback
-Rollback tags on both repos: `pre-finalpass-20261225-1352`, `pre-phase12-20261225-1332`, `pre-audit-20261225-0530`.
+Rollback tags on both repos: `pre-hybrid-20261226-0706`, `pre-dualtf-20261225-1533`, `pre-finalpass-20261225-1352`, `pre-phase12-20261225-1332`, `pre-audit-20261225-0530`.
 ```bash
-git checkout pre-finalpass-20261225-1352
+git checkout pre-hybrid-20261226-0706
 ```
-
 
 ## Reproducible research (no live alerts)
 
@@ -120,4 +129,4 @@ python train_ml.py --years 10 --skip-sync --dry-run --save-report research_repor
 python -m pytest -q tests
 ```
 
-The research report is not a live trading result. Do not change the Champion or risk policy until independent holdout and walk-forward evidence passes the promotion gates. The existing Cloudflare trigger dispatches the live scanner at :00 and :30 UTC; entry signals use closed 1H/4H candles only. GitHub runner start and upstream data latency are not guaranteed. No test alert or credential is required for the isolated quality workflow.
+The research report is not a live trading result. Do not change the Champion or risk policy until independent holdout and walk-forward evidence passes the promotion gates. The existing Cloudflare trigger dispatches the live scanner at :00 and :30 UTC; entry signals use closed 1H/4H candles only. GitHub runner start and upstream data latency are not guaranteed. Use `telegram_smoke.yml` (`workflow_dispatch`) for remote Telegram verification; no credential is required for the isolated quality workflow.

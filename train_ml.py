@@ -198,34 +198,139 @@ def _align_series(df: pd.DataFrame, ref_df: pd.DataFrame | None, col: str, defau
 def _prepare_funding_features(
     df: pd.DataFrame,
     funding_df: pd.DataFrame | None,
+    *,
+    asof_shift_ns: int = 0,
+    strict: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Align causal funding rate level + 30d z-score and return raw funding prefix sums."""
+    """Align causal funding rate level + 30d z-score and return raw funding prefix sums.
+
+    When `strict=True`, missing/stale funding (>12h old relative to bar close) returns NaN
+    instead of silent zeros so pre-perpetual history cannot contaminate feature distributions.
+    """
     n = len(df)
     if funding_df is None or funding_df.empty:
+        fill = np.nan if strict else 0.0
         return (
-            np.zeros(n, dtype=np.float64),
-            np.zeros(n, dtype=np.float64),
+            np.full(n, fill, dtype=np.float64),
+            np.full(n, fill, dtype=np.float64),
             np.array([], dtype=np.int64),
             np.array([0.0], dtype=np.float64),
         )
     f = funding_df[["calc_time", "last_funding_rate"]].dropna().sort_values("calc_time").copy()
     f["f_mean"] = f["last_funding_rate"].rolling(90, min_periods=15).mean()
     f["f_std"] = f["last_funding_rate"].rolling(90, min_periods=15).std(ddof=0).replace(0.0, np.nan)
-    f["funding_z"] = ((f["last_funding_rate"] - f["f_mean"]) / f["f_std"]).fillna(0.0).clip(-4.0, 4.0)
+    z = ((f["last_funding_rate"] - f["f_mean"]) / f["f_std"]).clip(-4.0, 4.0)
+    f["funding_z"] = z.where(z.notna(), 0.0).where(f["f_mean"].notna()) if strict else z.fillna(0.0)
     f["_ts"] = _timestamps_to_ns(f["calc_time"])
 
-    left = pd.DataFrame({"_ts": _timestamps_to_ns(df["timestamp"]), "_pos": np.arange(n)}).sort_values("_ts")
-    m = pd.merge_asof(left, f[["_ts", "last_funding_rate", "funding_z"]], on="_ts", direction="backward").sort_values("_pos")
+    left = pd.DataFrame(
+        {"_ts": _timestamps_to_ns(df["timestamp"]) + int(asof_shift_ns), "_pos": np.arange(n)}
+    ).sort_values("_ts")
+    m = pd.merge_asof(
+        left,
+        f[["_ts", "last_funding_rate", "funding_z"]],
+        on="_ts",
+        direction="backward",
+        tolerance=43_200_000_000_000 if strict else None,
+    ).sort_values("_pos")
 
     fund_ts = f["_ts"].to_numpy(dtype=np.int64)
     fund_rates = f["last_funding_rate"].to_numpy(dtype=np.float64)
     fund_csum = np.concatenate(([0.0], np.cumsum(fund_rates)))
     return (
-        m["last_funding_rate"].fillna(0.0).to_numpy(dtype=np.float64),
-        m["funding_z"].fillna(0.0).to_numpy(dtype=np.float64),
+        (m["last_funding_rate"] if strict else m["last_funding_rate"].fillna(0.0)).to_numpy(dtype=np.float64),
+        (m["funding_z"] if strict else m["funding_z"].fillna(0.0)).to_numpy(dtype=np.float64),
         fund_ts,
         fund_csum,
     )
+
+
+def compute_uniqueness_weights(
+    entry_ts_ns: np.ndarray,
+    exit_ts_ns: np.ndarray,
+    symbols: np.ndarray | list[str] | None = None,
+) -> np.ndarray:
+    """Compute Lopez de Prado style average uniqueness weights (`1 / mean_concurrency`).
+
+    Uses an `O(N log N)` sweep-line grouped by symbol (or globally if `symbols` is None)
+    so clusters of consecutive overlapping `i += 1` pullback labels on the same asset are
+    down-weighted without penalizing independent cross-asset setups.
+    """
+    n = len(entry_ts_ns)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    if n == 1:
+        return np.ones(1, dtype=np.float64)
+    starts = np.asarray(entry_ts_ns, dtype=np.int64)
+    ends = np.maximum(starts + 1, np.asarray(exit_ts_ns, dtype=np.int64))
+    groups: dict[str, list[int]] = defaultdict(list)
+    if symbols is None:
+        groups["__all__"] = list(range(n))
+    else:
+        for idx, sym in enumerate(symbols):
+            groups[str(sym)].append(idx)
+
+    weights = np.ones(n, dtype=np.float64)
+    for idxs in groups.values():
+        if len(idxs) <= 1:
+            continue
+        # Sweep-line events: (timestamp, +1 start / -1 end); process ends before starts at ties
+        events: list[tuple[int, int]] = []
+        for idx in idxs:
+            events.append((int(starts[idx]), 1))
+            events.append((int(ends[idx]), -1))
+        events.sort(key=lambda e: (e[0], e[1]))
+
+        seg_ts: list[int] = []
+        seg_ends: list[int] = []
+        seg_inv_c: list[float] = []
+        conc = 0
+        for pos in range(len(events) - 1):
+            t_cur, delta = events[pos]
+            conc += delta
+            t_nxt = events[pos + 1][0]
+            if t_nxt > t_cur and conc > 0:
+                seg_ts.append(t_cur)
+                seg_ends.append(t_nxt)
+                seg_inv_c.append(1.0 / float(conc))
+        if not seg_ts:
+            continue
+        seg_arr = np.asarray(seg_ts, dtype=np.int64)
+        seg_end_arr = np.asarray(seg_ends, dtype=np.int64)
+        inv_arr = np.asarray(seg_inv_c, dtype=np.float64)
+        seg_dur = (seg_end_arr - seg_arr).astype(np.float64)
+        dur_cs = np.concatenate(([0.0], np.cumsum(seg_dur)))
+        u_cs = np.concatenate(([0.0], np.cumsum(seg_dur * inv_arr)))
+        for idx in idxs:
+            s_i = int(starts[idx])
+            e_i = int(ends[idx])
+            p0 = int(np.searchsorted(seg_arr, s_i, side="left"))
+            p1 = int(np.searchsorted(seg_end_arr, e_i, side="right"))
+            if p1 <= p0:
+                weights[idx] = float(inv_arr[min(max(0, p0), len(inv_arr) - 1)])
+                continue
+            tot_dur = max(1.0, float(dur_cs[p1] - dur_cs[p0]))
+            weights[idx] = max(1e-6, float((u_cs[p1] - u_cs[p0]) / tot_dur))
+
+    mean_w = float(np.mean(weights))
+    return weights / mean_w if mean_w > 1e-12 else np.ones(n, dtype=np.float64)
+
+
+def compute_sample_weights(
+    entry_ts_ns: np.ndarray,
+    exit_ts_ns: np.ndarray,
+    symbols: np.ndarray | list[str] | None = None,
+    half_life_days: float = DEFAULT_HALF_LIFE_DAYS,
+) -> np.ndarray:
+    """Multiply exponential time-decay weights by symbol-level uniqueness weights (mean 1.0)."""
+    n = len(entry_ts_ns)
+    if n == 0:
+        return np.array([], dtype=np.float64)
+    w_time = compute_time_decay_weights(entry_ts_ns, half_life_days=half_life_days)
+    w_uniq = compute_uniqueness_weights(entry_ts_ns, exit_ts_ns, symbols=symbols)
+    w = w_time * w_uniq
+    mean_w = float(np.mean(w))
+    return w / mean_w if mean_w > 1e-12 else np.ones(n, dtype=np.float64)
 
 
 def _build_btc_returns(btc_df: pd.DataFrame | None) -> pd.DataFrame | None:
@@ -278,11 +383,13 @@ def build_dataset_for_pair(
     r24_a = ind["r24"]
     btc_r6 = _align_series(df, btc_tf_ret, "btc_r6", 0.0) if symbol != "BTCUSDT" else r6_a
     btc_r24 = _align_series(df, btc_tf_ret, "btc_r24", 0.0) if symbol != "BTCUSDT" else r24_a
-    fund_rate_a, fund_z_a, fund_ts, fund_csum = _prepare_funding_features(df, funding_df)
+    tf_ns = int(TIMEFRAME_TO_MS.get(timeframe, 3_600_000)) * 1_000_000
+    fund_rate_a, fund_z_a, fund_ts, fund_csum = _prepare_funding_features(
+        df, funding_df, asof_shift_ns=tf_ns, strict=include_funding_features
+    )
 
     ts_ns = _timestamps_to_ns(df["timestamp"])
     hours = df["timestamp"].dt.hour.to_numpy()
-    tf_ns = int(TIMEFRAME_TO_MS.get(timeframe, 3_600_000)) * 1_000_000
     limit_entry = limit_offset_atr > 0.0
     entry_cost = maker_fee if limit_entry else (taker_fee + slippage)
     stop_cost = taker_fee + slippage
@@ -292,9 +399,14 @@ def build_dataset_for_pair(
     records: list[dict[str, Any]] = []
     n = len(df)
     i = 205
-    while i < n - 3:
+    while i + max_hold + 1 < n:
+        # Reserve a complete outcome window and require current funding features.
+        if include_funding_features and not np.isfinite([fund_rate_a[i], fund_z_a[i]]).all():
+            i += 1
+            continue
         raw_open_next = float(ind["open"][i + 1])
-        if raw_open_next <= 0:
+        anchor = float(ind["close"][i])
+        if raw_open_next <= 0 or not np.isfinite(anchor) or anchor <= 0:
             i += 1
             continue
         raw_ev = evaluate_bar_signal(
@@ -307,7 +419,7 @@ def build_dataset_for_pair(
             mkt_breadth=float(mkt_breadth[i]),
             btc_r6=float(btc_r6[i]),
             btc_r24=float(btc_r24[i]),
-            entry_price=raw_open_next,
+            entry_price=anchor,
             max_atr_pct=max_atr_pct,
             stop_atr_mult=stop_atr_mult,
             tp1_r=tp1_r,
@@ -321,7 +433,7 @@ def build_dataset_for_pair(
             continue
 
         d = int(raw_ev["d_sign"])
-        entry_px = raw_open_next - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
+        entry_px = anchor - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
         if entry_px <= 0:
             i += 1
             continue
@@ -351,9 +463,11 @@ def build_dataset_for_pair(
             tf_ns=tf_ns,
             limit_entry=limit_entry,
         )
-        if not filled:
+        if not filled and status != "UNFILLED":
             i += 1
             continue
+
+        # Unfilled alerts are zero-R opportunities, not hindsight exclusions.
 
         feat = extract_feature_vector(
             direction=raw_ev["direction"],
@@ -414,6 +528,7 @@ def build_dataset_for_pair(
                 "score": int(raw_ev["score"]),
                 "regime": raw_ev["regime_label"],
                 "status": status,
+                "filled": bool(filled),
                 "hit_tp1": bool(hit_tp1),
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
@@ -575,6 +690,14 @@ def run_portfolio_simulation(
     metrics["portfolio_max_dd_pct"] = round(max_dd_pct, 2)
     metrics["portfolio_return_pct"] = round((equity - 1.0) * 100.0, 2)
     metrics["ci95"] = compute_mean_r_ci95(rs)
+    # Keep opportunity expectancy distinct from realized filled-trade statistics.
+    filled_rows = [t for t in taken if t.get("filled", t.get("status") != "UNFILLED")]
+    filled_rs = np.asarray([t["r"] for t in filled_rows], dtype=np.float64)
+    metrics["alerts"] = len(taken)
+    metrics["filled_trades"] = len(filled_rows)
+    metrics["fill_rate_pct"] = round(100.0 * len(filled_rows) / len(taken), 2)
+    metrics["filled_win_rate_pct"] = round(100.0 * float(np.mean(filled_rs > 0)), 2) if len(filled_rs) else None
+    metrics["avg_r_per_filled"] = round(float(np.mean(filled_rs)), 4) if len(filled_rs) else None
 
     def _group(field: str) -> dict[str, dict[str, Any]]:
         buckets: dict[str, list[float]] = defaultdict(list)
@@ -823,7 +946,9 @@ def _load_champion_tuning(champion_model: MLMetaRanker | None) -> dict[str, Any]
 def format_retrain_digest(manifest: dict[str, Any]) -> str:
     promoted = bool(manifest.get("promoted", False))
     underperf = bool(manifest.get("ml_underperforming_rules", False))
-    if promoted:
+    if manifest.get("dry_run"):
+        verdict = "🧪 <b>DRY-RUN RESEARCH — LIVE CHAMPION UNCHANGED</b>"
+    elif promoted:
         verdict = "✅ <b>NEW CHAMPION PROMOTED</b>"
     else:
         verdict = "🛡️ <b>CHAMPION RETAINED (Anti-Rot Gate)</b>"
@@ -1153,6 +1278,7 @@ def train_and_validate(
 
     # Load live & shadow outcome scoreboard before evaluating Challenger
     live_shadow_board: dict[str, dict[str, Any]] = {}
+    st_raw: dict[str, Any] = {}
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
@@ -1178,6 +1304,7 @@ def train_and_validate(
     r = np.array([rec["r"] for rec in all_records], dtype=np.float64)
     entry_ts = np.array([rec["entry_ts"] for rec in all_records], dtype=np.int64)
     exit_ts = np.array([rec["exit_ts"] for rec in all_records], dtype=np.int64)
+    syms_all = np.array([rec["symbol"] for rec in all_records])
 
     # Strict chronological split: DEV (75%) | 192h (8d) embargo when 4h active | UNTOUCHED FINAL HOLDOUT (25%)
     embargo_h = 192 if "4h" in TIMEFRAMES else 48
@@ -1190,6 +1317,7 @@ def train_and_validate(
 
     X_dev, S_dev, r_dev = X[dev_indices], S[dev_indices], r[dev_indices]
     et_dev, xt_dev = entry_ts[dev_indices], exit_ts[dev_indices]
+    sym_dev = syms_all[dev_indices]
 
     # Check active post-fix Champion's DEV-only eval model for uncontaminated comparison
     reg_before = load_registry(models_dir / "registry.json")
@@ -1216,7 +1344,7 @@ def train_and_validate(
     for reg_val in (250.0, 500.0, 1000.0):
         rmses = []
         for tr_idx, va_idx in cv_folds:
-            sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
+            sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
             m = PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=reg_val)
             rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - m.predict_raw_batch(X_dev[va_idx])) ** 2))))
         mr = float(np.mean(rmses))
@@ -1231,7 +1359,7 @@ def train_and_validate(
     for cfg in tree_grid:
         rmses = []
         for tr_idx, va_idx in cv_folds:
-            sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
+            sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
             gb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, cfg)
             rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - gb.predict_raw_batch(X_dev[va_idx])) ** 2))))
         mr = float(np.mean(rmses))
@@ -1258,7 +1386,7 @@ def train_and_validate(
     oof: dict[str, list[np.ndarray]] = {k: [] for k in BASE_MODEL_ORDER}
     oof_r_list, oof_fid_list = [], []
     for f_id, (tr_idx, va_idx) in enumerate(cv_folds):
-        sw = compute_time_decay_weights(et_dev[tr_idx], half_life_days=half_life_days)
+        sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
         es = max(10, int(len(tr_idx) * 0.85))
         oof["linear"].append(PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=float(clamped_params["l2_reg"])).predict_raw_batch(X_dev[va_idx]))
         m_lgb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, tree_params_clamped)
@@ -1322,7 +1450,7 @@ def train_and_validate(
     cv_win_rmse = float(np.sqrt(np.mean((r_cv - p_cv_win) ** 2)))
 
     # 3. Fit ALL 5 DEV-only base models (NEVER touches holdout!)
-    sw_dev = compute_time_decay_weights(et_dev, half_life_days=half_life_days)
+    sw_dev = compute_sample_weights(et_dev, xt_dev, sym_dev, half_life_days=half_life_days)
     es_dev = max(10, int(len(X_dev) * 0.85))
     oos_lin = PureNumpyLinear().fit(X_dev, r_dev, sample_weight=sw_dev, l2_reg=float(clamped_params["l2_reg"]))
     oos_lgb, imp_lgb = _fit_lgbm_reg_model(X_dev, r_dev, sw_dev, tree_params_clamped)
@@ -1373,6 +1501,16 @@ def train_and_validate(
     p_dev_ch = oos_challenger.predict_expected_r_batch(X_dev, S=S_dev)
     # Compare distributions generated by the same frozen candidate weights.
     ref_profile = build_reference_profile(X_dev, p_dev_ch)
+    dev_tfs = np.asarray([all_records[int(k)]["tf"] for k in dev_indices])
+    calling_fp = oos_challenger.model_fingerprints().get(active_model_name, "")
+    reference_profiles_by_tf: dict[str, dict[str, Any]] = {}
+    for tf in TIMEFRAMES:
+        mask_tf = dev_tfs == tf
+        if calling_fp and int(mask_tf.sum()) >= 50:
+            reference_profiles_by_tf[tf] = {
+                "fingerprint": calling_fp,
+                "profile": build_reference_profile(X_dev[mask_tf], p_dev_ch[mask_tf]),
+            }
     psi_stats = compute_psi_against_profile(ref_profile, X_te, p_te_ch)
 
     champion_oos: dict[str, Any] | None = None
@@ -1400,13 +1538,21 @@ def train_and_validate(
         min_oos_trades=max(30, min(120, int(len(X_te) * 0.02))),
     )
     shadow_check_key = active_model_name if active_model_name in BASE_MODEL_ORDER else "ensemble"
+    fingerprint = oos_challenger.model_fingerprints().get(shadow_check_key)
+    exact_shadow_board = (
+        compute_live_shadow_scoreboard(st_raw, exact_model=(shadow_check_key, fingerprint))
+        if fingerprint
+        else {}
+    )
+    if champ_eval_model is not None:
+        gcfg.require_exact_shadow = True
     decision: GateDecision = evaluate_promotion_gate(
         champion_metrics=champion_oos,
         challenger_metrics=challenger_oos,
         psi_stats=psi_stats,
         wf_positive_frac=wf_pos_frac,
         config=gcfg,
-        shadow_scoreboard=live_shadow_board,
+        shadow_scoreboard=exact_shadow_board,
         candidate_model=shadow_check_key,
     )
 
@@ -1429,6 +1575,7 @@ def train_and_validate(
         "schema_version": SCHEMA_VERSION,
         "task": "regression",
         "market": "spot",
+        "dry_run": bool(dry_run),
         "trained_at": now_dt.isoformat(),
         "train_end_ts": train_end_ts,
         "holdout_start_ts": holdout_start_ts,
@@ -1467,7 +1614,10 @@ def train_and_validate(
         "timeframes": list(TIMEFRAMES),
         "live_timeframe_breakdown": live_tf_board,
         "live_shadow_scoreboard": live_shadow_board,
+        "exact_candidate_shadow_scoreboard": exact_shadow_board,
+        "candidate_fingerprint": fingerprint,
         "psi": psi_stats,
+        "candidate_reference_profiles_by_tf": reference_profiles_by_tf,
         "clamp_notes": clamp_notes,
         "params": clamped_params,
         "top_features": top_features,
@@ -1514,6 +1664,7 @@ def train_and_validate(
             "oos_max_dd_pct": challenger_oos.get("portfolio_max_dd_pct", challenger_oos["max_dd_pct"]),
             "oos_trades": challenger_oos["trades"],
             "reference_profile": build_reference_profile(X_dev, p_dev_ch),
+            "reference_profiles_by_tf": reference_profiles_by_tf,
         }
         if manifest["promoted"]:
             with tempfile.TemporaryDirectory() as td:
@@ -1552,7 +1703,7 @@ def train_and_validate(
 
     digest_html = format_retrain_digest(manifest)
     manifest["digest_html"] = digest_html
-    if send_telegram and not dry_run:
+    if send_telegram:
         _send_digest_if_configured(digest_html)
     return manifest
 
