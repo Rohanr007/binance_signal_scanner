@@ -75,9 +75,6 @@ def main():
     profile = build_reference_profile(features, frozen.predict_raw_batch(features))
     drift = compute_psi_against_profile(profile, x, pred)
     print("RIDGE_PSI",json.dumps({k:v for k,v in drift.items() if k!="feature_psi"}, allow_nan=False))
-    print("RIDGE_PARAMS",json.dumps(dict(features=list(FEATURE_NAMES), model=params,
-                                        cutoff=int(cutoff), floor=MIN_ENTRY_R),allow_nan=False))
-
     half = replace(PORTFOLIO_RISK_CFG, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
     ledger = Path("signal_state.json")
     state = json.loads(ledger.read_text()) if ledger.exists() else {}
@@ -92,6 +89,30 @@ def main():
             board = compute_live_shadow_scoreboard(state,exact_model=(key,fingerprints[key]))
             stats["shadow"] = {k:v for k,v in board.get(key,{}).items() if isinstance(v,(int,float))}
         print("REVIEW",name,json.dumps(stats,allow_nan=False),flush=True)
+
+
+    # Exploratory only. Each model and threshold is fixed before scoring.
+    # Both windows were previously observed. Never select or promote here.
+    from ridge_shadow import load_snapshot
+    snapshot = load_snapshot()
+    if snapshot is None:
+        raise RuntimeError("Missing frozen comparator")
+    fixed = snapshot[0].predict_raw_batch(x)
+    light = preds["lgbm"]
+    blend = np.minimum(light, fixed)
+    dates = np.array([t["entry_ts"] for t in valid])
+    split = pd.Timestamp("2026-05-01T00:00Z").value
+    embargo = pd.Timedelta("192h").value
+    windows = {"all":np.ones(len(valid), dtype=bool), "early":dates < split-embargo, "later":dates >= split}
+    for name, values in (("lightgbm",light), ("ridge",fixed), ("agreement",blend)):
+        for threshold in (.01,.10,.20,.30):
+            report = {}
+            for label, mask in windows.items():
+                records_subset = [valid[i] for i in np.flatnonzero(mask)]
+                metrics = summarize(records_subset,values[mask],threshold,half)
+                report[label] = {k:metrics.get(k) for k in ("filled_trades","filled_win_rate_pct",
+                    "portfolio_return_pct","portfolio_max_dd_pct","profit_factor","avg_r_per_filled")}
+            print("TARGET",name,threshold,json.dumps(report,allow_nan=False),flush=True)
 
 
 if __name__=="__main__":
