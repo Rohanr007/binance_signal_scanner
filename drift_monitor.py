@@ -2,11 +2,28 @@
 
 from __future__ import annotations
 
+import json
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from ml_ranker import FEATURE_NAMES, compute_psi_against_profile
+
+
+@lru_cache(maxsize=4)
+def frozen_reference(timeframe, fingerprint, path=Path(__file__).with_name("drift_baselines.json")):
+    """Use only pre-evaluation histograms tied to these exact calling weights."""
+    try:
+        row = json.loads(path.read_text(encoding="utf-8"))[timeframe]
+        if (not fingerprint or row["fingerprint"] != fingerprint or row["timeframe"] != timeframe
+                or row["n"] < 200 or not 0 < row["last_exit"] < row["cutoff"]
+                or row["profile"]["schema_version"] != 2):
+            return None
+        return row
+    except (OSError, KeyError, ValueError, TypeError, IndexError):
+        return None
 
 
 def observe_candidate(

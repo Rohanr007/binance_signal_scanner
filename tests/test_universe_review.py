@@ -65,3 +65,14 @@ def test_next_snapshot_has_the_same_forecasts_as_the_walk_forward_model():
     model = PureNumpyLinear.from_dict(artifact["model"])
     expected, _ = weekly_scores(records, np.array([START]), x[:1])
     np.testing.assert_allclose(model.predict_raw_batch(x[:1]), expected, rtol=0, atol=1e-12)
+
+
+def test_public_summary_never_includes_positions_or_invents_wins():
+    from universe_review import forward_books
+    state = {"__paper_top5_v1__": {"gap": True, "rows": [{"private": "value"}],
+                                  "stats": {"fills": 3, "win_pct": 33.33, "extra": "value"}}}
+    report = forward_books(state)
+    assert report["Top 5"]["status"] == "Missing minutes"
+    assert report["All 30"]["stats"] == {}
+    assert report["Top 5"]["stats"] == {"fills": 3, "win_pct": 33.33}
+    assert "value" not in str(report)

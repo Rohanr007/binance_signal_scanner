@@ -9,8 +9,26 @@ from live_safety import close_time, completed_minutes
 from signal_core import check_portfolio_risk_gate, replay_open_signal_bars
 
 KEY = "__paper_agreement_v1__"
+LIQUID_KEY = "__paper_top5_v1__"
+BOOKS = (KEY, LIQUID_KEY)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
+
+
+def liquid_candidates(candidates, data, symbols, now):
+    """Same Sunday ranking as the archive test. Never rank a partial market scan."""
+    if not candidates or len(symbols) < 5:
+        return []
+    from universe_review import rank_weeks, sunday
+    boundary = sunday(int(now) * 1_000_000_000)
+    frames = {s:data.get((s, "1h")) for s in symbols}
+    if any(df is None or df.empty for df in frames.values()):
+        return []
+    ranked = rank_weeks(frames, [boundary])[boundary]
+    if len(ranked) < 5:
+        return []
+    return [{**r, "liquidity_week": boundary, "liquidity_rank": ranked.index(r["sym"])+1}
+            for r in candidates if r["sym"] in ranked[:5]]
 
 
 def pending(book):
@@ -66,6 +84,8 @@ def _eligible(candidates, now, delay):
         keep = ("sym", "tf", "dir", "entry", "sl", "tp2", "expiry_s", "fill_window_s",
                 "funding_rate_8h", "score")
         row = {k:r[k] for k in keep}
+        if "liquidity_rank" in r:
+            row.update(liquidity_rank=r["liquidity_rank"], liquidity_week=r["liquidity_week"])
         row.update(status="OPEN", limit_entry=True, filled=False, sent_at=math.ceil(now / 60) * 60,
                    tp1=entry + side * FIRST * abs(entry-sl), decision=close,
                    light=light, ridge=ridge, edge=min(light, ridge))
