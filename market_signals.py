@@ -9,6 +9,7 @@ import sqlite3
 import json
 import numpy as np
 import pandas as pd
+from entry_policy import allowed_entry
 
 TF_H = {"1h": 1, "4h": 4}
 FEATURES = ("r1", "r6", "r24", "ema_gap", "atr_pct", "volume_ratio", "htf_gap", "funding")
@@ -16,9 +17,6 @@ FEATURES = ("r1", "r6", "r24", "ema_gap", "atr_pct", "volume_ratio", "htf_gap", 
 COSTS = {"spot": (.001, .0005), "futures": (.0005, .0005)}
 HORIZON = 6
 RISK_ATR = 2.0
-
-def allowed_entry(edge: float) -> bool:
-    return math.isfinite(edge) and edge > 0
 
 def market_sides(market: str) -> tuple[int, ...]:
     if market == "spot": return (1,)
@@ -94,26 +92,35 @@ def outcomes(b: pd.DataFrame, tf: str, market: str, funding: pd.DataFrame | None
     rows=[]
     funding_index=FundingIndex(funding)
     x=b[list(FEATURES)].to_numpy(float)
-    for i in range(len(b)-HORIZON):
-        if not np.isfinite(x[i]).all() or b.atr_pct.iloc[i]<=0: continue
-        future=b.iloc[i+1:i+HORIZON+1]
-        if future.empty or not (b.timestamp.iloc[i:i+HORIZON+1].diff().iloc[1:]==pd.Timedelta(hours=TF_H[tf])).all(): continue
-        risk=RISK_ATR*float(b.atr_pct.iloc[i])*float(b.close.iloc[i])
-        for side in market_sides(market):
-            entry=float(future.open.iloc[0])*(1+side*slip)
-            stop=entry-side*risk
-            if stop<=0: continue
-            close=float(future.close.iloc[-1]); end=future.decision.iloc[-1]; reason="time_exit"
-            for bar in future.itertuples():
-                if (side==1 and bar.low<=stop) or (side==-1 and bar.high>=stop):
-                    close=min(float(bar.open),stop) if side==1 else max(float(bar.open),stop)
-                    # Use the enclosing close for funding uncertainty.
-                    end=bar.decision; reason="protective_stop"; break
+    # Avoid per-label DataFrame slicing and repeated datetime conversion.
+    opened = b.timestamp.tolist()
+    decisions = b.decision.tolist()
+    o, hi, lo, c, atr = b[["open","high","low","close","atr_pct"]].to_numpy(float).T
+    step = pd.Timedelta(hours=TF_H[tf])
+    gaps = b.timestamp.diff().ne(step).cumsum().to_numpy()
+    valid = np.isfinite(x).all(axis=1) & (atr > 0)
+    sides = market_sides(market)
+    for i in np.flatnonzero(valid[:-HORIZON]):
+        last = i + HORIZON
+        if gaps[last] != gaps[i]:
+            continue
+        risk = RISK_ATR * float(atr[i]) * float(c[i])
+        for side in sides:
+            entry = float(o[i+1]) * (1 + side*slip)
+            stop = entry - side*risk
+            if stop <= 0:
+                continue
+            close, end, reason = float(c[last]), decisions[last], "time_exit"
+            for j in range(i+1, last+1):
+                if (side == 1 and lo[j] <= stop) or (side == -1 and hi[j] >= stop):
+                    close = min(float(o[j]), stop) if side == 1 else max(float(o[j]), stop)
+                    end, reason = decisions[j], "protective_stop"
+                    break
             exit_px=close*(1-side*slip)
-            fund=0.0 if market=="spot" else funding_index.cost(future.timestamp.iloc[0],end,side)
+            fund=0.0 if market=="spot" else funding_index.cost(opened[i+1],end,side)
             if fund is None: continue
             net=(side*(exit_px-entry)-fee*(entry+exit_px)-fund*entry)/risk
-            rows.append(dict(symbol=symbol,market=market,tf=tf,side=side,decision=b.decision.iloc[i],end=end,
+            rows.append(dict(symbol=symbol,market=market,tf=tf,side=side,decision=decisions[i],end=end,
                entry=entry,stop=stop,exit_px=exit_px,reason=reason,r=float(net),risk=risk,
                **dict(zip(FEATURES,x[i]))))
     return pd.DataFrame(rows)
@@ -189,9 +196,14 @@ def telegram_card(market: str, symbol: str, action: str, tf: str, *, price: floa
     name=html.escape(symbol.upper()); label=html.escape(tf)
     msg=f"<b>{market.upper()} {action} · {name} · {label}</b>\nReference: <code>{price:.8g}</code>"
     if action=="SELL":
-        msg+=f"\nExit tracked signal only: {html.escape(reason)}"
+        msg += f"\nTracked position <code>{html.escape(position_id)}</code>"
+        msg += f"\nExit review · {html.escape(reason)}"
     else: msg+=f"\nStop: <code>{stop:.8g}</code>\nPredicted net edge: <code>{edge:+.3f}R</code>"
-    msg+="\nSignal only · no order placed"
+    if action == "BUY":
+        hours = HORIZON * (1 if tf.lower().startswith("1h") else 4)
+        msg += (f"\nRisk to stop {(price-stop)/price:.2%} before costs"
+                f"\nReview exit at the stop or after {hours}h, whichever comes first.")
+    msg += "\nResearch preview · no order placed"
     if not symbol.isalnum() or not symbol.upper().endswith("USDT"): raise ValueError("unsupported pair")
     url=f"https://www.binance.com/en/trade/{symbol.upper()[:-4]}_USDT?type=spot" if market=="spot" else f"https://www.binance.com/en/futures/{symbol.upper()}"
     return msg,{"inline_keyboard":[[{"text":f"Binance {market.title()}","url":url}]]}
@@ -211,8 +223,7 @@ def combined_candidates(candidates: list[dict]) -> list[dict]:
     separate positive predictions for both timeframes and the same direction."""
     groups={}
     for c in candidates:
-        if not allowed_entry(float(c["edge"])): continue
-        if not entry_action(c["market"],int(c["side"]),float(c["edge"])): continue
+        if not entry_action(c["market"],int(c["side"]),c.get("edge")): continue
         key=(c["market"],c["symbol"],pd.Timestamp(c["decision"]).tz_convert("UTC"))
         groups.setdefault(key,[]).append(c)
     result=[]
@@ -258,3 +269,26 @@ def paper_spot_exit(position: PaperSpotPosition, bars: pd.DataFrame) -> dict|Non
             return {"id":key,"action":"SELL","market":"spot","symbol":position.symbol,"decision":str(bar.decision),
                     "reason":reason,"price":price,"position_id":position.position_id}
     return None
+
+
+def robust_edge(model, x, side, base_edge):
+    """Research only. Stress both legs by 5 bp and require trend agreement.
+
+    Use the prediction-time reference price and ATR, never the realized exit.
+    """
+    if side not in (-1, 1) or not allowed_entry(base_edge):
+        return None
+    x = np.asarray(x, dtype=float)
+    if x.shape != (len(FEATURES),) or not np.isfinite(x).all():
+        return None
+    mean, scale = np.asarray(model.mean), np.asarray(model.scale)
+    if not np.isfinite(scale).all() or np.any(scale <= 0):
+        return None
+    z = (x - mean) / scale
+    if not np.isfinite(z).all() or np.max(np.abs(z)) > 4:
+        return None
+    values = dict(zip(FEATURES, x))
+    if values["atr_pct"] <= 0 or side*values["htf_gap"] <= 0 or side*values["r6"] <= 0:
+        return None
+    stressed = base_edge - .001 / (RISK_ATR * values["atr_pct"])
+    return float(stressed) if allowed_entry(stressed) else None

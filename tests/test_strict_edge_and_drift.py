@@ -20,12 +20,15 @@ def test_non_positive_or_nonfinite_edge_is_rejected(tf, edge):
 def test_no_fallback_and_full_precision():
     assert not _passes_stage2_quality_gate(candidate(.1, active=False))[0]
     assert not _passes_stage2_quality_gate(candidate(.1, task="classification"))[0]
-    assert _passes_stage2_quality_gate(candidate(1e-10), min_ml_prob=-.05222)[0]
+    assert not _passes_stage2_quality_gate(candidate(1e-10), min_ml_prob=-.05222)[0]
+    assert not _passes_stage2_quality_gate(candidate(.009999), min_ml_prob=-.05222)[0]
+    assert _passes_stage2_quality_gate(candidate(.01), min_ml_prob=-.05222)[0]
     assert not _passes_stage2_quality_gate(candidate(.01), min_ml_prob=.02)[0]
 
 def test_backtest_cannot_accept_non_positive_scores():
     # Empty dicts are deliberately unprocessable: each must be filtered before simulation.
-    result = run_portfolio_simulation([{}, {}, {}, {}], scores=np.array([-.01, 0., np.nan, np.inf]), threshold=-.1)
+    scores = np.array([-.01, 0., np.nan, np.inf, .009999])
+    result = run_portfolio_simulation([{} for _ in scores], scores=scores, threshold=-.1)
     assert result["taken"] == []
 
 def test_profile_handles_constants_and_missing_data():

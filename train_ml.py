@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from entry_policy import MIN_ENTRY_R, finite_real
 import pandas as pd
 
 from config import (
@@ -594,9 +595,13 @@ def run_portfolio_simulation(
 
     # Filter first so a rejected 1h signal doesn't swallow a passing 4h signal (or vice versa)
     if scores is not None:
-        elig_idx = [idx for idx in range(len(records)) if np.isfinite(scores[idx]) and float(scores[idx]) > 0.0 and float(scores[idx]) >= max(0.0, threshold)]
+        floor = max(MIN_ENTRY_R, threshold) if finite_real(threshold) else np.inf
+        scores = np.asarray(scores, dtype=np.float64)
+        if scores.shape != (len(records),):
+            raise ValueError("Expected one Net-R prediction per record")
+        elig_idx = np.flatnonzero(np.isfinite(scores) & (scores >= floor))
         elig_recs = [records[idx] for idx in elig_idx]
-        elig_scores: np.ndarray | None = np.asarray([float(scores[idx]) for idx in elig_idx], dtype=np.float64)
+        elig_scores: np.ndarray | None = scores[elig_idx]
     else:
         elig_recs = list(records)
         elig_scores = None
@@ -1420,8 +1425,8 @@ def train_and_validate(
     cand_cv_summary: dict[str, dict[str, float]] = {}
     for cname, bw in DEFAULT_CANDIDATE_BLENDS.items():
         p_c = sum(w * cv_preds[k] for k, w in bw.items())
-        q50 = max(0.0, float(np.quantile(p_c, 0.50)))
-        sel = np.isfinite(p_c) & (p_c > 0.0) & (p_c >= q50)
+        q50 = max(MIN_ENTRY_R, float(np.quantile(p_c, 0.50)))
+        sel = np.isfinite(p_c) & (p_c >= q50)
         cv_avg = float(np.mean(r_cv[sel])) if sel.sum() >= 10 else -999.0
         cv_rmse = float(np.sqrt(np.mean((r_cv - p_c) ** 2)))
         cand_cv_summary[cname] = {"q50": q50, "cv_avg_r": round(cv_avg, 4), "cv_rmse": round(cv_rmse, 4)}
@@ -1433,8 +1438,8 @@ def train_and_validate(
     chosen_weights = dict(DEFAULT_CANDIDATE_BLENDS[best_cand_name])
     active_model_name = best_cand_name if best_cand_name in BASE_MODEL_ORDER else "ensemble"
     p_cv_win = sum(w * cv_preds[k] for k, w in chosen_weights.items())
-    eval_th = max(0.0, round(float(np.quantile(p_cv_win, 0.50)), 5))
-    model_thresholds = {k: max(0.0, round(float(np.quantile(cv_preds[k], 0.50)), 5)) for k in BASE_MODEL_ORDER}
+    eval_th = max(MIN_ENTRY_R, round(float(np.quantile(p_cv_win, 0.50)), 5))
+    model_thresholds = {k: max(MIN_ENTRY_R, round(float(np.quantile(cv_preds[k], 0.50)), 5)) for k in BASE_MODEL_ORDER}
     model_thresholds["ensemble"] = eval_th
     clamped_params["eval_threshold"] = eval_th
     clamped_params["active_model"] = active_model_name
@@ -1443,7 +1448,7 @@ def train_and_validate(
     fold_pos_flags = []
     for f_id in range(len(cv_folds)):
         fm = fid_cv == f_id
-        sel = fm & np.isfinite(p_cv_win) & (p_cv_win > 0.0) & (p_cv_win >= eval_th)
+        sel = fm & np.isfinite(p_cv_win) & (p_cv_win >= eval_th)
         if fm.sum() > 0:
             fold_pos_flags.append(bool(sel.sum() >= 5 and float(np.mean(r_cv[sel])) > 0.0))
     wf_pos_frac = float(np.mean(fold_pos_flags)) if fold_pos_flags else 0.0

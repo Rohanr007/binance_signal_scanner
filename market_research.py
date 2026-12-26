@@ -6,11 +6,12 @@ import json
 import hashlib
 import numpy as np
 import pandas as pd
+from entry_policy import MIN_ENTRY_R
 from market_validation import drift
 from market_benchmark import run_benchmarks
 from market_access import research_summary
 from data_lake import BinanceVisionDataLake
-from market_signals import FEATURES, COSTS, features, outcomes, fit, allowed_entry, confluence, entry_action, spot_exit, event_id, telegram_card
+from market_signals import FEATURES, COSTS, features, outcomes, fit, confluence, entry_action, spot_exit, event_id, telegram_card
 
 def report_metrics(rows):
     if not len(rows): return {"n":0,"net_r":0,"avg_r":None,"pf":None,"win_rate_pct":None,"max_dd_pct":None}
@@ -33,7 +34,7 @@ def evaluate(rows, cutoff):
         mask=(hold.tf==tf)&(hold.side==side)
         hold.loc[mask,"edge"]=model.predict(hold.loc[mask,list(FEATURES)])
         drift_reports[f"{tf}:{side}"]=drift(r,hold.loc[mask],model)
-    eligible=hold[np.isfinite(hold.edge)&(hold.edge>0)]
+    eligible=hold[np.isfinite(hold.edge)&(hold.edge >= MIN_ENTRY_R)]
     # Chronological portfolio: one open position, select strongest causal prediction at same bar.
     aligned=eligible.groupby(["symbol","decision","side"]).tf.nunique()
     picked=[]; busy=None
@@ -51,7 +52,7 @@ def evaluate(rows, cutoff):
             event_id("spot",row.symbol,action,row.tf,str(row.end),position_id=key)
             telegram_card("spot",row.symbol,action,row.tf,price=row.exit_px,position_id=key,reason=row.reason)
             events[action]=events.get(action,0)+1
-    return {"benchmarks":run_benchmarks(train,hold),"routed_replay_events":events,"training_rows":len(train),"holdout_rows":len(hold),"eligible_rows":len(eligible),"models":models,"drift":drift_reports,
+    return {"min_entry_r":MIN_ENTRY_R,"benchmarks":run_benchmarks(train,hold),"routed_replay_events":events,"training_rows":len(train),"holdout_rows":len(hold),"eligible_rows":len(eligible),"models":models,"drift":drift_reports,
         "portfolio":report_metrics(picked),
         "by_tf":{tf:report_metrics([row for row in picked if row.tf==tf]) for tf in ("1h","4h")},
         "independent_1h_4h_confirmed":report_metrics([row for row in picked if aligned.get((row.symbol,row.decision,row.side),0)==2]),

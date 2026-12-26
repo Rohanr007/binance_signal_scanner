@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 import requests
 import pandas as pd
 import numpy as np
+from setup_watch import update_for
 from market_validation import archive_parity
 from market_access import guarded_market_scan, public_status, parity_summary
 from data_lake import BinanceVisionDataLake
-from market_signals import TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR, combined_candidates, PaperSpotPosition, paper_spot_exit
+from market_signals import robust_edge, TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR, combined_candidates, PaperSpotPosition, paper_spot_exit
 
 BASE={"spot":"https://data-api.binance.vision","futures":"https://fapi.binance.com"}
 
@@ -33,7 +34,7 @@ def scan(market,symbol,models,now,lake):
     if market=="futures":
         raw=get_public(market,"/fapi/v1/fundingRate",{"symbol":symbol,"limit":100})
         funding=pd.DataFrame([{"calc_time":pd.to_datetime(r["fundingTime"],unit="ms",utc=True),"last_funding_rate":float(r["fundingRate"])} for r in raw])
-    report=[]; candidates=[]
+    report=[]; candidates=[]; stressed=[]
     for tf in ("1h","4h"):
         b=closed_bars(market,symbol,tf,now) if tf=="1h" else h
         parity=archive_parity(b,lake.load_klines(symbol,tf),tf)
@@ -44,19 +45,25 @@ def scan(market,symbol,models,now,lake):
         for key,m in models.items():
             t,side=key.split(":"); side=int(side)
             if t!=tf: continue
-            edge=float(Model(**m).predict(x))
+            model = Model(**m)
+            edge = float(model.predict(x))
             action=entry_action(market,side,edge)
             candidate={"side":side,"net_r":edge,"eligible":bool(action)}
             if action:
-                if 0 <= (pd.Timestamp(now)-f.decision).total_seconds() <= TF_H[tf]*3600:
+                candidate["trend_stress_edge"] = robust_edge(model, x, side, edge)
+                if 0 <= (pd.Timestamp(now)-f.decision).total_seconds() < 3600:
                     candidates.append({"market":market,"symbol":symbol,"side":side,"edge":edge,"tf":tf,"decision":str(f.decision)})
+                    if candidate["trend_stress_edge"] is not None:
+                        stressed.append(dict(candidates[-1], edge=candidate["trend_stress_edge"]))
                 # Shadow reference only, not a filled position or an actionable alert.
                 price=float(f.close); stop=price-side*RISK_ATR*float(f.atr_pct)*price
                 card,_=telegram_card(market,symbol,action,confluence(tf,side,float(f.htf_gap)),price=price,edge=edge,stop=stop)
                 candidate["route_rendered"]=bool(card)
             row["predictions"].append(candidate)
         report.append(row)
-    return {"bars":report,"shadow_only_selected":combined_candidates(candidates)}
+    return {"bars":report, "shadow_only_selected":combined_candidates(candidates),
+            "stress_watchlist_before_cooldown":combined_candidates(stressed),
+            "promotion_allowed":False}
 
 def main():
     p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); p.add_argument("--paper-positions",type=Path,help="Optional explicit paper-fill JSON array; never actual balances"); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); args=p.parse_args()
@@ -86,6 +93,17 @@ def main():
                 if event:
                     telegram_card("spot",pos.symbol,"SELL","1h",price=event["price"],position_id=pos.position_id,reason=event["reason"])
                     exits.append(event)
+                else:
+                    # Review a paper BUY independently of live model availability.
+                    record = dict(market="spot", sym=pos.symbol, dir="BUY", status="OPEN",
+                                  entry=pos.entry, sl=pos.stop, filled=True, watch_enabled=True,
+                                  filled_at=pd.Timestamp(pos.filled_at).timestamp(),
+                                  sent_at=pd.Timestamp(pos.filled_at).timestamp())
+                    cache = {(pos.symbol,"1h"):b}
+                    review = update_for(record, cache, datetime.now(timezone.utc).timestamp())
+                    if review:
+                        exits.append({"position_id":pos.position_id,"action":"REVIEW",
+                                      "reason":"momentum_weakening","preview":review[2]})
             except Exception as e:
                 exits.append({"status":"unavailable","reason":str(e)[:200]})
         # Exit previews run independently of either model or new-entry gates.
