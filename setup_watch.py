@@ -5,6 +5,7 @@ import logging
 import math
 
 import pandas as pd
+from live_safety import send_once
 
 LOG = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -100,13 +101,16 @@ def update_for(row, cache, now):
     return field, value, card
 
 
-def notify_updates(ledger, cache, now, send):
+def notify_updates(ledger, cache, now, send, *, claims=None):
     """Only acknowledge successful delivery. Receipt lives on the original ledger row."""
     changed = False
     for row in ledger:
         try:
             event = update_for(row, cache, now)
-            if event and send(event[2]):
+            if not event:
+                continue
+            key = f"update/{row['market']}/{row['sym']}/{row['sent_at']}/{event[0]}/{event[1]}"
+            if send_once(claims, key, lambda: send(event[2])):
                 row[event[0]] = event[1]
                 changed = True
         except (KeyError, ValueError, TypeError, OverflowError, AttributeError, OSError):
