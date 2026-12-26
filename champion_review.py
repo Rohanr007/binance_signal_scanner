@@ -1,22 +1,23 @@
 """Read-only, matched replay of the registered evaluation snapshot. No model writes."""
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from entry_policy import MIN_ENTRY_R
-from ml_ranker import MLMetaRanker
+from ml_ranker import MLMetaRanker, PureNumpyLinear
 from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard
 from signal_bot import PORTFOLIO_RISK_CFG
-from train_ml import (_load_champion_eval_model, load_spot_lake_and_build_records,
+from train_ml import (compute_sample_weights, _load_champion_eval_model, load_spot_lake_and_build_records,
                       run_portfolio_simulation)
 
 
-def summarize(records, scores, threshold):
+def summarize(records, scores, threshold, risk=PORTFOLIO_RISK_CFG):
     if scores is not None and not np.isfinite(scores).all():
         raise ValueError("Invalid predictions")
-    run = run_portfolio_simulation(records, scores, threshold=threshold, risk_cfg=PORTFOLIO_RISK_CFG)
+    run = run_portfolio_simulation(records, scores, threshold=threshold, risk_cfg=risk)
     m = run["metrics"]
     stats = {k:m.get(k) for k in ("alerts","filled_trades","filled_win_rate_pct","avg_r_per_filled",
                                    "portfolio_return_pct","portfolio_max_dd_pct","profit_factor",
@@ -53,11 +54,25 @@ def main():
     for k, score in preds.items():
         if k in ("linear","lgbm","xgb","mlp","tcn"):
             policies[k] = score, max(MIN_ENTRY_R, float(champion.model_thresholds.get(k,0)))
+    # Fit the same fixed Ridge baseline on the scanner feature schema with a full embargo.
+    dev = [t for t in records if t["exit_ts"] < end and t["entry_ts"] < end-pd.Timedelta("192h").value]
+    if len(dev) < 200:
+        raise RuntimeError("Insufficient matured development data")
+    sw = compute_sample_weights(np.array([t["entry_ts"] for t in dev]),
+                                np.array([t["exit_ts"] for t in dev]),
+                                np.array([t["symbol"] for t in dev]))
+    ridge = PureNumpyLinear().fit(np.array([t["feat"] for t in dev]),
+                                  np.array([t["r"] for t in dev]), sample_weight=sw)
+    policies["ridge_refit"] = ridge.predict_raw_batch(x), MIN_ENTRY_R
+    half = replace(PORTFOLIO_RISK_CFG, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
     ledger = Path("signal_state.json")
     state = json.loads(ledger.read_text()) if ledger.exists() else {}
     for name, (scores, gate) in policies.items():
         key = champion.active_model_name if name=="incumbent" else name
         stats = summarize(valid, scores, gate)
+        reduced = summarize(valid, scores, gate, half)
+        stats["half_risk"] = {k:reduced[k] for k in (
+            "filled_trades","filled_win_rate_pct","portfolio_return_pct","portfolio_max_dd_pct","profit_factor")}
         stats["same_live_weights"] = bool(fingerprints.get(key) and fingerprints[key]==eligible.get(key))
         if fingerprints.get(key):
             board = compute_live_shadow_scoreboard(state,exact_model=(key,fingerprints[key]))
