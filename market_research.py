@@ -7,6 +7,7 @@ import hashlib
 import numpy as np
 import pandas as pd
 from market_validation import drift
+from market_access import research_summary
 from data_lake import BinanceVisionDataLake
 from market_signals import FEATURES, COSTS, features, outcomes, fit, allowed_entry, confluence, entry_action, spot_exit, event_id, telegram_card
 
@@ -101,4 +102,5 @@ def main():
         for i,fold in enumerate(folds):
             print(market,"fold",i+1,json.dumps({k:v for k,v in fold.items() if k!="models"},allow_nan=False),flush=True)
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+    args.output.with_name("market_research_summary.json").write_text(json.dumps(research_summary(result),indent=2,allow_nan=False)+"\n")
 if __name__=="__main__": main()

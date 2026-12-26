@@ -28,3 +28,25 @@ never switches the Champion. No automatic promotion exists. Claim identity is
 one entry per market/symbol/closed decision across timeframes and sides, and
 one SELL per tracked position. Ambiguous send or acknowledgement remains
 claimed and is not retried. Existing production signal IDs are unaffected.
+
+## Cloud data access boundary (2026-12-26)
+
+GitHub direct native futures ping returned HTTP 451 in the isolated probe
+(run 51834316246). Daily research therefore uses official Binance Vision
+archives for futures only. The spot research parity probe may run directly;
+a 401/403/418/429/451 stops that market for the entire run. There is no proxy,
+egress override, alternate futures host, or live futures opt-in in this job.
+A permitted provider and region, verified data rights, exact exchange and
+contract identity, live freshness, closed bars, funding and OI semantics,
+WebSocket continuity, archive match and positive OOS performance are required
+before adding a live adapter. The separate native deployment gate stays red.
+
+Binance Vision dataset attribution: https://github.com/binance/binance-public-data
+License: CC BY-NC-SA 4.0, subject to the Vision Dataset Terms at
+https://github.com/binance/binance-public-data/blob/master/TERMS_AND_CONDITIONS.md
+(version 1.1, December 21, 2026). Research-only aggregate evaluation summaries
+are retained; public workflow artifacts intentionally omit archive rows,
+model weights, live prices, paper positions and candidate signals. Raw data
+and models are ephemeral job files. This is not a live feed or trading service,
+and the incumbent production scheduler, models, routes and credentials remain
+untouched. No provider signup or paid plan is enabled.

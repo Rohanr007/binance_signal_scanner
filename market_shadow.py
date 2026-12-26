@@ -7,14 +7,16 @@ import requests
 import pandas as pd
 import numpy as np
 from market_validation import archive_parity
+from market_access import guarded_market_scan, public_status, parity_summary
 from data_lake import BinanceVisionDataLake
 from market_signals import TF_H, FEATURES, Model, features, entry_action, confluence, telegram_card, RISK_ATR, combined_candidates, PaperSpotPosition, paper_spot_exit
 
 BASE={"spot":"https://data-api.binance.vision","futures":"https://fapi.binance.com"}
 
 def get_public(market,path,params):
-    response=requests.get(BASE[market]+path,params=params,timeout=15)
-    if response.status_code!=200: raise RuntimeError(f"{market} HTTP {response.status_code}")
+    if market!="spot": raise RuntimeError("live futures access disabled in cloud research")
+    response=requests.get(BASE[market]+path,params=params,timeout=15,allow_redirects=False)
+    public_status(market,response.status_code)
     return response.json()
 
 def closed_bars(market,symbol,tf,now):
@@ -60,6 +62,9 @@ def main():
     p=argparse.ArgumentParser(); p.add_argument("--report",type=Path,default=Path("market_research.json"));p.add_argument("--output",type=Path,default=Path("market_shadow.json")); p.add_argument("--paper-positions",type=Path,help="Optional explicit paper-fill JSON array; never actual balances"); p.add_argument("--lake-dir",type=Path,default=Path("data_lake")); p.add_argument("--symbols",nargs="+",default=["BTCUSDT","ETHUSDT","SOLUSDT","XRPUSDT","BNBUSDT"]); args=p.parse_args()
     research=json.loads(args.report.read_text()); result={}
     for market in BASE:
+        if market=="futures":
+            result[market]=guarded_market_scan(market,args.symbols,lambda _: None)
+            continue
         try:
             frozen=research["markets"][market]["frozen"]
             models=frozen["models"]
@@ -67,15 +72,8 @@ def main():
             if set(models)!=required: raise RuntimeError("incomplete frozen models")
             lake=BinanceVisionDataLake(lake_dir=args.lake_dir,symbols=args.symbols,market=market)
             now=datetime.now(timezone.utc)
-            results={}
-            for symbol in args.symbols:
-                try:
-                    results[symbol]={"status":"ok","research":scan(market,symbol,models,now,lake)}
-                except Exception as e:
-                    results[symbol]={"status":"unavailable","reason":str(e)[:200]}
-            result[market]={"status":"ok" if all(r["status"]=="ok" for r in results.values()) else "unavailable",
-                            "model_sha256":frozen["model_sha256"],"bars":results,
-                            "summary":{s:{"status":v["status"],"reason":v.get("reason")} for s,v in results.items()}}
+            result[market]=guarded_market_scan(market,args.symbols,lambda symbol:scan(market,symbol,models,now,lake))
+            result[market]["model_sha256"]=frozen["model_sha256"]
         except Exception as e:
             result[market]={"status":"unavailable","reason":str(e)[:200]}
     if args.paper_positions:
@@ -93,6 +91,7 @@ def main():
         # Exit previews run independently of either model or new-entry gates.
         result["paper_exits"]={"status":"ok" if all(x.get("status")!="unavailable" for x in exits) else "unavailable","bars":exits}
     args.output.write_text(json.dumps(result,indent=2,allow_nan=False))
+    args.output.with_name("market_shadow_summary.json").write_text(json.dumps(parity_summary(result),indent=2)+"\n")
     # Never print candidate prices or signals in CI logs.
     print(json.dumps({m:{k:v for k,v in r.items() if k!="bars"} for m,r in result.items()}))
     if any(r["status"]!="ok" for r in result.values()): raise SystemExit(1)
