@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import math
+import ridge_shadow
 from setup_watch import notify_updates
 from live_safety import completed_minutes, delivery_store, send_once, setup_key, timely
 from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
@@ -260,6 +261,7 @@ class TradeSignal:
     _btc_bias_int: int = 0
     _override_info: tuple[str, dict[str, Any]] | None = None
     _merged_4h_bar_ts: str | None = None
+    _ridge_observation: tuple[str, float, bool] | None = None
 
 
 def _price_decimals(price: float) -> int:
@@ -1265,7 +1267,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
         "model_version": sig.model_version,
-        "model_fingerprints": sig.model_fingerprints or {},
+        "model_fingerprints": dict(sig.model_fingerprints or {}),
         "active_model": sig.model_label,
         "model_preds": {k: float(v) for k, v in (sig.model_preds or {}).items() if math.isfinite(float(v))},
         "model_gates": {k: bool(v) for k, v in (sig.model_gates or {}).items()},
@@ -1289,6 +1291,11 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "hit_tp1": False,
         "r": 0.0,
     }
+    if sig._ridge_observation is not None:
+        fingerprint, score, passed = sig._ridge_observation
+        rec["model_fingerprints"][ridge_shadow.NAME] = fingerprint
+        rec["model_preds"][ridge_shadow.NAME] = score
+        rec["model_gates"][ridge_shadow.NAME] = passed
     if shadow_reason:
         rec["shadow_reason"] = shadow_reason
     return rec
@@ -1554,6 +1561,7 @@ def scan_market_once(
 
         ml_model = MLMetaRanker.load()
         model_fingerprints = ml_model.model_fingerprints()
+        ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         raw_gate = (ml_model.metadata or {}).get(
             "eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB
@@ -1787,6 +1795,7 @@ def scan_market_once(
                     funding_rate_8h=fr_dec,
                     funding_z=sig.funding_z,
                 )
+                sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 drift = observe_candidate(
                     state,
                     sig.timeframe,
@@ -1969,16 +1978,20 @@ def scan_market_once(
     if state_changed:
         _flag_ledger_upload_if_needed()
 
-    # Score the exact frozen LightGBM challenger separately from the live ensemble.
+    # Score exact challenger weights separately from the live ensemble.
     # This is observational only. It never authorizes a promotion or an alert.
-    if ml_enabled and ml_model.is_regression and model_fingerprints.get("lgbm"):
+    comparisons = {"lgbm": model_fingerprints.get("lgbm"),
+                   ridge_shadow.NAME: ridge_snapshot[1] if ridge_snapshot else None}
+    for name, identity in comparisons.items():
+        if not (ml_enabled and ml_model.is_regression and identity):
+            continue
         try:
-            board = compute_live_shadow_scoreboard(state, exact_model=("lgbm", model_fingerprints["lgbm"]))
-            challenger = board.get("lgbm", {})
+            board = compute_live_shadow_scoreboard(state, exact_model=(name, identity))
+            challenger = board.get(name, {})
             logger.info(
-                "Champion review | LGBM fingerprint=%s filled=%s unfilled=%s live_filled=%s "
+                "Champion review | %s fingerprint=%s filled=%s unfilled=%s live_filled=%s "
                 "win_pct=%s avg_r=%s pf=%s",
-                model_fingerprints["lgbm"][:12], challenger.get("taken_n", 0),
+                name, identity[:12], challenger.get("taken_n", 0),
                 challenger.get("unfilled_n", 0), board.get("live", {}).get("taken_n", 0),
                 *(challenger.get(k) if challenger.get("taken_n") else None
                   for k in ("win_rate_pct", "avg_r", "profit_factor")),
