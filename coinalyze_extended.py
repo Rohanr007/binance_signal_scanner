@@ -16,7 +16,7 @@ MONTH="2026-11"
 
 def read_archive(kind, pair, tf=None):
     folder=f"{kind}/{pair}"+(f"/{tf}" if tf else "")
-    name=f"{pair}-"+(f"{tf}-" if tf else "")+f"{MONTH}.zip"
+    name=f"{pair}-"+(f"{tf}-" if tf else f"{kind}-")+f"{MONTH}.zip"
     url=f"{BASE}{folder}/{name}"
     raw=get(url); digest=get(url+".CHECKSUM").decode().split()[0]
     if hashlib.sha256(raw).hexdigest()!=digest.lower(): raise ValueError("checksum mismatch")
@@ -104,7 +104,7 @@ def main():
         if set(pairs)!=set(PAIRS): raise ValueError("identity mismatch")
         symbols=list(pairs.values())
         params={"symbols":",".join(symbols),"from":START,"to":END-1}
-        for tf,step,interval in (("1h",3600,"1hour"),("4h",14400,"4hour")):
+        for tf,step,interval in (() if os.environ.get("FUNDING_ONLY")=="1" else (("1h",3600,"1hour"),("4h",14400,"4hour"))):
             hist=history_by_symbol(get(API+"ohlcv-history",params|{"interval":interval},key),symbols)
             group=out["checks"][tf]={}
             for pair,s in pairs.items():
