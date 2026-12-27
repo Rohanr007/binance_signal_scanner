@@ -78,7 +78,7 @@ def update_for(row, cache, now):
         ts = float(row["resolved_at"])
         label = "SELL review" if market == "spot" else "Exit review"
         event = ("exit_notified", True, f"🔔 {label} · {CLOSED[status]}",
-                 "Tracking ended. Check any remaining position and open orders.", ts)
+                 "Tracking ended. Review any remaining orders.", ts)
     elif status != "OPEN":
         return None
     elif row.get("full_minutes_only") and row.get("last_checked_ts") != int(now // 60) * 60 - 60:
@@ -97,9 +97,9 @@ def update_for(row, cache, now):
     symbol = html.escape(row["sym"])
     stamp = datetime.fromtimestamp(ts, IST).strftime("%d %b %H:%M IST")
     sent = datetime.fromtimestamp(row["sent_at"], IST).strftime("%d %b %H:%M")
-    card = (f"<b>{title}</b>\n<b>{symbol} · {market.upper()} {side}</b> · {stamp}\n"
-            f"Setup {sent} IST · Entry <code>{entry:.8g}</code> · Original stop <code>{stop:.8g}</code>\n"
-            f"{detail}\n<i>Spot reference · simulated fill · no order placed</i>")
+    card = (f"<b>{title}</b>\n<b>{symbol} · {side}</b> · {stamp}\n"
+            f"Setup {sent} IST\nEntry <code>{entry:.8g}</code> · Original stop <code>{stop:.8g}</code>\n"
+            f"\n{detail}\n<i>Check your position on the exchange.</i>")
     return field, value, card
 
 

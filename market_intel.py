@@ -6,7 +6,7 @@ Aggregates real-time public market intelligence with no paid API keys required:
 - Open Interest (USD) & 4h OI Change % (OKX public rubik / Binance fapi)
 - Long / Short Account Ratio (OKX public rubik / Binance fapi)
 - Taker Buy / Sell Volume Flow over last 4h (OKX public rubik: [ts, sellVol, buyVol])
-- Perpetual Funding Rate % & 30d z-score (Binance fapi when reachable, else OKX SWAP)
+- Perpetual funding reference and settlement z-score (OKX SWAP only on GitHub Actions)
 - Recent Filled Liquidations (long vs short count & notional USD, OKX public)
 - Breaking Headlines Scan (Cointelegraph RSS + Cryptonews RSS via stdlib XML)
 - Optional CoinGlass CME BTC Futures OI hook (auto-activates if COINGLASS_API_KEY is set)
@@ -18,6 +18,7 @@ never delays or breaks trade signal alerts.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -32,6 +33,7 @@ from urllib.parse import quote_plus
 import requests
 
 from config import PUBLIC_FAPI_URL
+from market_access import DENIAL_STATUSES
 
 logger = logging.getLogger("binance_futures_bot.market_intel")
 
@@ -59,6 +61,9 @@ def _get_session() -> requests.Session:
         s = requests.Session()
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=retry)
         s.mount("https://", adapter)
+        # Do not hide a denial (including 429 + Retry-After) from the funding guard.
+        for prefix in (f"{PUBLIC_FAPI_URL}/fapi/", "https://www.okx.com/api/v5/public/funding-rate"):
+            s.mount(prefix, HTTPAdapter(max_retries=0))
         s.headers.update(HTTP_HEADERS)
         _INTEL_TL.session = s
     return s
@@ -296,10 +301,38 @@ def fetch_global_market(timeout: int = 5) -> tuple[float | None, float | None]:
         return None, None
 
 
+_FAPI_LOCK = threading.Lock()
+_FAPI_BLOCKED = False
+_OKX_FUNDING_BLOCKED = False
+
+
+def _funding_sources():
+    """Both previews and settled history observe the same per-process access rules."""
+    with _FAPI_LOCK:
+        native = not _is_ci() and not _FAPI_BLOCKED
+    if native:
+        yield "binance"
+    with _FAPI_LOCK:
+        reference = not _OKX_FUNDING_BLOCKED
+    if reference:
+        yield "okx"
+
+
+def _funding_ok(source: str, status: int) -> bool:
+    global _FAPI_BLOCKED, _OKX_FUNDING_BLOCKED
+    if status in DENIAL_STATUSES:
+        with _FAPI_LOCK:
+            if source == "binance":
+                _FAPI_BLOCKED = True
+            else:
+                _OKX_FUNDING_BLOCKED = True
+    return status == 200
+
+
 def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
-    endpoints = ["okx", "binance"] if _is_ci() else ["binance", "okx"]
+    """Indicative rate for crowding warnings, distinct from settled feature history."""
     ccy = _base_ccy(symbol)
-    for src in endpoints:
+    for src in _funding_sources():
         try:
             if src == "binance":
                 r = _get_session().get(
@@ -307,37 +340,43 @@ def fetch_funding_rate_pct(symbol: str, timeout: int = 4) -> float | None:
                     params={"symbol": symbol},
                     headers=HTTP_HEADERS,
                     timeout=timeout,
+                    allow_redirects=False,
                 )
-                if r.status_code == 200:
-                    rate = r.json().get("lastFundingRate")
-                    if rate is not None:
-                        return round(float(rate) * 100.0, 4)
+                if not _funding_ok(src, r.status_code):
+                    continue
+                row = r.json()
+                if row.get("symbol") != symbol:
+                    continue
+                rate = row.get("lastFundingRate")
             else:
                 r = _get_session().get(
                     "https://www.okx.com/api/v5/public/funding-rate",
                     params={"instId": f"{ccy}-USDT-SWAP"},
                     headers=HTTP_HEADERS,
                     timeout=timeout,
+                    allow_redirects=False,
                 )
-                if r.status_code == 200:
-                    data = r.json().get("data") or []
-                    if data and data[0].get("fundingRate") is not None:
-                        return round(float(data[0]["fundingRate"]) * 100.0, 4)
+                if not _funding_ok(src, r.status_code):
+                    continue
+                payload = r.json()
+                data = payload.get("data") or []
+                if str(payload.get("code")) != "0" or len(data) != 1 or data[0].get("instId") != f"{ccy}-USDT-SWAP":
+                    continue
+                rate = data[0].get("fundingRate")
+            if rate is not None and not isinstance(rate, bool) and math.isfinite(float(rate) * 100):
+                return round(float(rate) * 100.0, 4)
         except Exception:
             continue
     return None
 
 
-_FAPI_LOCK = threading.Lock()
-_FAPI_BLOCKED: bool = False
-
-
-def _funding_window(rows: list[dict], now_ms: int) -> list[float]:
+def _funding_window(rows: list[dict], now_ms: int, *, rate_key: str = "fundingRate") -> list[float]:
     """Use the training window, minimum observations and 12h as-of tolerance."""
-    import math
 
     try:
-        points = sorted((int(row["fundingTime"]), float(row["fundingRate"])) for row in rows)
+        if any(isinstance(row[rate_key], bool) for row in rows):
+            return []
+        points = sorted((int(row["fundingTime"]), float(row[rate_key])) for row in rows)
     except (TypeError, ValueError, KeyError, OverflowError):
         return []
     if len(points) < 15 or not 0 <= now_ms - points[-1][0] <= 43_200_000:
@@ -355,22 +394,11 @@ def fetch_funding_history_and_z(
     limit: int = 100,
     timeout: int = 5,
 ) -> tuple[float | None, float | None, str]:
-    """Return (latest_funding_rate_8h_decimal, rolling_30d_zscore, source).
-
-    Tries Binance USDⓈ-M `fapi/v1/fundingRate` first when not geo-blocked; falls back
-    to OKX public `funding-rate-history` (90-interval rolling z-score, self-normalized)
-    so US-hosted runners always supply real funding context without proxies.
-    """
-    global _FAPI_BLOCKED
-    import math
+    """Settled feature history, rolling z-score and explicit venue, or missing."""
 
     sym = symbol.upper().replace("/", "").replace(":USDT", "")
     ccy = _base_ccy(sym)
-    with _FAPI_LOCK:
-        skip_binance = _is_ci() or _FAPI_BLOCKED
-    sources = ["okx"] if skip_binance else ["binance", "okx"]
-
-    for src in sources:
+    for src in _funding_sources():
         try:
             if src == "binance":
                 r = _get_session().get(
@@ -378,28 +406,35 @@ def fetch_funding_history_and_z(
                     params={"symbol": sym, "limit": max(30, min(1000, limit))},
                     headers=HTTP_HEADERS,
                     timeout=timeout,
+                    allow_redirects=False,
                 )
-                if r.status_code in (403, 418, 451):
-                    with _FAPI_LOCK:
-                        _FAPI_BLOCKED = True
-                    continue
-                if r.status_code != 200:
+                if not _funding_ok(src, r.status_code):
                     continue
                 rows = r.json()
+                if any(row.get("symbol") != sym for row in rows):
+                    continue
                 src_label = "binance_fapi"
+                rate_key = "fundingRate"
             else:
                 r = _get_session().get(
                     "https://www.okx.com/api/v5/public/funding-rate-history",
                     params={"instId": f"{ccy}-USDT-SWAP", "limit": max(30, min(100, limit))},
                     headers=HTTP_HEADERS,
                     timeout=timeout,
+                    allow_redirects=False,
                 )
-                if r.status_code != 200:
+                if not _funding_ok(src, r.status_code):
                     continue
-                rows = r.json().get("data") or []
+                payload = r.json()
+                rows = payload.get("data") or []
+                if str(payload.get("code")) != "0" or any(row.get("instId") != f"{ccy}-USDT-SWAP" for row in rows):
+                    continue
                 src_label = "okx_swap_ref"
+                # OKX v5 funding-rate-history labels its *forecast* fundingRate.
+                # Never substitute a forecast for a missing settlement.
+                rate_key = "realizedRate"
 
-            window = _funding_window(rows, int(datetime.now(timezone.utc).timestamp() * 1000))
+            window = _funding_window(rows, int(datetime.now(timezone.utc).timestamp() * 1000), rate_key=rate_key)
             if not window:
                 continue
             latest = window[-1]
@@ -1365,7 +1400,7 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
     if cd.taker_buy_pct is not None:
         flow_parts.append(f"Taker Buy <code>{cd.taker_buy_pct:.1f}%</code>")
     if cd.funding_pct is not None:
-        flow_parts.append(f"Fund <code>{cd.funding_pct:+.3f}%</code>")
+        flow_parts.append(f"Funding preview <code>{cd.funding_pct:+.3f}%</code>")
     if flow_parts:
         lines.append("💸 " + " · ".join(flow_parts))
 
@@ -1459,7 +1494,7 @@ def format_macro_heartbeat(
     whale_part = f" · Whales <code>{macro.btc_top_pos_ls:.2f}</code>" if macro.btc_top_pos_ls is not None else ""
     lines.append(f"⚖️ L/S {ls_str}{whale_part} · Taker Buy {tk_str}")
     book_part = f" · Book <code>{macro.btc_book_imbalance * 100:+.0f}%</code>" if macro.btc_book_imbalance is not None else ""
-    lines.append(f"💸 Funding {fr_str}{book_part}")
+    lines.append(f"💸 Funding preview {fr_str}{book_part}")
 
     if macro.btc_liq_longs_usd is not None and macro.btc_liq_shorts_usd is not None:
         lines.append(

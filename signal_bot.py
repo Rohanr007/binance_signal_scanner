@@ -74,9 +74,10 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from drift_monitor import observe_candidate, frozen_reference
-from model_registry import check_live_drawdown_rollback, compute_live_shadow_scoreboard
+from model_registry import check_live_drawdown_rollback, paired_shadow_scoreboard
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
+    MAX_ALERTS_PER_SCAN,
     DEFAULT_RISK_PER_TRADE_PCT,
     DEFAULT_STOP_ATR_MULT,
     DEFAULT_TP1_R,
@@ -179,7 +180,6 @@ PORTFOLIO_RISK_CFG = PortfolioRiskConfig(
 )
 MAX_MARGIN_RISK_PCT: float = 10.0
 TARGET_WALLET_RISK_PCT: float = 0.5
-MAX_ALERTS_PER_SCAN: int = 5
 MAX_SHADOW_OPEN: int = 40
 MAX_SHADOW_RESOLVED: int = 200
 DEFAULT_MIN_ML_PROB: float = 0.50
@@ -447,6 +447,7 @@ def _score_all_ml_models(
     if ml_model.is_regression:
         pred_r = float(preds.get(ml_model.active_model_name, float("nan")))
         return {
+            "_features": feat_vec,
             "ml_prob": pred_r, "ml_lr_prob": preds.get("linear"), "ml_gbdt_prob": preds.get("lgbm"),
             "expected_r": pred_r, "ml_active": True, "ml_task": "regression",
             "model_version": ver, "model_label": label, "model_preds": preds,
@@ -718,7 +719,7 @@ def _build_dynamic_plan(s: TradeSignal) -> str:
     if "risk headline" in joined_notes:
         return "Event risk headline — verify manually before entry"
     if "invalidates prior" in joined_notes or "replaces prior" in joined_notes:
-        return f"Close prior order first · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
+        return f"Check the earlier setup first · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
     if "crowded" in joined_notes:
         return f"Crowded funding · {tp1_w_pct}% @ TP1 (SL→BE next bar), {rem_w_pct}% @ TP2"
     return ""
@@ -804,7 +805,7 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
 
 
 def _risk_label(pct: float) -> str:
-    return f"{pct:.2f}" if pct == round(pct, 2) else f"{pct:.3f}"
+    return f"{pct:.2f}" if pct == round(pct, 2) else f"{pct:.4f}".rstrip("0")
 
 
 def format_signal_card(s: TradeSignal) -> str:
@@ -818,7 +819,7 @@ def format_signal_card(s: TradeSignal) -> str:
             return f"🔗 {_html_escape(n)}"
         return f"⚠️ {_html_escape(n)}"
 
-    context_block = ("\n" + " · ".join(_fmt_note(n) for n in s.notes)) if s.notes else ""
+    context_block = ("\n" + "\n".join(_fmt_note(n[:160]) for n in s.notes[:5])) if s.notes else ""
     if s.derivatives_block:
         intel_section = s.derivatives_block
     elif s.funding_rate_pct is not None and math.isfinite(s.funding_rate_pct):
@@ -828,14 +829,14 @@ def format_signal_card(s: TradeSignal) -> str:
 
     regime_part = f" · {_html_escape(s.regime_label)}" if s.regime_label else ""
     sweep_tag = " · 💧 Sweep" if s.sweep_detected else ""
-    ml_line = f"🤖 <b>ML</b> {_ml_status_badge(s)}{sweep_tag}\n"
+    ml_line = f"<b>ML</b> {_ml_status_badge(s)}{sweep_tag}\n"
     agree_line = _ml_agreement_line(s)
     thesis_line = f"🧠 {_html_escape(s.ai_thesis)}\n" if s.ai_thesis else ""
     skip_pct = max(0.4, min(1.5, round(s.atr_pct * 0.75, 1)))
     valid_str = _format_validity(s.validity_mins)
     plan_line = _build_dynamic_plan(s)
     v24_part = f" · 24h <code>{_fmt_compact_usd(s.vol_24h_usd)}</code>" if s.vol_24h_usd else ""
-    plan_block = f"\n\n💡 {plan_line}" if plan_line else "\n"
+    plan_block = f"\n💡 {plan_line}" if plan_line else ""
 
     tf_lo = s.timeframe.lower()
     tf_badge = "4H SWING" if tf_lo == "4h" else ("1H+4H" if tf_lo == "1h+4h" else s.timeframe.upper())
@@ -845,30 +846,28 @@ def format_signal_card(s: TradeSignal) -> str:
         if not math.isfinite(stop_distance) or stop_distance <= 0 or not math.isfinite(target):
             return "—"
         return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
-    return (
-        f"{emoji} <b>{s.direction} · {s.symbol} · {tf_badge}</b>  [<b>{s.grade}</b> · {s.score}]\n"
-        f"{s.setup_type}{regime_part} · <b>{s.leverage}x</b> Iso · Futures (spot reference)\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
-        f"    Band: <code>{_fmt_price(s.entry_low, dec)}</code> – <code>{_fmt_price(s.entry_high, dec)}</code>\n"
-        f"🛑 <b>STOP</b>   <code>{_fmt_price(s.stop_loss, dec)}</code>  (-{s.stop_pct:.2f}% | <b>-{s.margin_risk_pct:.1f}% m</b>)\n\n"
-        f"🎯 <b>TARGETS</b>\n"
-        f"  TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({target_r(s.tp1)} | +{s.tp1_price_pct:.2f}% | +{s.tp1_net_margin_pct:.1f}% m)\n"
-        f"  TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({target_r(s.tp2)} | +{s.tp2_price_pct:.2f}% | <b>+{s.tp2_net_margin_pct:.1f}% m</b>)\n"
-        f"  TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({target_r(s.tp3)} ref | +{s.tp3_price_pct:.2f}% | +{s.tp3_net_margin_pct:.1f}% m)\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"{ml_line}"
-        f"{agree_line}"
-        f"{thesis_line}"
-        f"💼 Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk) · Liq <code>{_fmt_price(s.approx_liq_price, dec)}</code>\n"
-        f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Br <code>{s.mkt_breadth * 100:.0f}%</code>\n"
-        f"📈 ADX <code>{s.adx}</code> · RSI <code>{s.rsi}</code> · Vol <code>{s.vol_ratio:.2f}x</code> · ATR <code>{s.atr_pct:.2f}%</code>{v24_part}\n"
-        f"{intel_section}"
-        f"{context_block}"
-        f"{plan_block}\n"
-        f"⏳ Valid {valid_str} · No chase &gt;{skip_pct:.1f}%\n"
-        f"📅 {date_str} · {session_str}"
-    )
+    head = (f"{emoji} <b>{s.direction} · {_html_escape(s.symbol)} · {tf_badge}</b>\n"
+            f"{_html_escape(s.setup_type)}{regime_part} · {_html_escape(s.grade)} {s.score} · {s.leverage}x isolated\n\n"
+            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+            f"Band  <code>{_fmt_price(s.entry_low, dec)} – {_fmt_price(s.entry_high, dec)}</code>\n"
+            f"🛑 <b>STOP</b>  <code>{_fmt_price(s.stop_loss, dec)}</code>  (−{s.stop_pct:.2f}%)\n"
+            f"Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk)\n"
+            f"⏳ Valid {valid_str} · No chase &gt;{skip_pct:.1f}%\n\n"
+            f"🎯 <b>TARGETS</b>  ·  Price move\n"
+            f"TP1  <code>{_fmt_price(s.tp1, dec)}</code>  ({target_r(s.tp1)} | +{s.tp1_price_pct:.2f}%)\n"
+            f"TP2  <code>{_fmt_price(s.tp2, dec)}</code>  ({target_r(s.tp2)} | +{s.tp2_price_pct:.2f}%)\n"
+            f"TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({target_r(s.tp3)} ref | +{s.tp3_price_pct:.2f}%)\n"
+            f"50% at TP1 · 50% at TP2{plan_block}{context_block}\n")
+    detail = (f"{ml_line}{agree_line}{thesis_line}"
+              f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Breadth {s.mkt_breadth * 100:.0f}%\n"
+              f"ADX {s.adx} · RSI {s.rsi} · Vol {s.vol_ratio:.2f}x · ATR {s.atr_pct:.2f}%{v24_part}\n"
+              f"Est. liquidation <code>{_fmt_price(s.approx_liq_price, dec)}</code>")
+    if intel_section:
+        detail += "\n" + intel_section.strip()
+    footer = f"\n📅 {date_str} · {session_str} · Check venue price"
+    # Keep markup balanced. Drop optional context as a unit on oversized inputs.
+    card = head + "\n" + detail + footer
+    return card if len(card.encode("utf-16-le")) <= 7800 else head + footer
 
 
 def load_state(path: Path = STATE_FILE) -> dict[str, Any]:
@@ -1324,6 +1323,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "tp2": round(sig.tp2, 6),
         "funding_rate_8h": round((sig.funding_rate_pct or 0.0) / 100.0, 6),
         "funding_z": round(sig.funding_z, 3),
+        "funding_source": getattr(sig, "funding_source", "none"),
         "risk_pct": sig.risk_pct,
         "limit_entry": True,
         "full_minutes_only": True,
@@ -1524,10 +1524,14 @@ def scan_market_once(
 
     # Incremental 1m fetch window per symbol (last_checked_ts - 120s covers open-bar finalization!)
     since_1m: dict[str, float] = {}
+    monitor_symbols = set()
     for led_key in ("__ledger__", "__shadow_ledger__"):
         for rec in state.get(led_key, []):
             if isinstance(rec, dict) and rec.get("status", "OPEN") == "OPEN":
                 s_u = str(rec.get("sym", "")).upper()
+                # Full-minute shadows have no trend warnings. They only need 1m data.
+                if s_u and (led_key == "__ledger__" or not rec.get("full_minutes_only")):
+                    monitor_symbols.add(s_u)
                 sent_t = float(rec.get("sent_at", wall_start))
                 last_chk = float(rec.get("last_checked_ts", 0.0) or 0.0)
                 st = max(sent_t, last_chk - 120.0) if last_chk > 0 else sent_t
@@ -1543,7 +1547,7 @@ def scan_market_once(
     need_macro_prefetch = send_heartbeat or allow_stale_bar or in_fresh_window
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
-        needed_pairs = _monitor_pairs(since_1m)
+        needed_pairs = _monitor_pairs(monitor_symbols)
     paper_candidates = []
     for book_key in (paper_review.BOOKS if claims is not None else ()):
         try:
@@ -1838,14 +1842,12 @@ def scan_market_once(
             fingerprint = model_fingerprints.get(ml_model.active_model_name, "")
             profiles = ml_model.metadata.get("reference_profiles_by_tf") or {}
             if sig.ml_task == "regression" and fingerprint and math.isfinite(sig.expected_r):
-                feat = _build_ml_features_from_eval(
-                    sig._raw_eval,
-                    utc_hour=sig._utc_hour,
-                    htf_bias_int=sig._htf_bias_int,
-                    btc_bias_int=sig._btc_bias_int,
-                    funding_rate_8h=fr_dec,
-                    funding_z=sig.funding_z,
-                )
+                # Reuse the exact feature vector that produced this score.
+                feat = ml_out.get("_features")
+                if feat is None:
+                    feat = _build_ml_features_from_eval(
+                        sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int,
+                        btc_bias_int=sig._btc_bias_int, funding_rate_8h=fr_dec, funding_z=sig.funding_z)
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
                 if not profiles:
@@ -1875,7 +1877,7 @@ def scan_market_once(
         sig.ai_thesis = _build_ai_thesis(sig, [], [])
         sig.derivatives_block = format_derivatives_block(cd, macro)
         if sig.funding_rate_pct is not None:
-            sig.derivatives_block += f"\n📡 Fund src: <code>{_html_escape(sig.funding_source)}</code> (z <code>{sig.funding_z:+.2f}</code>)"
+            sig.derivatives_block += f"\nFunding settled · {_html_escape(sig.funding_source)} <code>{sig.funding_rate_pct:+.4f}%</code> · z {sig.funding_z:+.2f}"
         sig.validation_label = proof["label"] if proof["is_proven"] else "VALIDATION PHASE"
         sig.proof_closed_n = int(proof["n"])
 
@@ -1951,7 +1953,7 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, f"risk_gate:{risk_reason}"):
                 state_changed = True
             continue
-        sig.risk_pct = round(eff_risk * 100.0, 3 if eff_risk < 0.002 else 2)
+        sig.risk_pct = round(eff_risk * 100.0, 4)
         fee_margin_pct = ROUND_TRIP_FEE_RATE * 100.0 * sig.leverage
         total_risk_with_fee = sig.margin_risk_pct + fee_margin_pct
         sig.suggested_wallet_margin_pct = _margin_budget(sig.risk_pct, total_risk_with_fee)
@@ -1976,7 +1978,7 @@ def scan_market_once(
             else "OFF"
         )
         logger.info(
-            "ALERT [%s %d | %s %s | ML %s | %s | Risk %.2f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
+            "ALERT [%s %d | %s %s | ML %s | %s | Risk %.4f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
             sig.grade, sig.score, sig.model_version or "v?", sig.model_label or "?",
             ml_log_val, sig.model_agreement or "-",
             sig.risk_pct, " | REPLACES" if ov is not None else "",
@@ -2075,18 +2077,26 @@ def scan_market_once(
     if state_changed:
         _flag_ledger_upload_if_needed()
 
-    # Score exact challenger weights separately from the live ensemble.
+    # Compare exact weights on setups scored by both models, including shadow rows.
     # This is observational only. It never authorizes a promotion or an alert.
     comparisons = {"lgbm": model_fingerprints.get("lgbm"),
                    ridge_shadow.NAME: ridge_snapshot[1] if ridge_snapshot else None}
+    slot = ml_model.active_model_name if ml_enabled else ""
     for name, identity in comparisons.items():
         if not (ml_enabled and ml_model.is_regression and identity):
             continue
         try:
-            board = compute_live_shadow_scoreboard(state, exact_model=(name, identity))
-            challenger = board.get(name, {})
+            threshold = (MIN_ENTRY_R if name == ridge_shadow.NAME else
+                         ml_model.model_thresholds.get(name, champ_eval_th))
+            if not finite_real(threshold):
+                continue
+            board = paired_shadow_scoreboard(
+                state, (slot, model_fingerprints.get(slot), champ_eval_th),
+                (name, identity, max(MIN_ENTRY_R, threshold)))
+
+            challenger = board.get("candidate", {})
             logger.info(
-                "Champion review | %s fingerprint=%s filled=%s unfilled=%s live_filled=%s "
+                "Paired forecasts | %s fingerprint=%s filled=%s unfilled=%s paired_incumbent=%s "
                 "win_pct=%s avg_r=%s pf=%s",
                 name, identity[:12], challenger.get("taken_n", 0),
                 challenger.get("unfilled_n", 0), board.get("live", {}).get("taken_n", 0),
@@ -2095,6 +2105,18 @@ def scan_market_once(
             )
         except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError):
             logger.warning("Shadow comparison unavailable due to invalid ledger fields")
+    if claims is not None:
+        try:
+            cohort = [r for r in state.get("__ledger__", []) if r.get("watch_enabled") is True
+                      and r.get("full_minutes_only") is True and not r.get("shadow_reason")
+                      and model_fingerprints.get(slot)
+                      and (r.get("model_fingerprints") or {}).get(slot) == model_fingerprints[slot]]
+            stats = paper_review.summary(cohort, wall_start)
+            if not stats["fills"]:
+                stats.update(return_pct=None, max_dd_pct=None)
+            logger.info("Delivered setups | candle outcomes only | %s", json.dumps(stats, allow_nan=False))
+        except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+            logger.warning("Delivered setup metrics unavailable")
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if ml_enabled and ml_model.is_regression:
         avail_tag = ",".join(ml_model.available_base_models())
@@ -2218,7 +2240,7 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Confluence Signal Scanner v5 (Binance Spot Parity)")
+    parser = argparse.ArgumentParser(description="Confluence Signal Scanner v6")
     parser.add_argument("--symbols", nargs="+", default=SIGNAL_SYMBOLS)
     parser.add_argument("--timeframes", nargs="+", default=ACTIVE_TIMEFRAMES)
     parser.add_argument("--heartbeat", action="store_true", help="Send short status ping if 0 setups found")

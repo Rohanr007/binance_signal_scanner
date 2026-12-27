@@ -26,43 +26,21 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 | --- | --- |
 | Planned risk | 0.50% for 1H or combined signals, 0.25% for 4H |
 | Open risk before the first target | 2.50% total and 1.50% per direction |
-| Daily realized loss | Pause at −3R for the UTC day |
-| Drawdown from peak | Halve risk at 6% |
-| Projected drawdown | Reject above **14.99%**, reserving one stop per open pre-target setup and the candidate |
+| Daily closed signal loss | Pause at −3R for the UTC day |
+| Drawdown from peak | Use half risk at 6% and quarter risk at 8% |
+| Projected drawdown | Block above **12%** after reserving 1.25 stops per open pre-TP1 setup and the new candidate |
 
-The signal ledger models closed results using the recorded risk. It carries equity and its peak through future history trims. It cannot recover previously discarded records. It has no view of actual wallet equity, other positions or manual fills. Gaps, fees, funding, slippage and unrealized losses can take account drawdown beyond this estimate. If the budget is exhausted, review the ledger before resuming. Do not reset the peak to restore alerts.
+The ledger models closed signals and carries equity and its peak across history trims. Never reset the peak to restore alerts. Actual losses can exceed the estimate because the scanner cannot observe wallet equity, other positions, manual fills, exchange outages or gap losses.
 
 ## Evidence for replacing the Champion
 
-The training gate needs at least **120 out-of-sample fills**, **51% net wins** using exact counts, positive expectancy and portfolio return, profit factor above one and maximum modeled drawdown of **12% or less**. The stricter promotion limit leaves room below the alert budget. Walk-forward, drift and relative performance checks also apply. Missing drift data blocks promotion.
+A replacement must earn positive net expectancy and portfolio return with profit factor above one. **51% wins is a target.** Promotion requires a shared time window and opportunity set, the 192-hour embargo, separate risk-aware replays with at least 120 fills apiece, and a material overall improvement. Both ordinary and stressed candidate drawdowns must stay within **12% before rounding**. Stress charges another 0.05R per fill and recalculates decisions. Missing inputs, inadequate walk-forward results, excess drift or fewer than 20 exact paired forward outcomes block replacement.
 
-The forward comparison needs at least 20 resolved fills on each side, with the exact candidate passing the win and profit checks. Unfilled limits do not count as wins. These are selection criteria. No future win rate is guaranteed.
+Read [the matched evaluation](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52139856828) for the incumbent and candidate in `gate_summary.json`. Compare the 5, 10, 15, 20 and 30 pair rankings and unrestricted baseline in `universe_report.json`. Funding accrues only after entry and on the quantity remaining after the first target. These simulations cannot establish realized returns. Check the [independent native study](docs/DEDICATED_MARKETS.md) separately because dates, execution and costs differ.
 
-### Matched archive replay
+### Following a delivered setup
 
-[GitHub Actions evidence](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/51992376475) · 30 symbols · 17,917 candidate records · 25 Oct 2025 to 1 Dec 2026
-
-| Policy | Fills | Net wins | Modeled return | Max drawdown |
-| --- | ---: | ---: | ---: | ---: |
-| Active ensemble, standard risk | 937 | 45.57% | +28.19% | 13.53% |
-| Active ensemble, half risk | 1,352 | 44.67% | +14.75% | 11.92% |
-| LightGBM and Ridge agree, half risk | 761 | 47.04% | +19.10% | 8.20% |
-| Same agreement, first target at 0.90R, half risk | 818 | 57.21% | +13.30% | 9.27% |
-
-The last row traded some return for a higher hit rate. In the later window from May 2026, it earned +1.98% with 56.31% net wins over 483 fills. Both windows have been examined during development. Repeating the replay checks reproducibility and supplies no new forward evidence.
-
-### Does a shorter watchlist help?
-
-[Weekly liquidity replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52026399264) · Each Sunday, rank the original 30 symbols by median hourly USDT turnover over the prior 28 days. Require at least 99% coverage and the last closed hourly candle. The 30-symbol context still supplies market breadth. The filter changes entry eligibility only.
-
-| Eligible pairs | Champion return | Paper fills | Paper win rate | Paper return | Paper max DD | Paper return with extra costs |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Top 5 | −4.85% | 268 | 53.73% | +4.45% | 4.65% | +1.12% |
-| Top 10 | −1.55% | 441 | 55.10% | +6.49% | 6.38% | −1.03% |
-| Top 15 | −9.37% | 560 | 56.79% | +5.34% | 6.94% | −2.33% |
-| All 30 | +28.19% | 818 | 57.21% | +13.30% | 9.27% | +0.79% |
-
-**Interpretation** · All 30 stay eligible for the live scanner. The top five produced lower drawdown in the paper strategy. The extra cost replay deducts another 0.05R per fill and recalculates risk limits. This can change which trades qualify. At that cost the all-pair paper profit factor fell to 0.991 despite a positive sized return. These results are sensitive to costs, the selected universe and the period studied.
+Read **limit, stop, risk and validity** before the targets. Check the actual contract price on your exchange. Estimated liquidation and candle touches can differ from account activity. The scanner retains one-minute checks through expiry. A gap in required candles blocks affected decisions. The logs separate `Delivered setups` for the current model from `Paired forecasts` and the paper study.
 
 **Paper tracking only** · The [exit study](paper_review.py) keeps separate top-five and all-pair ledgers, up to 500 observations each. Both require LightGBM and Ridge to predict at least +0.010R. They use half risk, take 50% at 0.90R and target 2.50R on the remainder. Ranking reuses downloaded candles. Missing minutes or changed model fingerprints pause new observations. Search for `Paper agreement 0.9R` in the scanner logs.
 

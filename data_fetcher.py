@@ -16,6 +16,7 @@ import pandas as pd
 import requests
 
 from config import CACHE_DIR, PUBLIC_FAPI_URL, TIMEFRAME_TO_MS
+from market_access import DENIAL_STATUSES
 
 logger = logging.getLogger("binance_futures_bot.data_fetcher")
 
@@ -127,17 +128,17 @@ def _parse_retry_after(header_val: str | None, default_wait: float, cap: float =
 
 
 def _resolve_endpoints(base_url: str, market: str = "spot") -> list[str]:
+    """Resolve one venue only. A missing futures feed never becomes a spot fill."""
     if market == "spot":
-        return [VISION_KLINES_URL]
-    primary_url = f"{base_url.rstrip('/')}/fapi/v1/klines"
-    if os.getenv("GITHUB_ACTIONS", "").lower() == "true" and "fapi.binance.com" in primary_url:
-        fallback_urls = [VISION_KLINES_URL, primary_url]
+        url = VISION_KLINES_URL
+    elif market == "futures":
+        if os.getenv("GITHUB_ACTIONS", "").lower() == "true":
+            return []
+        url = f"{base_url.rstrip('/')}/fapi/v1/klines"
     else:
-        fallback_urls = [primary_url, VISION_KLINES_URL]
-    deduped = list(dict.fromkeys(fallback_urls))
+        raise ValueError(f"Unsupported market: {market}")
     with _BLOCKED_LOCK:
-        active = [u for u in deduped if u not in _BLOCKED_HOSTS]
-    return active or deduped
+        return [] if url in _BLOCKED_HOSTS else [url]
 
 
 def _get_pooled_session() -> requests.Session:
@@ -176,7 +177,12 @@ def fetch_futures_klines(
     if interval not in TIMEFRAME_TO_MS:
         raise ValueError(f"Unsupported interval: {interval}")
 
-    cache_path = cache_dir / f"{symbol}_{interval}_{days}d.csv"
+    endpoints = _resolve_endpoints(base_url, market=market)
+    if not endpoints:
+        raise RuntimeError(f"{market} REST unavailable. Use native archives for research.")
+    url = endpoints[0]
+    # Legacy cache names are ambiguous because they could contain either venue.
+    cache_path = cache_dir / f"{market}_{symbol}_{interval}_{days}d.csv"
     if use_cache and cache_path.exists():
         age_seconds = time.time() - cache_path.stat().st_mtime
         if age_seconds < 3600:
@@ -191,9 +197,6 @@ def fetch_futures_klines(
     end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     start_ms = end_ms - int(days * 86_400_000)
 
-    endpoints = _resolve_endpoints(base_url, market=market)
-    endpoint_idx = 0
-    url = endpoints[endpoint_idx]
     session = _get_pooled_session()
 
     all_rows: list[list] = []
@@ -209,35 +212,17 @@ def fetch_futures_klines(
             "limit": effective_limit,
         }
         batch: list[list] | None = None
-        switched_endpoint = False
 
         for attempt in range(1, max_retries + 1):
             try:
-                resp = session.get(url, params=params, timeout=timeout)
+                resp = session.get(url, params=params, timeout=timeout, allow_redirects=False)
                 used_w = WEIGHT_TRACKER.record(resp.headers)
-                if resp.status_code in (451, 403, 418):
+                if resp.status_code in DENIAL_STATUSES:
                     with _BLOCKED_LOCK:
-                        first_trip = url not in _BLOCKED_HOSTS
                         _BLOCKED_HOSTS.add(url)
-                    if endpoint_idx + 1 < len(endpoints):
-                        endpoint_idx += 1
-                        new_url = endpoints[endpoint_idx]
-                        if first_trip:
-                            logger.warning(
-                                "HTTP %d from %s (%s %s); tripping host breaker -> %s",
-                                resp.status_code, url, symbol, interval, new_url,
-                            )
-                        url = new_url
-                        switched_endpoint = True
-                        break
-                    raise RuntimeError(
-                        f"HTTP {resp.status_code} geo-block/forbidden from {url} and no fallbacks left"
-                    )
-                if resp.status_code == 429:
-                    wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt))
-                    logger.warning("HTTP 429 rate limit on %s %s; sleeping %.2fs", symbol, interval, wait)
-                    time.sleep(wait)
-                    continue
+                    raise RuntimeError(f"{market} klines denied (HTTP {resp.status_code})")
+                if 300 <= resp.status_code < 400:
+                    raise RuntimeError(f"{market} kline redirect refused")
                 if resp.status_code >= 500:
                     wait = min(20.0, float(2 ** attempt)) * random.uniform(0.5, 1.0)
                     logger.warning(
@@ -263,8 +248,6 @@ def fetch_futures_klines(
                 )
                 time.sleep(wait)
 
-        if switched_endpoint:
-            continue
         if batch is None:
             raise RuntimeError(f"Failed to fetch klines for {symbol} {interval} after {max_retries} retries")
         if not batch:
@@ -307,8 +290,9 @@ async def _fetch_single_kline_async(
     sym = symbol.upper().replace("/", "").replace(":USDT", "")
     tf_ms = TIMEFRAME_TO_MS[interval]
     endpoints = _resolve_endpoints(base_url, market=market)
-    ep_idx = 0
-    url = endpoints[ep_idx]
+    if not endpoints:
+        return (symbol, interval), None
+    url = endpoints[0]
 
     # Single-call snapshot (fastest & exact indicator warmup: 1000 1h = 41.7d, 1000 4h = 166.7d)
     if limit_bars is not None and days is None:
@@ -316,21 +300,15 @@ async def _fetch_single_kline_async(
         params: dict[str, int | str] = {"symbol": sym, "interval": interval, "limit": eff_limit}
         for attempt in range(1, max_retries + 1):
             try:
-                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s),
+                                            allow_redirects=False) as resp:
                     used_w = WEIGHT_TRACKER.record(resp.headers)
-                    if resp.status in (451, 403, 418):
+                    if resp.status in DENIAL_STATUSES:
                         with _BLOCKED_LOCK:
                             _BLOCKED_HOSTS.add(url)
-                        if ep_idx + 1 < len(endpoints):
-                            ep_idx += 1
-                            url = endpoints[ep_idx]
-                            continue
                         return (symbol, interval), None
-                    if resp.status == 429:
-                        wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
-                        logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
-                        await asyncio.sleep(wait)
-                        continue
+                    if 300 <= resp.status < 400:
+                        return (symbol, interval), None
                     if resp.status >= 500:
                         await asyncio.sleep(min(6.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
                         continue
@@ -359,32 +337,18 @@ async def _fetch_single_kline_async(
         eff_limit = 1000 if "data-api.binance.vision" in url else 1500
         params = {"symbol": sym, "interval": interval, "startTime": cursor, "endTime": end_ms, "limit": eff_limit}
         batch = None
-        switched = False
 
         for attempt in range(1, max_retries + 1):
             try:
-                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+                async with sem, session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=timeout_s),
+                                            allow_redirects=False) as resp:
                     used_w = WEIGHT_TRACKER.record(resp.headers)
-                    if resp.status in (451, 403, 418):
+                    if resp.status in DENIAL_STATUSES:
                         with _BLOCKED_LOCK:
-                            first_trip = url not in _BLOCKED_HOSTS
                             _BLOCKED_HOSTS.add(url)
-                        if ep_idx + 1 < len(endpoints):
-                            ep_idx += 1
-                            if first_trip:
-                                logger.warning(
-                                    "HTTP %d from %s (%s %s); tripping host breaker -> %s",
-                                    resp.status, url, sym, interval, endpoints[ep_idx],
-                                )
-                            url = endpoints[ep_idx]
-                            switched = True
-                            break
                         return (symbol, interval), None
-                    if resp.status == 429:
-                        wait = _parse_retry_after(resp.headers.get("Retry-After"), float(2 ** attempt), cap=12.0)
-                        logger.warning("HTTP 429 async %s %s; sleeping %.2fs", sym, interval, wait)
-                        await asyncio.sleep(wait)
-                        continue
+                    if 300 <= resp.status < 400:
+                        return (symbol, interval), None
                     if resp.status >= 500:
                         await asyncio.sleep(min(8.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
                         continue
@@ -402,8 +366,6 @@ async def _fetch_single_kline_async(
                     return (symbol, interval), None
                 await asyncio.sleep(min(4.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
 
-        if switched:
-            continue
         if not batch:
             break
         all_rows.extend(batch)
@@ -526,15 +488,19 @@ def fetch_1m_klines_since(
     cursor = start_ms
     pages = max(1, (max_bars + 999) // 1000)
     for _ in range(pages):
-        if cursor > now_ms:
+        if cursor > now_ms or not _resolve_endpoints(VISION_KLINES_URL, "spot"):
             break
         try:
             resp = session.get(
                 VISION_KLINES_URL,
                 params={"symbol": sym, "interval": "1m", "startTime": cursor, "limit": 1000},
                 timeout=timeout,
+                allow_redirects=False,
             )
             WEIGHT_TRACKER.record(resp.headers)
+            if resp.status_code in DENIAL_STATUSES:
+                with _BLOCKED_LOCK:
+                    _BLOCKED_HOSTS.add(VISION_KLINES_URL)
             if resp.status_code != 200:
                 logger.warning("Spot 1m fetch HTTP %d for %s", resp.status_code, sym)
                 break
