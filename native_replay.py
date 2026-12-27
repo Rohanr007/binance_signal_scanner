@@ -231,7 +231,31 @@ def portfolio(choices, size, market, stress=False):
                 dd_exceeded=bool(worst > MAX_DD))
 
 
-def replay(lake, symbols, market):
+def matched_results(books, sizes=SIZES):
+    """Use only the common, fully mature calendar. Never optimize on these rows."""
+    if set(books) != {"spot", "futures"}:
+        raise ValueError("Both independent markets are required")
+    end = min(cutoff for cutoff, _ in books.values())
+    if end <= FREEZE:
+        raise ValueError("No shared evaluation window")
+    out = {"start": at(FREEZE), "decision_end_exclusive": at(end),
+           "promotion_allowed": False, "markets": {}}
+    for market, (_, choices) in books.items():
+        base = [r for r in choices if FREEZE <= r.decision < end]
+        # Reserve the incremental round trip in R using only the last closed
+        # 1H ATR and price. No realized exit or next open enters this filter.
+        buffered = [r for r in base if np.isfinite(r.atr_pct) and r.atr_pct > 0 and
+                    r.edge >= MIN_ENTRY_R + 2 * STRESS / (RISK_ATR * r.atr_pct)]
+        out["markets"][market] = {
+            policy: {n: {mode: portfolio(rows, n, market, mode == "stress")
+                         for mode in ("base", "stress")} for n in sizes}
+            for policy, rows in (("standard", base), ("buffered", buffered))}
+        print("MATCHED", market, out["start"], out["decision_end_exclusive"],
+              len(base), len(buffered), flush=True)
+    return out
+
+
+def replay(lake, symbols, market, *, books=None, matched_only=False):
     volumes, coverage, groups, ends = {}, {}, {}, []
     for symbol in symbols:
         h = clean_grid(lake.load_klines(symbol, "1h"), "1h")
@@ -262,7 +286,7 @@ def replay(lake, symbols, market):
     end = max(ends) // HOUR * HOUR - MAX_HOLD
     start = min(int(g.decision.min()) for g in groups["1h",1] if len(g)) + 365 * DAY
     boundaries = [FREEZE]
-    while boundaries[0] > start:
+    while not matched_only and boundaries[0] > start:
         boundaries.insert(0, (pd.Timestamp(boundaries[0], unit="ns", tz="UTC")
                               - pd.DateOffset(months=3)).value)
     boundaries.append(end)
@@ -283,6 +307,15 @@ def replay(lake, symbols, market):
     rows = rows.sort_values(["decision","edge","symbol"], ascending=[True,False,True])
     out = dict(start=at(boundaries[0]), freeze=at(FREEZE), decision_end_exclusive=at(end),
                coverage=coverage, fits=fits, promotion_allowed=False)
+    if books is not None:
+        if len(ends) != len(symbols):
+            raise ValueError(f"Incomplete {market} universe for paired comparison")
+        # The earliest usable end across all symbols and both books controls
+        # this comparison. Market-specific studies still show the longer tail.
+        books[market] = (min(ends) // HOUR * HOUR - MAX_HOLD,
+                         list(rows.loc[rows.decision >= FREEZE].itertuples(index=False)))
+    if matched_only:
+        return out
     for phase, mask in (("rolling", rows.decision < FREEZE-MAX_HOLD),
                         ("held", rows.decision >= FREEZE)):
         choices = list(rows.loc[mask].itertuples(index=False))
@@ -303,7 +336,12 @@ def main():
     parser.add_argument("--market", choices=("spot", "futures", "both"), default="both")
     parser.add_argument("--lake-dir", type=Path, default=Path("data_lake"))
     parser.add_argument("--output", type=Path, default=Path("native_replay.json"))
+    parser.add_argument("--matched-only", action="store_true",
+                        help="Fit only the final frozen models, keeping all pre-freeze history")
     args = parser.parse_args()
+    if args.matched_only and args.market != "both":
+        parser.error("--matched-only needs both markets")
+    books = {} if args.market == "both" else None
     print("SOURCE", json.dumps(SOURCE), flush=True)
     result = dict(source=SOURCE, promotion_allowed=False, fee_slippage_per_leg=COSTS,
                   extra_stress_per_leg=STRESS, sizes=SIZES, risk_fraction=.0025,
@@ -313,7 +351,10 @@ def main():
                   markets={})
     for market in (("spot","futures") if args.market == "both" else (args.market,)):
         lake = BinanceVisionDataLake(lake_dir=args.lake_dir, market=market, use_rest_tail=False)
-        result["markets"][market] = replay(lake, SIGNAL_SYMBOLS, market)
+        result["markets"][market] = replay(
+            lake, SIGNAL_SYMBOLS, market, books=books, matched_only=args.matched_only)
+    if books is not None:
+        result["matched"] = matched_results(books)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
 
 
