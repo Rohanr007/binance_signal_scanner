@@ -32,6 +32,7 @@ import pandas as pd
 from config import BASE_DIR, PUBLIC_FAPI_URL, SIGNAL_SYMBOLS, TIMEFRAME_TO_MS
 from data_fetcher import WEIGHT_TRACKER
 from logger_setup import setup_logger
+from market_access import DENIAL_STATUSES
 
 logger = logging.getLogger("binance_futures_bot.data_lake")
 
@@ -497,7 +498,9 @@ class BinanceVisionDataLake:
     ) -> pd.DataFrame:
         with _BLOCKED_LOCK:
             blocked = self.rest_base_url in _BLOCKED_REST_HOSTS
-        if blocked or not self.use_rest_tail:
+        if blocked or not self.use_rest_tail or (
+            self.market == "futures" and os.getenv("GITHUB_ACTIONS", "").lower() == "true"
+        ):
             return pd.DataFrame(columns=list(KLINE_COLUMNS))
         tf_ms = TIMEFRAME_TO_MS[timeframe]
         cursor = start_ms
@@ -510,9 +513,9 @@ class BinanceVisionDataLake:
                 break
             url = f"{self.rest_base_url}{path_ep}?symbol={symbol}&interval={timeframe}&startTime={cursor}&limit={page_limit}"
             try:
-                async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as resp:
                     WEIGHT_TRACKER.record(resp.headers)
-                    if resp.status in (418, 451):
+                    if resp.status in DENIAL_STATUSES:
                         with _BLOCKED_LOCK:
                             _BLOCKED_REST_HOSTS.add(self.rest_base_url)
                         break
@@ -562,9 +565,9 @@ class BinanceVisionDataLake:
             return pd.DataFrame(columns=list(FUNDING_COLUMNS))
         url = f"{PUBLIC_FAPI_URL}/fapi/v1/fundingRate?symbol={symbol}&startTime={start_ms}&limit=1000"
         try:
-            async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+            async with sem, session.get(url, timeout=aiohttp.ClientTimeout(total=8), allow_redirects=False) as resp:
                 WEIGHT_TRACKER.record(resp.headers)
-                if resp.status in (418, 451):
+                if resp.status in DENIAL_STATUSES:
                     with _BLOCKED_LOCK:
                         _BLOCKED_REST_HOSTS.add(PUBLIC_FAPI_URL)
                     return pd.DataFrame(columns=list(FUNDING_COLUMNS))

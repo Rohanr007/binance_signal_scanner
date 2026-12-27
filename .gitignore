@@ -41,3 +41,6 @@ htmlcov/
 /challenger_metrics.json
 /market_shadow_summary.json
 /universe_report.json
+/native_replay.json
+/market_research.json
+/gate_summary.json
