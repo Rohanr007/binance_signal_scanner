@@ -55,14 +55,17 @@ def test_monitor_fetch_budget_and_sizing():
     assert bot._margin_budget(.5, .1) == 35
 
 
-def test_exact_win_floor_and_profit_controls():
+def test_soft_win_target_and_strict_profit_controls():
     stats = dict(filled_trades=200, filled_wins=102, avg_r_per_filled=.05, profit_factor=1.1,
                  portfolio_return_pct=12, portfolio_dd_unrounded_pct=12)
     assert not _profit_target_failures(stats, 120)
-    for changes in (dict(filled_wins=101), dict(filled_wins=True), dict(filled_trades=110),
+    assert not _profit_target_failures(dict(stats, filled_wins=101), 120)
+    assert not _profit_target_failures(
+        dict(stats, filled_trades=100000, filled_wins=50999, filled_win_rate_pct=51.0), 120)
+    for changes in (dict(filled_wins=None), dict(filled_wins=True), dict(filled_trades=110),
                     dict(portfolio_dd_unrounded_pct=12.0001), dict(avg_r_per_filled=math.nan),
                     dict(portfolio_return_pct=-1), dict(profit_factor=1),
-                    dict(filled_trades=100000, filled_wins=50999, filled_win_rate_pct=51.0)):
+                    dict(filled_wins=201)):
         assert _profit_target_failures({**stats, **changes}, 120)
     assert not _profit_target_failures(dict(taken_n=20, filled_wins=11, avg_r=.01, profit_factor=1.1),
                                        20, shadow=True)

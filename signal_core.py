@@ -50,6 +50,7 @@ DEFAULT_LIMIT_FILL_WINDOW_S: int = 3600       # 1h fill window; cancel if unfill
 MIN_STOP_PCT: float = 0.005
 MAX_STOP_PCT: float = 0.04
 DEFAULT_MAX_HOLD_BARS: int = 48
+MAX_ALERTS_PER_SCAN: int = 5
 
 # Canonical entry / filter constants shared by training, portfolio backtest, and live scanner
 MIN_PULLBACK_SCORE: int = 65
@@ -357,7 +358,7 @@ def simulate_trade_path(
     Returns: `(filled, net_r, exit_idx, status, hit_tp1)`
     """
     n = len(closes)
-    if start_idx >= n or entry <= 0 or stop_dist <= 0:
+    if start_idx < 0 or start_idx >= n or max_hold_bars < 1 or entry <= 0 or stop_dist <= 0:
         return False, 0.0, min(start_idx, n - 1), "INVALID", False
 
     # Honest limit fill check: require price to trade through limit order level
@@ -380,7 +381,8 @@ def simulate_trade_path(
 
     cur_sl = sl
     hit_tp1 = False
-    end_idx = min(start_idx + max_hold_bars, n - 1)
+    # The entry candle is bar one of the holding period.
+    end_idx = min(start_idx + max_hold_bars - 1, n - 1)
     exit_idx = end_idx
     status = "EXPIRED"
     gross_plus_fees_r: float | None = None

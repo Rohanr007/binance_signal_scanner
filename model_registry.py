@@ -265,7 +265,7 @@ def compute_oos_metrics(
 class GateConfig:
     min_gain_pct: float = 5.0
     max_dd_degrade_pct: float = 1.0
-    hard_max_dd_pct: float = 25.0
+    hard_max_dd_pct: float = 12.0
     min_oos_trades: int = 120
     max_pred_psi: float = 0.20
     max_mean_feature_psi: float = 0.25
@@ -496,14 +496,58 @@ def compute_live_timeframe_breakdown(state: dict[str, Any] | None) -> dict[str, 
     return out
 
 
+def paired_shadow_scoreboard(state, incumbent, challenger):
+    """Score both frozen models on the same recorded forward opportunities.
+
+    Each identity is (model slot, fingerprint, effective threshold). Do not compare
+    all scored shadow setups against the smaller set of actual Telegram deliveries.
+    """
+    if not isinstance(state, dict) or not incumbent or not challenger:
+        return {}
+    if (not incumbent[1] or not challenger[1] or incumbent[1] == challenger[1]
+            or not all(finite_real(spec[2]) for spec in (incumbent, challenger))):
+        return {}
+    rows = []
+    for ledger in ("__ledger__", "__shadow_ledger__"):
+        records = state.get(ledger, [])
+        if not isinstance(records, list):
+            return {}
+        for r in records:
+            if not isinstance(r, dict) or r.get("rule_vetoed") or r.get("full_minutes_only") is not True:
+                continue
+            if not all(r.get(k) for k in ("sym", "bar_ts", "tf", "dir")):
+                continue
+            if not finite_real(r.get("r")) or not finite_real(r.get("resolved_at")):
+                continue
+            if r.get("filled") is not (r.get("status") != "UNFILLED"):
+                continue
+            fp, scores, gates = (r.get(k) for k in ("model_fingerprints", "model_preds", "model_gates"))
+            if not all(isinstance(m, dict) for m in (fp, scores, gates)):
+                continue
+            pair = {}
+            for label, (slot, expected, threshold) in (("baseline", incumbent), ("candidate", challenger)):
+                score = scores.get(slot)
+                if fp.get(slot) != expected or not finite_real(score):
+                    break
+                if gates.get(slot) is not bool(allowed_entry(score) and score >= threshold):
+                    break
+                pair[label] = score
+            else:
+                rows.append({**r, "model_preds": pair,
+                             "model_gates": {"baseline": gates[incumbent[0]], "candidate": gates[challenger[0]]}})
+    rows.sort(key=lambda r: r["resolved_at"])
+    board = compute_live_shadow_scoreboard({"__shadow_ledger__": rows})
+    return {"live": board.get("baseline", {}), "candidate": board.get("candidate", {})}
+
+
 def _profit_target_failures(metrics, minimum, *, shadow=False):
-    """Require integer counts. Rounded percentages cannot authorize promotion."""
+    """A 51% net win rate is a reporting target. Negative expectancy disqualifies."""
     count = metrics.get("taken_n" if shadow else "filled_trades")
     wins = metrics.get("filled_wins")
     failures = []
     if (type(count) is not int or type(wins) is not int or not 0 <= wins <= count
-            or count < minimum or 100 * wins < 51 * count):
-        failures.append(f"Need at least {minimum} fills and 51% net wins")
+            or count < minimum):
+        failures.append(f"Need at least {minimum} fills and valid win counts")
     pf = metrics.get("profit_factor")
     avg = metrics.get("avg_r" if shadow else "avg_r_per_filled")
     if not (finite_real(pf) and pf > 1 and finite_real(avg) and avg > 0):
@@ -516,11 +560,66 @@ def _profit_target_failures(metrics, minimum, *, shadow=False):
     return failures
 
 
+def _paired_comparison(cp, ch, cfg, deltas):
+    """Compare material gains on a shared replay, including the adverse-cost scenario."""
+    window = ch.get("comparison_window")
+    if (not cp or not isinstance(window, list) or len(window) != 3
+            or not all(type(v) is int for v in window) or window[1] <= window[0]
+            or cp.get("comparison_window") != window):
+        return ["Missing matched Champion holdout"]
+    minimum = max(120, cfg.min_oos_trades)
+    fields = ("portfolio_return_pct", "portfolio_dd_unrounded_pct", "profit_factor",
+              "avg_r_per_filled", "sharpe", "stress_return_pct", "stress_dd_pct",
+              "stress_profit_factor", "stress_avg_r")
+    for label, m in (("Champion", cp), ("Challenger", ch)):
+        n, wins = m.get("filled_trades"), m.get("filled_wins")
+        trades, stress_n = m.get("trades"), m.get("stress_fills")
+        if (type(n) is not int or type(trades) is not int or not minimum <= n <= trades <= window[2]
+                or type(stress_n) is not int or not minimum <= stress_n <= window[2]
+                or type(wins) is not int or not 0 <= wins <= n
+                or not all(finite_real(m.get(k)) for k in fields)
+                or m["portfolio_dd_unrounded_pct"] < 0 or m["stress_dd_pct"] < 0):
+            return [f"{label} needs {minimum} fills and complete paired metrics"]
+    failures = []
+    if (ch["stress_return_pct"] <= 0 or ch["stress_avg_r"] <= 0 or ch["stress_profit_factor"] <= 1
+            or ch["stress_dd_pct"] > min(12.0, cfg.hard_max_dd_pct)):
+        failures.append("Extra 0.05R per fill failed profit or drawdown requirements")
+    gain = cfg.min_gain_pct / 100
+    # Floors prevent tiny numerical changes around zero from counting as wins.
+    floors = {"portfolio_return_pct": .5, "stress_return_pct": .5,
+              "portfolio_dd_unrounded_pct": .25, "profit_factor": .02,
+              "avg_r_per_filled": .005, "sharpe": .05}
+    votes = {}
+    for field, floor in floors.items():
+        delta = ch[field] - cp[field]
+        deltas[field + "_delta"] = round(delta, 6)
+        if field == "portfolio_dd_unrounded_pct":
+            delta = -delta
+        votes[field] = int(np.sign(delta)) if abs(delta) >= max(floor, abs(cp[field]) * gain) else 0
+    wr_ch = 100 * ch["filled_wins"] / ch["filled_trades"]
+    wr_cp = 100 * cp["filled_wins"] / cp["filled_trades"]
+    deltas["filled_win_rate_delta_pp"] = round(wr_ch - wr_cp, 4)
+    deltas["win_target_gap_pp"] = round(wr_ch - 51, 4)
+    improvements = sum(v > 0 for v in votes.values())
+    regressions = sum(v < 0 for v in votes.values())
+    deltas.update(material_improvements=improvements, material_regressions=regressions)
+    # A better hit rate can settle a tie, never override missing profit or risk evidence.
+    economic_gain = any(votes[k] > 0 for k in ("portfolio_return_pct", "stress_return_pct", "portfolio_dd_unrounded_pct"))
+    if (not economic_gain or improvements < 2 or improvements < regressions
+            or (improvements == regressions and wr_ch - wr_cp < 1)):
+        failures.append("Need broad improvement including portfolio return, stressed return or drawdown")
+    if votes["portfolio_return_pct"] < 0 and votes["stress_return_pct"] < 0:
+        failures.append("Both base and adverse-cost portfolio returns deteriorated materially")
+    if ch["portfolio_dd_unrounded_pct"] > cp["portfolio_dd_unrounded_pct"] + cfg.max_dd_degrade_pct:
+        failures.append("Max DD deterioration exceeds the allowed margin")
+    return failures
+
+
 def evaluate_promotion_gate(
     champion_metrics: dict[str, Any] | None,
     challenger_metrics: dict[str, Any],
     psi_stats: dict[str, float] | None = None,
-    wf_positive_frac: float = 1.0,
+    wf_positive_frac: float | None = None,
     config: GateConfig | None = None,
     *,
     shadow_scoreboard: dict[str, dict[str, Any]] | None = None,
@@ -533,15 +632,17 @@ def evaluate_promotion_gate(
     deltas: dict[str, float] = {}
     shadow_status = "no_data"
 
-    ch_trades = int(challenger_metrics.get("trades", 0))
-    ch_sharpe = float(challenger_metrics.get("sharpe", 0.0))
-    ch_pf = float(challenger_metrics.get("profit_factor", 0.0))
-    ch_dd = float(challenger_metrics.get("portfolio_max_dd_pct", challenger_metrics.get("max_dd_pct", 0.0)))
+    ch_trades = challenger_metrics.get("trades", 0)
+    ch_sharpe = challenger_metrics.get("sharpe")
+    ch_pf = challenger_metrics.get("profit_factor")
+    ch_dd = challenger_metrics.get("portfolio_dd_unrounded_pct", challenger_metrics.get(
+        "portfolio_max_dd_pct", challenger_metrics.get("max_dd_pct")))
+    if (type(ch_trades) is not int or not all(finite_real(val) for val in (ch_sharpe, ch_pf, ch_dd))
+            or ch_dd < 0):
+        reasons.append("Invalid or incomplete challenger metrics")
+        ch_trades, ch_sharpe, ch_pf, ch_dd = 0, 0., 0., 0.
     def drift_value(key: str) -> float:
-        try:
-            return float(psi[key])
-        except (KeyError, TypeError, ValueError):
-            return float("nan")
+        return float(psi[key]) if finite_real(psi.get(key)) else float("nan")
     pred_psi = drift_value("pred_psi")
     feat_psi = drift_value("mean_feature_psi")
     max_feat_psi = drift_value("max_feature_psi")
@@ -554,8 +655,9 @@ def evaluate_promotion_gate(
         reasons.append(f"OOS trades {ch_trades} < minimum {cfg.min_oos_trades}")
 
     # 2. Hard drawdown cap
-    if ch_dd > cfg.hard_max_dd_pct:
-        reasons.append(f"OOS Max DD {ch_dd:.2f}% > hard cap {cfg.hard_max_dd_pct:.2f}%")
+    limit = min(12.0, cfg.hard_max_dd_pct)
+    if ch_dd > limit:
+        reasons.append(f"OOS Max DD {ch_dd:.4f}% > hard cap {limit:.2f}%")
 
     # 3. PSI drift guard (unavailable is not evidence of stability)
     if psi.get("valid") is not True or not all(np.isfinite(v) and v >= 0 for v in (pred_psi, feat_psi, max_feat_psi)):
@@ -568,13 +670,19 @@ def evaluate_promotion_gate(
         reasons.append(f"Mean feature PSI {feat_psi:.3f} > max {cfg.max_mean_feature_psi:.2f}")
 
     # 4. Walk-forward stability across CV folds
-    if wf_positive_frac < cfg.min_wf_positive_frac:
+    if wf_positive_frac is None and not cfg.require_profit_targets:
+        wf_positive_frac = 1.0  # legacy diagnostics without a production promotion request
+    if not finite_real(wf_positive_frac) or not 0 <= wf_positive_frac <= 1:
+        reasons.append("Invalid walk-forward evidence")
+    elif wf_positive_frac < cfg.min_wf_positive_frac:
         reasons.append(
             f"Walk-forward stability {wf_positive_frac * 100:.0f}% < min {cfg.min_wf_positive_frac * 100:.0f}%"
         )
 
-    # 5. Relative Champion comparison (skipped only when bootstrapping with zero prior Champion)
-    if champion_metrics is not None and int(champion_metrics.get("trades", 0)) > 0:
+    # 5. Production requires a verified Champion on the same holdout.
+    if cfg.require_profit_targets:
+        reasons.extend(_paired_comparison(champion_metrics, challenger_metrics, cfg, deltas))
+    elif champion_metrics is not None and int(champion_metrics.get("trades", 0)) > 0:
         cp_sharpe = float(champion_metrics.get("sharpe", 0.0))
         cp_pf = float(champion_metrics.get("profit_factor", 0.0))
         cp_dd = float(champion_metrics.get("portfolio_max_dd_pct", champion_metrics.get("max_dd_pct", 0.0)))
@@ -610,9 +718,18 @@ def evaluate_promotion_gate(
     if shadow_scoreboard and candidate_model:
         live_s = shadow_scoreboard.get("live") or {}
         cand_s = shadow_scoreboard.get(candidate_model) or {}
-        live_n = int(live_s.get("taken_n", 0))
-        cand_n = int(cand_s.get("taken_n", 0))
-        if live_n >= cfg.min_shadow_trades and cand_n >= cfg.min_shadow_trades:
+        live_n = live_s.get("taken_n", 0)
+        cand_n = cand_s.get("taken_n", 0)
+        minimum = max(20, cfg.min_shadow_trades) if cfg.require_profit_targets else cfg.min_shadow_trades
+        if type(live_n) is not int or type(cand_n) is not int:
+            shadow_status = "failed (invalid counts)"
+            reasons.append("Invalid forward evidence counts")
+        elif min(live_n, cand_n) < minimum:
+            shadow_status = f"insufficient ({min(live_n, cand_n)}/{minimum})"
+        elif not all(finite_real(m.get(k)) for m in (live_s, cand_s) for k in ("avg_r", "profit_factor")):
+            shadow_status = "failed (invalid metrics)"
+            reasons.append("Missing or invalid forward performance metrics")
+        else:
             live_avg = float(live_s.get("avg_r", 0.0))
             cand_avg = float(cand_s.get("avg_r", 0.0))
             live_pf = float(live_s.get("profit_factor", 0.0))
@@ -620,7 +737,7 @@ def evaluate_promotion_gate(
             deltas["shadow_avg_r_delta"] = round(cand_avg - live_avg, 4)
             forward_failures = []
             if cfg.require_profit_targets:
-                forward_failures = _profit_target_failures(cand_s, cfg.min_shadow_trades, shadow=True)
+                forward_failures = _profit_target_failures(cand_s, minimum, shadow=True)
                 reasons.extend("Forward: " + reason for reason in forward_failures)
             if cand_avg < live_avg and cand_pf < live_pf:
                 shadow_status = f"failed ({cand_n} vs {live_n})"
@@ -631,9 +748,6 @@ def evaluate_promotion_gate(
             else:
                 result = "failed" if forward_failures else "passed"
                 shadow_status = f"{result} ({cand_n} vs {live_n})"
-        else:
-            shadow_status = f"insufficient ({min(live_n, cand_n)}/{cfg.min_shadow_trades})"
-
     if (cfg.require_exact_shadow or cfg.require_profit_targets) and shadow_status.startswith(("no_data", "insufficient")):
         reasons.append("Insufficient resolved shadow outcomes for exact frozen candidate")
 
