@@ -86,7 +86,6 @@ from signal_core import (
     DEFAULT_TP3_R,
     ENTRY_MAKER_COST,
     ENTRY_TAKER_COST,
-    EXPIRY_TAKER_COST,
     MIN_BREAKOUT_SCORE,
     MIN_PULLBACK_SCORE,
     MIN_SR_ROOM_R_PULLBACK,
@@ -97,11 +96,9 @@ from signal_core import (
     atomic_write_json,
     check_portfolio_risk_gate,
     compute_indicator_frame,
-    compute_market_exit_r,
     evaluate_bar_signal,
     evaluate_live_proof,
     extract_closed_r_from_ledger,
-    estimated_ledger_funding,
     replay_deadline,
     replay_open_signal_bars,
     resample_closed_1d_from_4h,
@@ -183,9 +180,6 @@ TARGET_WALLET_RISK_PCT: float = 0.5
 MAX_SHADOW_OPEN: int = 40
 MAX_SHADOW_RESOLVED: int = 200
 DEFAULT_MIN_ML_PROB: float = 0.50
-NEW_SETUP_MIN_ATR_MOVE: float = 1.50
-NEW_SETUP_MIN_PCT_MOVE: float = 1.50
-NEW_SETUP_SCORE_JUMP: int = 10
 DATA_SOURCE_LABEL: str = "Binance Spot (perp ref)"
 
 
@@ -262,7 +256,6 @@ class TradeSignal:
     _utc_hour: int = 0
     _htf_bias_int: int = 0
     _btc_bias_int: int = 0
-    _override_info: tuple[str, dict[str, Any]] | None = None
     _merged_4h_bar_ts: str | None = None
     _ridge_observation: tuple[str, float, bool] | None = None
 
@@ -306,7 +299,7 @@ def _active_session_label(now_utc: datetime | None = None) -> str:
 
 def _format_ist(bar_ts: str, timeframe: str | None = None) -> str:
     del bar_ts, timeframe
-    return datetime.now(IST).strftime("%d %b").lstrip("0")
+    return datetime.now(IST).strftime("%d %b · %H:%M").lstrip("0")
 
 
 def _bias_label(val: int) -> str:
@@ -549,8 +542,8 @@ def evaluate_symbol_timeframe(
     c = raw["close"]
     chase_pct = abs(live_price - c) / c * 100.0
     max_chase_pct = max(0.4, min(1.5, raw["atr_pct"] * 0.75))
-    if chase_pct > max_chase_pct:
-        logger.info("Skipped %s %s %s: chased %.2f%% > %.2f%% ATR cap", symbol, timeframe, raw["direction"], chase_pct, max_chase_pct)
+    if not math.isfinite(live_price) or live_price <= 0 or chase_pct > max_chase_pct:
+        logger.debug("Candidate exceeded the chase cap")
         return None
 
     score = int(raw["score"])
@@ -582,7 +575,7 @@ def evaluate_symbol_timeframe(
             leverage = lower_lev
             margin_risk_pct = stop_pct * leverage
     if margin_risk_pct > MAX_MARGIN_RISK_PCT:
-        logger.info("Skipped %s %s %s: margin risk %.1f%% > %.1f%% (at %dx)", symbol, timeframe, raw["direction"], margin_risk_pct, MAX_MARGIN_RISK_PCT, leverage)
+        logger.debug("Candidate exceeded the margin cap")
         return None
 
     tp_fee_margin_pct = (ENTRY_MAKER_COST + TP_MAKER_COST) * 100.0 * leverage
@@ -797,7 +790,7 @@ def build_signal_reply_markup(symbol: str) -> dict[str, Any]:
     return {
         "inline_keyboard": [
             [
-                {"text": "📈 Binance Futures", "url": f"https://www.binance.com/en/futures/{sym}"},
+                {"text": "📈 Open Binance", "url": f"https://www.binance.com/en/futures/{sym}"},
                 {"text": "📊 TradingView", "url": f"https://www.tradingview.com/chart/?symbol=BINANCE:{sym}.P"},
             ]
         ]
@@ -848,7 +841,7 @@ def format_signal_card(s: TradeSignal) -> str:
         return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     head = (f"{emoji} <b>{s.direction} · {_html_escape(s.symbol)} · {tf_badge}</b>\n"
             f"{_html_escape(s.setup_type)}{regime_part} · {_html_escape(s.grade)} {s.score} · {s.leverage}x isolated\n\n"
-            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  (-{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  ({DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
             f"Band  <code>{_fmt_price(s.entry_low, dec)} – {_fmt_price(s.entry_high, dec)}</code>\n"
             f"🛑 <b>STOP</b>  <code>{_fmt_price(s.stop_loss, dec)}</code>  (−{s.stop_pct:.2f}%)\n"
             f"Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk)\n"
@@ -993,29 +986,70 @@ def _send_data_degraded_alert(
         state["__last_data_alert_at__"] = now_ts
 
 
-def _get_live_position_map(state: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], int, int]:
-    ledger = state.get("__ledger__")
-    if not isinstance(ledger, list):
-        return {}, 0, 0
-    active_map: dict[str, dict[str, Any]] = {}
-    active_risk = 0
-    total_open = 0
-    for rec in ledger:
-        if not isinstance(rec, dict):
+def _open_exposure(state):
+    """Keep each reservation until the last exit, as in the portfolio replay.
+
+    The set locks symbols across horizons. Parallel lists preserve every
+    risk reservation even if old ledger rows share the same symbol.
+    """
+    symbols, directions, risks = set(), [], []
+    for rec in state.get("__ledger__") or []:
+        if not isinstance(rec, dict) or rec.get("status", "OPEN") != "OPEN":
             continue
-        if rec.get("status", "OPEN") == "OPEN":
-            total_open += 1
-            if not rec.get("hit_tp1", False):
-                sym = str(rec.get("sym", "")).upper()
-                if sym:
-                    active_map[sym] = rec
-                active_risk += 1
-    return active_map, active_risk, total_open
+        symbol = str(rec.get("sym") or "").strip().upper()
+        direction = str(rec.get("dir") or "").upper()
+        symbols.add(symbol)
+        directions.append(direction)
+        pct = rec.get("risk_pct", PORTFOLIO_RISK_CFG.risk_per_trade_pct * 100)
+        valid = symbol and direction in {"LONG", "SHORT"} and finite_real(pct) and 0 < pct <= 100
+        # Nonfinite reservations block entry in check_portfolio_risk_gate.
+        risks.append(float(pct) / 100 if valid else math.nan)
+    return symbols, directions, risks
 
 
 def _get_live_positions(state: dict[str, Any]) -> tuple[set[str], int, int]:
-    active_map, active_risk, total_open = _get_live_position_map(state)
-    return set(active_map.keys()), active_risk, total_open
+    locked, directions, risks = _open_exposure(state)
+    return locked, len(risks), len(directions)
+
+
+def _fresh_context(df, tf, now):
+    """The latest expected closed bar must exist even if a forming bar arrived."""
+    if df is None or len(df) < 56:
+        return False
+    try:
+        step = TIMEFRAME_TO_MS[tf] // 1000
+        closed = _resolve_closed_frame(df, tf, now_ts=now)
+        last = pd.Timestamp(closed["timestamp"].iloc[-1]).timestamp()
+        return last == int(now // step) * step - step
+    except (ValueError, TypeError, OverflowError, KeyError, IndexError):
+        return False
+
+
+def _untouched_limit(sig, frame, now):
+    """Fail closed on stale data and missed pullbacks before a new delivery."""
+    tf = "1h" if sig.timeframe.lower() == "1h+4h" else sig.timeframe.lower()
+    if not finite_real(sig.entry) or sig.entry <= 0 or sig.direction not in ("LONG", "SHORT"):
+        return False
+    try:
+        step = TIMEFRAME_TO_MS[tf] // 1000
+        current = frame.iloc[-1]
+        stamp = pd.Timestamp(current["timestamp"]).timestamp()
+        decision = pd.Timestamp(sig.bar_ts).timestamp() + step
+        if stamp != decision or stamp != int(now // step) * step:
+            return False
+        low, high, price = (current[k] for k in ("low", "high", "close"))
+        if not all(finite_real(x) for x in (low, high, price)) or not 0 < low <= price <= high:
+            return False
+        return bool(low > sig.entry if sig.direction == "LONG" else high < sig.entry)
+    except (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError):
+        return False
+
+
+def _local_preview(card, send_telegram):
+    """Never copy delivered plans or automated previews into workflow logs."""
+    if (not send_telegram and os.getenv("GITHUB_ACTIONS") != "true"
+            and os.getenv("SIGNAL_PRODUCTION") != "1"):
+        print("\n" + card + "\n")
 
 
 def _margin_budget(risk_pct, stop_and_fee_pct):
@@ -1065,95 +1099,6 @@ def _daily_and_dd_stats(state: dict[str, Any], now_ts: float) -> tuple[float, fl
         return math.nan, math.nan
 
 
-def _active_override_reason(
-    prev_rec: dict[str, Any],
-    sig: TradeSignal,
-    state: dict[str, Any],
-    *,
-    min_ml_prob: float = DEFAULT_MIN_ML_PROB,
-) -> str | None:
-    del state
-    prev_dir = str(prev_rec.get("dir", "")).upper()
-    if prev_dir and prev_dir != sig.direction:
-        return f"Flips {prev_dir}→{sig.direction}"
-    prev_bar = str(prev_rec.get("bar_ts", ""))
-    if prev_bar and prev_bar == sig.bar_ts:
-        return None
-    prev_entry = float(prev_rec.get("entry", 0.0) or 0.0)
-    prev_score = int(prev_rec.get("score", 0) or 0)
-    prev_setup = str(prev_rec.get("setup", "") or "")
-    prev_atr = float(prev_rec.get("atr", 0.0) or 0.0)
-    if prev_entry > 0 and sig.entry > 0:
-        move_abs = abs(sig.entry - prev_entry)
-        move_pct = (move_abs / prev_entry) * 100.0
-        cur_atr = sig.entry * (sig.atr_pct / 100.0)
-        ref_atr = max(prev_atr, cur_atr)
-        min_move = max(ref_atr * NEW_SETUP_MIN_ATR_MOVE, prev_entry * (NEW_SETUP_MIN_PCT_MOVE / 100.0))
-        if move_abs >= min_move:
-            high_conv = (
-                sig.score >= GRADE_A_SCORE
-                or sig.score >= prev_score + NEW_SETUP_SCORE_JUMP
-                or (prev_setup and sig.setup_type != prev_setup and (not sig.ml_active or sig.ml_prob >= min_ml_prob))
-            )
-            if high_conv:
-                return f"New independent setup ({move_pct:.1f}% move, {sig.setup_type} {sig.grade})"
-    return None
-
-
-def _invalidate_open_positions(
-    state: dict[str, Any],
-    symbol: str,
-    reason: str,
-    exit_price: float,
-    now_ts: float,
-) -> int:
-    ledger = state.get("__ledger__")
-    if not isinstance(ledger, list):
-        return 0
-    sym_u = symbol.upper()
-    count = 0
-    for rec in ledger:
-        if not isinstance(rec, dict):
-            continue
-        if (
-            rec.get("status", "OPEN") == "OPEN"
-            and not rec.get("hit_tp1", False)
-            and str(rec.get("sym", "")).upper() == sym_u
-        ):
-            if rec.get("limit_entry", False) and not rec.get("filled", False):
-                rec["status"] = "UNFILLED"
-                rec["invalidated_reason"] = reason
-                rec["r"] = 0.0
-                rec["resolved_at"] = now_ts
-                count += 1
-                continue
-            entry = float(rec.get("entry", 0.0))
-            sl = float(rec.get("sl", 0.0))
-            risk = abs(entry - sl)
-            d = 1 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1
-            eff_entry_cost = ENTRY_MAKER_COST if rec.get("limit_entry", False) else ENTRY_TAKER_COST
-            r_val = round(
-                compute_market_exit_r(
-                    entry=entry,
-                    exit_price=exit_price if exit_price > 0 else entry,
-                    stop_dist=risk,
-                    d_sign=d,
-                    entry_cost_rate=eff_entry_cost,
-                    exit_cost_rate=EXPIRY_TAKER_COST,
-                    funding_sum=estimated_ledger_funding(rec, now_ts),
-                    hit_tp1=False,
-                ),
-                3,
-            ) if (entry > 0 and risk > 0) else 0.0
-            rec["status"] = "INVALIDATED"
-            rec["invalidated_reason"] = reason
-            rec["r"] = r_val
-            rec["exit_price"] = round(float(exit_price), 6) if exit_price > 0 else entry
-            rec["resolved_at"] = now_ts
-            count += 1
-    return count
-
-
 def _is_on_cooldown(
     state: dict[str, Any],
     key: str,
@@ -1200,12 +1145,11 @@ def _prune_ledger(ledger, max_resolved=250, *, state=None, now_ts=None):
 
 def _prune_shadow_ledger(
     shadow_ledger: list[dict[str, Any]],
-    max_open: int = MAX_SHADOW_OPEN,
     max_resolved: int = MAX_SHADOW_RESOLVED,
 ) -> list[dict[str, Any]]:
     open_rows = [r for r in shadow_ledger if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN"]
     closed_rows = [r for r in shadow_ledger if isinstance(r, dict) and r.get("status", "OPEN") != "OPEN"]
-    return open_rows[-max_open:] + closed_rows[-max_resolved:]
+    return open_rows + (closed_rows[-max_resolved:] if max_resolved else [])
 
 
 def _replay_ledger_list(
@@ -1369,6 +1313,12 @@ def _record_shadow_entry(state: dict[str, Any], sig: TradeSignal, now_ts: float,
             str(row.get("dir", "")).upper(),
         ) == key:
             return False
+    # Preserve admitted observations through resolution. A full book is a
+    # visible sampling limitation, never a reason to discard a pending result.
+    if sum(isinstance(r, dict) and r.get("status", "OPEN") == "OPEN" for r in shadow) >= MAX_SHADOW_OPEN:
+        state["__shadow_capacity_skips__"] = int(state.get("__shadow_capacity_skips__", 0)) + 1
+        logger.warning("Shadow admission skipped at capacity")
+        return True
     shadow.append(_build_ledger_dict(sig, now_ts, shadow_reason=reason))
     state["__shadow_ledger__"] = _prune_shadow_ledger(shadow)
     return True
@@ -1608,6 +1558,11 @@ def scan_market_once(
             if (wall_start - last_btc4_ts) > 6 * 3600:
                 degraded_reasons.append(f"BTCUSDT 4h stale ({(wall_start - last_btc4_ts) / 60:.0f}m behind UTC)")
 
+        if in_fresh_window and not degraded_reasons:
+            for tf, frame in (("1h", btc_1h_df), ("4h", btc_4h_df)):
+                if not _fresh_context(frame, tf, wall_start):
+                    degraded_reasons.append(f"Missing recent closed BTCUSDT {tf} context")
+
         rb_event = check_live_drawdown_rollback(state_path=state_path) if send_telegram else None
         if rb_event and send_telegram and token and chat_id:
             rb_msg = (
@@ -1631,7 +1586,7 @@ def scan_market_once(
             champ_eval_th = max(MIN_ENTRY_R, champ_eval_th)
 
         t_comp = time.monotonic()
-        active_map, _active_risk, _total_open = _get_live_position_map(state)
+        locked_symbols, reserved_dirs, reserved_risks = _open_exposure(state)
         btc_4h_bias = compute_ema_bias(btc_4h_df, "4h", now_ts=wall_start)
         btc_1h_bias = compute_ema_bias(btc_1h_df, "1h", now_ts=wall_start)
         btc_1d_df = resample_closed_1d_from_4h(btc_4h_df, now_ts=wall_start) if "4h" in timeframes else pd.DataFrame()
@@ -1666,8 +1621,11 @@ def scan_market_once(
         today_key = _ist_date_key(wall_start)
         entry_delay_cap = None if allow_stale_bar else MAX_ENTRY_DELAY_SECONDS
 
-        for sym in symbols:
-            prev_open = active_map.get(sym.upper())
+        # Stop new entries on a degraded feed. Ledger replay has already run
+        # and setup reviews and persistence still execute below.
+        entry_symbols = symbols if not degraded_reasons else ()
+        for sym in entry_symbols:
+            prev_open = sym.upper() in locked_symbols
             for tf in timeframes:
                 df = data_cache.get((sym, tf))
                 if df is None or len(df) < 210:
@@ -1735,7 +1693,7 @@ def scan_market_once(
                             sh_sig.rule_vetoed = True
                             rule_vetoed_shadow.append(sh_sig)
                     continue
-                if prev_open is None:
+                if not prev_open:
                     tf_cd_key = f"{sym}:{tf}"
                     if _is_on_cooldown(state, tf_cd_key, sig.bar_ts, sig.direction, tf, wall_start) or (
                         tf == "1h" and _is_on_cooldown(state, sym, sig.bar_ts, sig.direction, tf, wall_start)
@@ -1877,28 +1835,24 @@ def scan_market_once(
         sig.ai_thesis = _build_ai_thesis(sig, [], [])
         sig.derivatives_block = format_derivatives_block(cd, macro)
         if sig.funding_rate_pct is not None:
-            sig.derivatives_block += f"\nFunding settled · {_html_escape(sig.funding_source)} <code>{sig.funding_rate_pct:+.4f}%</code> · z {sig.funding_z:+.2f}"
+            venue = {"okx_swap_ref": "OKX", "binance_fapi": "Binance"}.get(sig.funding_source, "Unknown")
+            sig.derivatives_block += f"\n{venue} funding · settled <code>{sig.funding_rate_pct:+.4f}%</code> · z {sig.funding_z:+.2f}"
         sig.validation_label = proof["label"] if proof["is_proven"] else "VALIDATION PHASE"
         sig.proof_closed_n = int(proof["n"])
 
         passed, veto_reason = _passes_stage2_quality_gate(sig, min_ml_prob=champ_eval_th)
         if not passed:
-            logger.info("Filtered %s %s %s: %s", sig.symbol, sig.timeframe, sig.direction, veto_reason)
+            logger.info("Candidate filtered by the entry gate")
             if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
                 state_changed = True
             continue
-        prev_open = active_map.get(sig.symbol.upper())
-        if prev_open is not None:
-            # An unresolved gap could hide a stop, fill or expiry. Preserve the original row.
-            if (prev_open.get("full_minutes_only") and
-                    prev_open.get("last_checked_ts") != int(wall_start // 60) * 60 - 60):
-                continue
-            reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
-            if reason is None:
-                if _record_shadow_entry(state, sig, wall_start, "active_position"):
-                    state_changed = True
-                continue
-            sig._override_info = (reason, prev_open)
+        if send_telegram and not _untouched_limit(sig, data_cache.get((sig.symbol, sig.timeframe)), wall_start):
+            logger.info("Entry skipped: missing fresh price or limit already touched")
+            continue
+        if sig.symbol.upper() in locked_symbols:
+            if _record_shadow_entry(state, sig, wall_start, "active_position"):
+                state_changed = True
+            continue
         passed_stage2.append(sig)
 
     # Merge aligned same-symbol 1h+4h into single 1H+4H card; suppress opposing weaker setup
@@ -1909,9 +1863,6 @@ def scan_market_once(
     ranked_stage2.sort(key=lambda s: (s.conviction_score, s.ml_prob, s.score), reverse=True)
 
     # Apply portfolio risk controls (0.50% 1H/1H+4H, 0.25% 4H SWING, open/correlated caps, -3R daily stop, DD throttle)
-    open_pre_tp1_entries = list(active_map.items())
-    open_pre_tp1_dirs = [str(r.get("dir", "")) for _, r in open_pre_tp1_entries]
-    open_pre_tp1_risks = [float(r.get("risk_pct", 0.5) or 0.5) / 100.0 for _, r in open_pre_tp1_entries]
     selected: list[TradeSignal] = []
     sent_count = 0
     tg_send_ms = 0.0
@@ -1922,34 +1873,13 @@ def scan_market_once(
             if _record_shadow_entry(state, sig, wall_start, "max_alerts_cap"):
                 state_changed = True
             continue
-        ov = sig._override_info
-        gate_day, gate_dd = daily_r, current_dd_pct
-        dirs_for_gate = list(open_pre_tp1_dirs)
-        risks_for_gate = list(open_pre_tp1_risks)
-        if ov is not None:
-            # Include the estimated exit before approving its replacement.
-            preview = {**state, "__ledger__": [r.copy() for r in state["__ledger__"]]}
-            _invalidate_open_positions(preview, sig.symbol, ov[0], sig.entry, wall_start)
-            gate_day, gate_dd = _daily_and_dd_stats(preview, wall_start)
-            prev_rec = ov[1]
-            prev_d = str(prev_rec.get("dir", "")).upper()
-            prev_r = float(prev_rec.get("risk_pct", 0.5) or 0.5) / 100.0
-            for idx_rm, (d_rm, r_rm) in enumerate(zip(dirs_for_gate, risks_for_gate, strict=False)):
-                if d_rm.upper() == prev_d and abs(r_rm - prev_r) < 1e-6:
-                    dirs_for_gate.pop(idx_rm)
-                    risks_for_gate.pop(idx_rm)
-                    break
         ok_risk, risk_reason, eff_risk = check_portfolio_risk_gate(
-            sig.direction,
-            dirs_for_gate,
-            gate_day,
-            gate_dd,
-            cfg=PORTFOLIO_RISK_CFG,
-            timeframe=sig.timeframe,
-            open_pre_tp1_risks=risks_for_gate,
+            sig.direction, reserved_dirs, daily_r, current_dd_pct,
+            cfg=PORTFOLIO_RISK_CFG, timeframe=sig.timeframe,
+            open_pre_tp1_risks=reserved_risks,
         )
         if not ok_risk:
-            logger.info("Risk gate skipped %s %s %s: %s", sig.symbol, sig.timeframe, sig.direction, risk_reason)
+            logger.info("Candidate filtered by risk controls: %s", risk_reason)
             if _record_shadow_entry(state, sig, wall_start, f"risk_gate:{risk_reason}"):
                 state_changed = True
             continue
@@ -1958,34 +1888,14 @@ def scan_market_once(
         total_risk_with_fee = sig.margin_risk_pct + fee_margin_pct
         sig.suggested_wallet_margin_pct = _margin_budget(sig.risk_pct, total_risk_with_fee)
 
-        if ov is not None:
-            ov_reason, prev_rec = ov
-            prev_dir = str(prev_rec.get("dir", "")).upper()
-            prev_entry = float(prev_rec.get("entry", 0.0))
-            prev_dec = _price_decimals(prev_entry) if prev_entry > 0 else _price_decimals(sig.entry)
-            sig.notes.insert(0, f"Replaces prior {prev_dir} @ {_fmt_price(prev_entry, prev_dec)} ({ov_reason})")
-
-        # Recheck after cross-timeframe resolution and replacement selection.
+        # Recheck after cross-timeframe resolution.
         veto = _entry_veto(sig, champ_eval_th)
         if veto:
-            logger.warning("Blocked entry for %s before delivery: %s", sig.symbol, veto)
+            logger.warning("Final entry check blocked delivery")
             continue
         card = format_signal_card(sig)
         markup = build_signal_reply_markup(sig.symbol)
-        ml_log_val = (
-            (f"E[R]={sig.expected_r:+.3f}R" if sig.ml_task == "regression" else f"{sig.ml_prob * 100:.1f}%")
-            if sig.ml_active
-            else "OFF"
-        )
-        logger.info(
-            "ALERT [%s %d | %s %s | ML %s | %s | Risk %.4f%%%s]: %s %s %s (%s) lev=%dx f=%.4f%% z=%.2f(%s)",
-            sig.grade, sig.score, sig.model_version or "v?", sig.model_label or "?",
-            ml_log_val, sig.model_agreement or "-",
-            sig.risk_pct, " | REPLACES" if ov is not None else "",
-            sig.direction, sig.symbol, sig.timeframe.upper(), sig.setup_type, sig.leverage,
-            sig.funding_rate_pct or 0.0, sig.funding_z, sig.funding_source,
-        )
-        print("\n" + card + "\n")
+        _local_preview(card, send_telegram)
 
         t_tg = time.monotonic()
         sent_ok = True
@@ -2005,16 +1915,6 @@ def scan_market_once(
 
         if sent_ok:
             sent_at = time.time() if send_telegram else wall_start
-            if ov is not None:
-                _invalidate_open_positions(state, sig.symbol, ov[0], sig.entry, wall_start)
-                daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
-                prev_d = str(ov[1].get("dir", "")).upper()
-                prev_r = float(ov[1].get("risk_pct", 0.5) or 0.5) / 100.0
-                for idx_rm, (d_rm, r_rm) in enumerate(zip(open_pre_tp1_dirs, open_pre_tp1_risks, strict=False)):
-                    if d_rm.upper() == prev_d and abs(r_rm - prev_r) < 1e-6:
-                        open_pre_tp1_dirs.pop(idx_rm)
-                        open_pre_tp1_risks.pop(idx_rm)
-                        break
             cd_entry = {
                 "bar_ts": sig.bar_ts,
                 "dir": sig.direction,
@@ -2033,8 +1933,8 @@ def scan_market_once(
             else:
                 state[f"{sig.symbol}:{sig.timeframe.lower()}"] = cd_entry
             _record_ledger_entry(state, sig, sent_at, delivered=send_telegram)
-            open_pre_tp1_dirs.append(sig.direction)
-            open_pre_tp1_risks.append(eff_risk)
+            reserved_dirs.append(sig.direction)
+            reserved_risks.append(eff_risk)
             selected.append(sig)
             sent_count += 1
             state_changed = True
@@ -2152,7 +2052,7 @@ def scan_market_once(
             ist_now=date_footer,
             live_record=live_record,
         )
-        print("\n" + msg + "\n")
+        _local_preview(msg, send_telegram)
         if send_telegram:
             send_telegram_alert(token, chat_id, msg)
 
@@ -2259,7 +2159,7 @@ def main() -> None:
     try:
         if args.send_test_alert:
             card, _ = build_verification_test_card()
-            print("\n" + card + "\n")
+            _local_preview(card, False)
             logger.info("Synthetic verification card is local-only; no Telegram delivery.")
             return
         if args.allow_stale_bar and not args.no_telegram:

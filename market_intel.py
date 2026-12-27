@@ -931,7 +931,7 @@ def fetch_okx_basis_bps(symbol: str, timeout: int = 4) -> float | None:
 def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
     """Fetch top-50 orderbook bid/ask USD imbalance in [-1, +1] and spread in bps.
 
-    Prefers OKX perpetual SWAP orderbook (falls back to Binance Vision spot depth).
+    Only OKX swap depth belongs in this panel.
     """
     ccy = _base_ccy(symbol)
     s = _get_session()
@@ -940,7 +940,7 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
             "https://www.okx.com/api/v5/market/books",
             params={"instId": f"{ccy}-USDT-SWAP", "sz": 50},
             headers=HTTP_HEADERS,
-            timeout=timeout,
+            timeout=timeout, allow_redirects=False,
         )
         if r.status_code == 200:
             data = r.json().get("data") or []
@@ -950,40 +950,21 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
                 if bids and asks:
                     best_bid = float(bids[0][0])
                     best_ask = float(asks[0][0])
+                    if not 0 < best_bid <= best_ask < float("inf"):
+                        return None, None
                     mid = (best_bid + best_ask) / 2.0
                     spread_bps = ((best_ask - best_bid) / mid * 10000.0) if mid > 0 else 0.0
                     ct_mult = OKX_CT_VAL.get(ccy, 1.0)
                     bid_usd = sum(float(b[0]) * float(b[1]) * ct_mult for b in bids)
                     ask_usd = sum(float(a[0]) * float(a[1]) * ct_mult for a in asks)
                     tot = bid_usd + ask_usd
-                    imb = ((bid_usd - ask_usd) / tot) if tot > 0 else 0.0
+                    if not 0 < min(bid_usd, ask_usd) <= tot < float("inf"):
+                        return None, None
+                    imb = (bid_usd - ask_usd) / tot
                     return round(imb, 3), round(spread_bps, 2)
     except Exception as exc:
         logger.debug("OKX orderbook failed (%s): %s", symbol, exc)
 
-    try:
-        r2 = s.get(
-            "https://data-api.binance.vision/api/v3/depth",
-            params={"symbol": symbol.upper(), "limit": 50},
-            headers=HTTP_HEADERS,
-            timeout=timeout,
-        )
-        if r2.status_code == 200:
-            js = r2.json()
-            bids = js.get("bids") or []
-            asks = js.get("asks") or []
-            if bids and asks:
-                best_bid = float(bids[0][0])
-                best_ask = float(asks[0][0])
-                mid = (best_bid + best_ask) / 2.0
-                spread_bps = ((best_ask - best_bid) / mid * 10000.0) if mid > 0 else 0.0
-                bid_usd = sum(float(b[0]) * float(b[1]) for b in bids)
-                ask_usd = sum(float(a[0]) * float(a[1]) for a in asks)
-                tot = bid_usd + ask_usd
-                imb = ((bid_usd - ask_usd) / tot) if tot > 0 else 0.0
-                return round(imb, 3), round(spread_bps, 2)
-    except Exception as exc:
-        logger.debug("Binance Vision orderbook failed (%s): %s", symbol, exc)
     return None, None
 
 
@@ -1390,7 +1371,7 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
     if cd.top_pos_ls is not None:
         smart_parts.append(f"Whales <code>{cd.top_pos_ls:.2f}</code>")
     if cd.book_imbalance is not None:
-        smart_parts.append(f"Book <code>{cd.book_imbalance * 100:+.0f}%</code>")
+        smart_parts.append(f"OKX book <code>{cd.book_imbalance * 100:+.0f}%</code>")
     if cd.basis_bps is not None:
         smart_parts.append(f"Basis <code>{cd.basis_bps:+.0f}bp</code>")
     if smart_parts:
@@ -1493,7 +1474,7 @@ def format_macro_heartbeat(
     lines.append(f"🧲 OI {oi_str}")
     whale_part = f" · Whales <code>{macro.btc_top_pos_ls:.2f}</code>" if macro.btc_top_pos_ls is not None else ""
     lines.append(f"⚖️ L/S {ls_str}{whale_part} · Taker Buy {tk_str}")
-    book_part = f" · Book <code>{macro.btc_book_imbalance * 100:+.0f}%</code>" if macro.btc_book_imbalance is not None else ""
+    book_part = f" · OKX book <code>{macro.btc_book_imbalance * 100:+.0f}%</code>" if macro.btc_book_imbalance is not None else ""
     lines.append(f"💸 Funding preview {fr_str}{book_part}")
 
     if macro.btc_liq_longs_usd is not None and macro.btc_liq_shorts_usd is not None:

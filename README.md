@@ -25,10 +25,12 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 | Check | Rule for new alerts |
 | --- | --- |
 | Planned risk | 0.50% for 1H or combined signals, 0.25% for 4H |
-| Open risk before the first target | 2.50% total and 1.50% per direction |
+| Reserved risk through final exit | 2.50% total and 1.50% per direction |
 | Daily closed signal loss | Pause at −3R for the UTC day |
 | Drawdown from peak | Use half risk at 6% and quarter risk at 8% |
-| Projected drawdown | Block above **12%** after reserving 1.25 stops per open pre-TP1 setup and the new candidate |
+| Projected drawdown | Block above **12%** after reserving 1.25 stops per unresolved setup and the new candidate |
+
+An open setup keeps its symbol locked across 1H and 4H through the last exit or expiry. The original risk stays reserved after the first target. A new limit never sets the exit price of an earlier setup.
 
 The ledger models closed signals and carries equity and its peak across history trims. Never reset the peak to restore alerts. Actual losses can exceed the estimate because the scanner cannot observe wallet equity, other positions, manual fills, exchange outages or gap losses.
 
@@ -40,7 +42,7 @@ Read [the matched evaluation](https://github.com/Rohanr007/binance_signal_scanne
 
 ### Following a delivered setup
 
-Read **limit, stop, risk and validity** before the targets. Check the actual contract price on your exchange. Estimated liquidation and candle touches can differ from account activity. The scanner retains one-minute checks through expiry. A gap in required candles blocks affected decisions. The logs separate `Delivered setups` for the current model from `Paired forecasts` and the paper study.
+Read **limit, stop, risk and validity** before the targets. Check the actual contract price on your exchange. Estimated liquidation and candle touches can differ from account activity. The scanner retains one-minute checks through expiry. A gap in required minutes defers affected decisions. Missing or stale BTC context or less than 85% candle coverage pauses new entries. Monitoring continues. Live entries require a current forming bar whose range has yet to touch the proposed limit. Depth comes from the named OKX book only. Scheduled logs omit the full alert card. Check access to the ledger and model files separately. At shadow capacity, the scanner counts skipped admissions and preserves existing observations. The logs separate `Delivered setups` for the current model from `Paired forecasts` and the paper study.
 
 **Paper tracking only** · The [exit study](paper_review.py) keeps separate top-five and all-pair ledgers, up to 500 observations each. Both require LightGBM and Ridge to predict at least +0.010R. They use half risk, take 50% at 0.90R and target 2.50R on the remainder. Ranking reuses downloaded candles. Missing minutes or changed model fingerprints pause new observations. Search for `Paper agreement 0.9R` in the scanner logs.
 
