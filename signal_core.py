@@ -381,6 +381,7 @@ def simulate_trade_path(
 
     cur_sl = sl
     hit_tp1 = False
+    first_target_idx = None
     # The entry candle is bar one of the holding period.
     end_idx = min(start_idx + max_hold_bars - 1, n - 1)
     exit_idx = end_idx
@@ -431,6 +432,7 @@ def simulate_trade_path(
             tp1_hit = (hi >= tp1) if d_sign == 1 else (lo <= tp1)
             if tp1_hit:
                 hit_tp1 = True
+                first_target_idx = j
                 cur_sl = be_price
 
     # 4) Value expiry honestly at market close net of taker fee + slippage
@@ -442,6 +444,11 @@ def simulate_trade_path(
         ib = int(np.searchsorted(fund_ts, xt_ns, side="right"))
         if ib > ia:
             fund_sum = float(fund_csum[ib] - fund_csum[ia])
+            if first_target_idx is not None:
+                # The TP1 bar is charged in full, then only the remaining size accrues.
+                partial_ts = int(bar_ts_ns[first_target_idx] + tf_ns)
+                split = int(np.searchsorted(fund_ts, partial_ts, side="right"))
+                fund_sum -= tp1_weight * float(fund_csum[ib] - fund_csum[split])
 
     if gross_plus_fees_r is None:
         net_r = compute_market_exit_r(
@@ -464,6 +471,27 @@ def simulate_trade_path(
     return True, float(net_r), exit_idx, status, hit_tp1
 
 
+def replay_deadline(rec: dict[str, Any], seconds: float) -> float:
+    """Only complete minutes at or before the deadline can price a tracked setup."""
+    end = float(rec.get("sent_at", 0.0)) + seconds
+    return math.floor(end / 60) * 60 if rec.get("full_minutes_only") else end
+
+
+def estimated_ledger_funding(rec: dict[str, Any], until: float, tp1_weight: float = .5) -> float:
+    """Estimate signed rates on (modeled fill, exit] with the original 8h quote.
+
+    A settlement at TP1 counts the full position. Only the remaining fraction
+    accrues thereafter. These estimates are not exchange settlements.
+    """
+    rate = float(rec.get("funding_rate_8h") or 0.0)
+    start = float(rec.get("filled_at") or rec.get("sent_at") or until)
+    settlements = max(0, int(until // 28800) - int(start // 28800))
+    partial = rec.get("hit_tp1_at") if rec.get("hit_tp1") else None
+    if partial and start <= partial <= until:
+        settlements -= tp1_weight * (int(until // 28800) - int(partial // 28800))
+    return settlements * rate
+
+
 def replay_open_signal_bars(
     rec: dict[str, Any],
     bars_df: pd.DataFrame,
@@ -477,7 +505,7 @@ def replay_open_signal_bars(
     """Replay an OPEN live ledger signal chronologically on 1m (or TF) bars after `sent_at`.
 
     Fixes:
-      - Uses EVERY candle overlapping or after `sent_at` (never skips the signal's first candle!).
+      - Respect complete-minute deadlines for tracked rows and legacy overlapping bars otherwise.
       - Evaluates breakeven and TP2 strictly on bars AFTER TP1 triggered.
       - Includes realistic taker+slippage on entry/SL/expiry and maker on TP fills.
       - Values expired trades at actual market close price (never 0.0).
@@ -486,6 +514,7 @@ def replay_open_signal_bars(
         return rec
 
     sent_ts = float(rec.get("sent_at", 0.0))
+    expiry_at = replay_deadline(rec, expiry_seconds)
     d = 1 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1
     entry = float(rec.get("entry", 0.0))
     sl = float(rec.get("sl", 0.0))
@@ -507,18 +536,15 @@ def replay_open_signal_bars(
     tp_fee_r = (entry * TP_MAKER_COST) / stop_dist
     be_price = entry * (1.0 + d * (eff_entry_cost + TP_MAKER_COST))
 
+    fill_by = replay_deadline(rec, fill_window_s)
+
     def _accrued_funding(exit_ts_s: float) -> float:
-        rate_8h = float(rec.get("funding_rate_8h", 0.0) or 0.0)
-        if rate_8h == 0.0 or exit_ts_s <= sent_ts:
-            return 0.0
-        n_settle = max(0, int(exit_ts_s // 28_800) - int(sent_ts // 28_800))
-        return n_settle * rate_8h
+        return estimated_ledger_funding(rec, exit_ts_s, tp1_weight)
 
     last_close = entry
     if bars_df is not None and not bars_df.empty:
         ts_col = pd.to_datetime(bars_df["timestamp"], utc=True)
-        # Include the candle that CONTAINS sent_ts (first candle!) and all subsequent candles,
-        # without reaching back into the prior already-closed candle when sent_ts sits on a boundary.
+        # Current ledgers use only complete minutes. Legacy rows can overlap sent_at.
         if len(ts_col) >= 2:
             diffs = ts_col.diff().dropna().dt.total_seconds()
             pos_diffs = diffs[diffs > 0]
@@ -528,7 +554,9 @@ def replay_open_signal_bars(
         sent_ns = int(sent_ts * 1_000_000_000)
         bar_ns = int(bar_s * 1_000_000_000)
         ts_ns = timestamps_to_ns(ts_col)
-        sub = bars_df.iloc[np.where((ts_ns + bar_ns) > sent_ns)[0]]
+        start_ok = ts_ns >= sent_ns if rec.get("full_minutes_only") else ts_ns + bar_ns > sent_ns
+        end_ns = int(expiry_at * 1_000_000_000)
+        sub = bars_df.iloc[np.where(start_ok & (ts_ns + bar_ns <= end_ns))[0]]
         if not sub.empty:
             sub_ts = pd.to_datetime(sub["timestamp"], utc=True)
             highs = sub["high"].to_numpy(dtype=float)
@@ -542,10 +570,10 @@ def replay_open_signal_bars(
                 just_filled = False
 
                 if not filled:
-                    if bar_open_ts >= (sent_ts + fill_window_s):
+                    if bar_open_ts >= fill_by:
                         rec["status"] = "UNFILLED"
                         rec["r"] = 0.0
-                        rec["resolved_at"] = bar_open_ts
+                        rec["resolved_at"] = fill_by
                         return rec
                     can_fill = (lo <= entry) if d == 1 else (hi >= entry)
                     if not can_fill:
@@ -615,13 +643,13 @@ def replay_open_signal_bars(
                 rec["last_checked_ts"] = float(sub_ts.iloc[-1].timestamp())
 
     if not filled:
-        if (now_ts - sent_ts) >= fill_window_s:
+        if now_ts >= fill_by:
             rec["status"] = "UNFILLED"
             rec["r"] = 0.0
-            rec["resolved_at"] = now_ts
+            rec["resolved_at"] = fill_by
         return rec
 
-    if (now_ts - sent_ts) > expiry_seconds:
+    if now_ts >= expiry_at:
         r_val = compute_market_exit_r(
             entry=entry,
             exit_price=last_close,
@@ -629,7 +657,7 @@ def replay_open_signal_bars(
             d_sign=d,
             entry_cost_rate=eff_entry_cost,
             exit_cost_rate=EXPIRY_TAKER_COST,
-            funding_sum=_accrued_funding(now_ts),
+            funding_sum=_accrued_funding(expiry_at),
             hit_tp1=hit_tp1,
             tp1_r=tp1_r,
             tp1_weight=tp1_weight,
@@ -638,7 +666,7 @@ def replay_open_signal_bars(
         rec["status"] = "WIN1" if hit_tp1 else "EXPIRED"
         rec["r"] = round(float(r_val), 3)
         rec["exit_price"] = round(float(last_close), 6)
-        rec["resolved_at"] = now_ts
+        rec["resolved_at"] = expiry_at
     return rec
 
 

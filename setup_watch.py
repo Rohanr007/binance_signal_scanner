@@ -81,6 +81,8 @@ def update_for(row, cache, now):
                  "Tracking ended. Check any remaining position and open orders.", ts)
     elif status != "OPEN":
         return None
+    elif row.get("full_minutes_only") and row.get("last_checked_ts") != int(now // 60) * 60 - 60:
+        return None  # Missing closed minutes could hide a stop or expiry.
     elif row.get("hit_tp1") and not row.get("target_notified"):
         event = ("target_notified", True, "🎯 First target reached",
                  "Review remaining size and stop protection. Check fees before assuming breakeven.",

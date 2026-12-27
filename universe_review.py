@@ -223,7 +223,7 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
     ranks = rank_weeks({s:lake.load_klines(s, "1h") for s in symbols}, [*np.unique(weeks), boundary])
     weekly, fits = weekly_scores(records, dates, x)
     alt = [{**r, **r["exit_variants"][.9]} for r in valid]
-    report = dict(week=at(boundary), ranked=ranks[boundary], latest_entry=at(dates.max()),
+    report = dict(week=at(boundary), ranked=ranks[boundary], first_entry=at(dates.min()), latest_entry=at(dates.max()),
                   fits=fits, feedback=feedback(state, boundary, fingerprint) if fingerprint else
                   dict(last_week_fills=0, trailing_fills=0, experimental_bias_r=None),
                   forward_error=previous_week(state, boundary, fingerprint),
@@ -251,7 +251,7 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
                     subset = [dict(r, r=r["r"]-.05, y=int(r["r"]>.05)) if r["filled"] else r for r in subset]
                 run = simulate(subset, values[period], threshold=MIN_ENTRY_R, risk_cfg=risk)
                 m = run["metrics"]
-                result[label] = {k:m.get(k) for k in ("filled_trades","filled_wins","filled_win_rate_pct",
+                result[label] = {k:m.get(k) for k in ("alerts","filled_trades","filled_wins","filled_win_rate_pct",
                     "portfolio_return_pct","portfolio_max_dd_pct","profit_factor","avg_r_per_filled")}
                 result[label]["last_entry"] = at(run["taken"][-1]["entry_ts"]) if run["taken"] else None
             report["results"][f"{name}_{n}"] = result

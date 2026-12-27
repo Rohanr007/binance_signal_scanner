@@ -100,6 +100,8 @@ from signal_core import (
     evaluate_bar_signal,
     evaluate_live_proof,
     extract_closed_r_from_ledger,
+    estimated_ledger_funding,
+    replay_deadline,
     replay_open_signal_bars,
     resample_closed_1d_from_4h,
     resolve_closed_frame,
@@ -1130,9 +1132,6 @@ def _invalidate_open_positions(
             sl = float(rec.get("sl", 0.0))
             risk = abs(entry - sl)
             d = 1 if str(rec.get("dir", "LONG")).upper() == "LONG" else -1
-            sent_ts = float(rec.get("sent_at", now_ts) or now_ts)
-            rate_8h = float(rec.get("funding_rate_8h", 0.0) or 0.0)
-            n_settle = max(0, int(now_ts // 28_800) - int(sent_ts // 28_800)) if now_ts > sent_ts else 0
             eff_entry_cost = ENTRY_MAKER_COST if rec.get("limit_entry", False) else ENTRY_TAKER_COST
             r_val = round(
                 compute_market_exit_r(
@@ -1142,7 +1141,7 @@ def _invalidate_open_positions(
                     d_sign=d,
                     entry_cost_rate=eff_entry_cost,
                     exit_cost_rate=EXPIRY_TAKER_COST,
-                    funding_sum=n_settle * rate_8h,
+                    funding_sum=estimated_ledger_funding(rec, now_ts),
                     hit_tp1=False,
                 ),
                 3,
@@ -1223,8 +1222,15 @@ def _replay_ledger_list(
         prev_st = rec.get("status", "OPEN")
         sym = str(rec.get("sym", "")).upper()
         tf = str(rec.get("tf", "1h")).lower()
+        exp_s = float(rec.get("expiry_s") or signal_expiry_seconds(tf))
         if rec.get("full_minutes_only"):
-            bars_df = completed_minutes(rec, (bars_1m_by_symbol or {}).get(sym), now_ts)
+            # Do not require minutes after expiry. A gap within the window still blocks replay.
+            cutoff = min(now_ts, replay_deadline(rec, exp_s))
+            check = rec
+            if cutoff < now_ts and rec.get("last_checked_ts") == cutoff - 60:
+                # A prior runner may have checkpointed the last bar without expiring the row.
+                check = dict(rec, last_checked_ts=cutoff - 120)
+            bars_df = completed_minutes(check, (bars_1m_by_symbol or {}).get(sym), cutoff)
             if bars_df is None:
                 logger.warning("Awaiting complete closed minutes for %s", sym)
                 continue
@@ -1234,7 +1240,6 @@ def _replay_ledger_list(
             bars_df = data_cache.get((sym, "1h" if tf == "1h+4h" else tf))
             if bars_df is None:
                 bars_df = data_cache.get((sym, "1h"))
-        exp_s = float(rec.get("expiry_s") or signal_expiry_seconds(tf))
         replay_open_signal_bars(
             rec,
             bars_df,
@@ -1565,12 +1570,13 @@ def scan_market_once(
         t_led = time.monotonic()
         bars_1m = f_1m.result() if f_1m is not None else {}
 
-        def _led_snap(key: str) -> list[tuple[str, bool, bool]]:
+        def _led_snap(key: str) -> list[tuple[str, bool, bool, float | None]]:
             rows = state.get(key)
             if not isinstance(rows, list):
                 return []
             return [
-                (str(r.get("status", "OPEN")), bool(r.get("filled", False)), bool(r.get("hit_tp1", False)))
+                (str(r.get("status", "OPEN")), bool(r.get("filled", False)),
+                 bool(r.get("hit_tp1", False)), r.get("last_checked_ts"))
                 for r in rows if isinstance(r, dict)
             ]
 
@@ -1881,6 +1887,10 @@ def scan_market_once(
             continue
         prev_open = active_map.get(sig.symbol.upper())
         if prev_open is not None:
+            # An unresolved gap could hide a stop, fill or expiry. Preserve the original row.
+            if (prev_open.get("full_minutes_only") and
+                    prev_open.get("last_checked_ts") != int(wall_start // 60) * 60 - 60):
+                continue
             reason = _active_override_reason(prev_open, sig, state, min_ml_prob=champ_eval_th)
             if reason is None:
                 if _record_shadow_entry(state, sig, wall_start, "active_position"):

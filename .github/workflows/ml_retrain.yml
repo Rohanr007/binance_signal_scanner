@@ -81,6 +81,9 @@ jobs:
           fi
           .venv-ml/bin/python train_ml.py $FLAGS
 
+      - name: Keep only aggregate model checks for the public artifact
+        run: .venv-ml/bin/python gate_summary.py
+
       - name: Review weekly liquidity and exit candidates without promotion
         if: github.event_name == 'schedule' && github.repository == 'Rohanr007/binance_signal_scanner'
         env:
@@ -94,6 +97,7 @@ jobs:
           name: weekly-ml-research
           path: |
             universe_report.json
+            gate_summary.json
           if-no-files-found: warn
           retention-days: 14
 
