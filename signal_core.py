@@ -318,6 +318,13 @@ def compute_market_exit_r(
     return rem_raw_r - entry_fee_r - exit_fee_r - fund_r
 
 
+def _stop_execution(stop, opening, direction):
+    """A stop cannot guarantee a better price than an adverse opening gap."""
+    if not math.isfinite(opening) or opening <= 0:
+        raise ValueError("Invalid opening price for stop")
+    return min(stop, opening) if direction == 1 else max(stop, opening)
+
+
 def simulate_trade_path(
     opens: np.ndarray,
     highs: np.ndarray,
@@ -399,8 +406,8 @@ def simulate_trade_path(
         # 1) Check stop/breakeven FIRST (worst-case intra-bar order)
         stop_hit = (lo <= cur_sl) if d_sign == 1 else (hi >= cur_sl)
         if stop_hit:
+            rem_exit_px = _stop_execution(cur_sl, float(opens[j]), d_sign)
             if hit_tp1:
-                rem_exit_px = cur_sl
                 rem_raw_r = ((rem_exit_px - entry) * d_sign) / stop_dist
                 gross_plus_fees_r = (
                     tp1_weight * (tp1_r - tp_fee_r)
@@ -409,7 +416,7 @@ def simulate_trade_path(
                 )
                 status = "WIN1"
             else:
-                gross_plus_fees_r = -1.0 - entry_fee_r - sl_fee_r
+                gross_plus_fees_r = d_sign * (rem_exit_px - entry) / stop_dist - entry_fee_r - sl_fee_r
                 status = "LOSS"
             exit_idx = j
             break
@@ -559,6 +566,7 @@ def replay_open_signal_bars(
         sub = bars_df.iloc[np.where(start_ok & (ts_ns + bar_ns <= end_ns))[0]]
         if not sub.empty:
             sub_ts = pd.to_datetime(sub["timestamp"], utc=True)
+            opens = sub["open"].to_numpy(dtype=float) if "open" in sub else None
             highs = sub["high"].to_numpy(dtype=float)
             lows = sub["low"].to_numpy(dtype=float)
             closes = sub["close"].to_numpy(dtype=float)
@@ -597,8 +605,11 @@ def replay_open_signal_bars(
                 if stop_hit:
                     exit_ts_s = bar_open_ts + bar_s
                     fund_r = (d * _accrued_funding(exit_ts_s) * entry) / stop_dist
+                    # Legacy high/low-only fixtures lack an open. Production
+                    # completed_minutes requires a complete, finite OHLC tuple.
+                    px = _stop_execution(cur_sl, float(opens[idx_b]), d) if opens is not None else cur_sl
                     if hit_tp1:
-                        rem_raw_r = ((cur_sl - entry) * d) / stop_dist
+                        rem_raw_r = ((px - entry) * d) / stop_dist
                         r_val = (
                             tp1_weight * (tp1_r - tp_fee_r)
                             + (1.0 - tp1_weight) * (rem_raw_r - sl_fee_r)
@@ -607,10 +618,10 @@ def replay_open_signal_bars(
                         )
                         rec["status"] = "WIN1"
                     else:
-                        r_val = -1.0 - entry_fee_r - sl_fee_r - fund_r
+                        r_val = d * (px - entry) / stop_dist - entry_fee_r - sl_fee_r - fund_r
                         rec["status"] = "LOSS"
                     rec["r"] = round(float(r_val), 3)
-                    rec["exit_price"] = round(float(cur_sl), 6)
+                    rec["exit_price"] = round(float(px), 6)
                     rec["resolved_at"] = exit_ts_s
                     return rec
 
@@ -1013,7 +1024,7 @@ STOP_RESERVE = 1.25
 class PortfolioRiskConfig:
     risk_per_trade_pct: float = DEFAULT_RISK_PER_TRADE_PCT
     risk_per_trade_4h_pct: float = 0.0025       # 0.25% risk on standalone 4H SWING
-    max_total_open_risk_pct: float = 0.025      # Max 2.5% total open pre-TP1 risk
+    max_total_open_risk_pct: float = 0.025      # Max 2.5% total open risk
     max_correlated_open_risk_pct: float = 0.015 # Max 1.5% same-direction open risk
     daily_loss_stop_r: float = -3.0             # Pause new entries at -3.0R on UTC day
     dd_throttle_pct: float = 6.0                # Halve risk when equity DD >= 6%
@@ -1069,7 +1080,7 @@ def check_portfolio_risk_gate(
         same_dir = sum(1 for d in open_pre_tp1_dirs if str(d).upper() == direction.upper())
         corr_risk = same_dir * c.risk_per_trade_pct
     # Fractions are of current modeled equity. Reserve 1.25 stops for every
-    # pre-TP1 setup including this one. Gaps and execution costs can exceed it.
+    # unresolved setup including this one. Gaps and execution costs can exceed it.
     projected_dd = current_dd_pct + (100 - current_dd_pct) * STOP_RESERVE * (total_open_risk + trade_risk)
     if not math.isfinite(projected_dd) or projected_dd > MAX_PROJECTED_DD_PCT:
         return False, f"projected drawdown {projected_dd:.3f}% exceeds budget", 0.0

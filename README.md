@@ -32,6 +32,8 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 An open setup keeps its symbol locked across 1H and 4H through the last exit or expiry. The original risk stays reserved after the first target. A new limit never sets the exit price of an earlier setup.
 
+When a bar opens through the stop, both archive and minute replay use the worse opening price plus modeled costs. After TP1 this applies only to the remaining fraction. An opening gap can exceed the drawdown budget.
+
 The ledger models closed signals and carries equity and its peak across history trims. Never reset the peak to restore alerts. Actual losses can exceed the estimate because the scanner cannot observe wallet equity, other positions, manual fills, exchange outages or gap losses.
 
 ## Evidence for replacing the Champion
@@ -54,7 +56,8 @@ The [Sunday research job](https://github.com/Rohanr007/binance_signal_scanner/ac
 
 1. Rebuild historical weekly rankings and train a separate Ridge model on the earlier exit policy. Each fit uses only resolved examples entered more than 192 hours before that week. Older examples lose half their weight every 180 days.
 2. Review delivered, filled alerts for the same model. Estimate forecast error over 12 weeks, putting more weight on recent observations. Compare prior-week outcomes with the correction available before each alert. Missing history stays unknown.
-3. Save a research snapshot, historical scores and extra-cost results. Check the latest archive date because funding data can lag live alerts. Current weights stay frozen unless a replacement passes independent checks.
+3. Compare the frozen Champion at half risk with an earlier first target of 1.20R across every liquidity tier, including an extra 0.05R per fill. This diagnostic cannot change live exits.
+4. Save a research snapshot, historical scores and extra-cost results. Check the latest archive date because funding data can lag live alerts. Current weights stay frozen unless a replacement passes independent checks.
 
 ### Drift monitoring
 

@@ -92,7 +92,7 @@ def weekly_scores(records, dates, features):
     return out, fits
 
 
-def feedback(state, boundary, fingerprint=None):
+def feedback(state, boundary, fingerprint=None, slot="ensemble"):
     """Shrink recent live forecast errors toward zero. Do not mix paper and delivered rows."""
     residuals = []
     latest = 0
@@ -100,9 +100,9 @@ def feedback(state, boundary, fingerprint=None):
     for r in state.get("__ledger__", []):
         if not isinstance(r, dict) or not r.get("watch_enabled") or r.get("filled") is not True:
             continue
-        if fingerprint and (r.get("model_fingerprints") or {}).get("ensemble") != fingerprint:
+        if not fingerprint or (r.get("model_fingerprints") or {}).get(slot) != fingerprint:
             continue
-        if r.get("status") not in {"WIN1", "WIN2", "LOSS", "EXPIRED", "INVALIDATED"}:
+        if r.get("status") not in {"WIN1", "WIN2", "LOSS", "EXPIRED"}:
             continue
         ts, actual, forecast = r.get("resolved_at"), r.get("r"), r.get("expected_r")
         if not all(finite_real(v) for v in (ts, actual, forecast)) or forecast < MIN_ENTRY_R:
@@ -120,16 +120,16 @@ def feedback(state, boundary, fingerprint=None):
                 experimental_bias_r=round(offset, 5) if residuals else None)
 
 
-def previous_week(state, boundary, fingerprint):
+def previous_week(state, boundary, fingerprint, slot="ensemble"):
     """Evaluate the correction known before each alert, using no future resolutions."""
     totals = []
     seen = set()
     for row in state.get("__ledger__", []):
         if not isinstance(row, dict) or not row.get("watch_enabled") or row.get("filled") is not True:
             continue
-        if not fingerprint or (row.get("model_fingerprints") or {}).get("ensemble") != fingerprint:
+        if not fingerprint or (row.get("model_fingerprints") or {}).get(slot) != fingerprint:
             continue
-        if row.get("status") not in {"WIN1","WIN2","LOSS","EXPIRED","INVALIDATED"}:
+        if row.get("status") not in {"WIN1","WIN2","LOSS","EXPIRED"}:
             continue
         sent, end = row.get("sent_at"), row.get("resolved_at")
         pred, net = row.get("expected_r"), row.get("r")
@@ -141,7 +141,7 @@ def previous_week(state, boundary, fingerprint):
         if key in seen or not all(key):
             continue
         seen.add(key)
-        frozen = feedback(state, sunday(int(sent*1e9)), fingerprint)["experimental_bias_r"]
+        frozen = feedback(state, sunday(int(sent*1e9)), fingerprint, slot)["experimental_bias_r"]
         if frozen is not None:
             totals.append((abs(pred-net), abs(pred+frozen-net)))
     return dict(n=len(totals), raw_mae_r=round(float(np.mean([x for x,y in totals])), 5) if totals else None,
@@ -181,6 +181,7 @@ def render(report):
                     f'{pct(result["stress"]["portfolio_return_pct"])} |')
     rows += ["", "The all-pairs control retains the original 30 symbols. Numeric sizes use lagged volume ranks. "
              "The extra cost test charges an additional 0.05R per fill. The later window begins May 2026."]
+    rows.append("Earlier exit uses unchanged Champion forecasts, half risk and a 1.20R first target. Research only.")
     rows.append(f'Last mature training entry {report["next_fit"]["latest_training_entry"][:10]} UTC. '
                 'The research snapshot cannot publish alerts or replace active weights.')
     rows += ["", "### Forward paper tracking", "",
@@ -216,17 +217,18 @@ def forward_books(state):
 
 def study(records, valid, x, champion, fixed, light, half, baseline, simulate, lake, symbols, state,
           fingerprint=None,
-          output=Path("universe_report.json"), now=None):
+          output=Path("universe_report.json"), now=None, slot="ensemble"):
     dates = np.array([r["entry_ts"] for r in valid], dtype=np.int64)
     boundary = sunday((pd.Timestamp.now(tz="UTC") if now is None else now).value)
     weeks = sunday(dates)
     ranks = rank_weeks({s:lake.load_klines(s, "1h") for s in symbols}, [*np.unique(weeks), boundary])
     weekly, fits = weekly_scores(records, dates, x)
     alt = [{**r, **r["exit_variants"][.9]} for r in valid]
+    medium = [{**r, **r["exit_variants"][1.2]} for r in valid]
     report = dict(week=at(boundary), ranked=ranks[boundary], first_entry=at(dates.min()), latest_entry=at(dates.max()),
-                  fits=fits, feedback=feedback(state, boundary, fingerprint) if fingerprint else
+                  fits=fits, feedback=feedback(state, boundary, fingerprint, slot) if fingerprint else
                   dict(last_week_fills=0, trailing_fills=0, experimental_bias_r=None),
-                  forward_error=previous_week(state, boundary, fingerprint),
+                  forward_error=previous_week(state, boundary, fingerprint, slot),
                   forward_books=forward_books(state),
                   results={})
     print("WEEKLY", json.dumps({k:v for k,v in report.items() if k not in ("fits", "results")}), flush=True)
@@ -238,6 +240,7 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
     for name, rows, values, risk in (
         ("incumbent", valid, champion, baseline),
         ("lower_risk", valid, champion, half),
+        ("earlier_exit", medium, champion, half),
         ("agreement", alt, np.minimum(fixed, light), half),
         ("weekly_ridge", alt, weekly, half),
         ("weekly_agreement", alt, np.minimum(weekly, light), half),
