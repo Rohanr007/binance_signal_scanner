@@ -28,14 +28,17 @@ jobs:
       - run: python champion_review.py
         env:
           OPENBLAS_NUM_THREADS: "1"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: weekly-universe-comparison
-          path: universe_report.json
-          if-no-files-found: error
-          retention-days: 30
       - name: Validate the weekly model decision without credentials or writes
         env:
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "2"
-        run: python train_ml.py --years 10 --skip-sync --dry-run
+        run: python train_ml.py --years 10 --skip-sync --dry-run --save-report research_report.json
+      - run: python gate_summary.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weekly-universe-comparison
+          path: |
+            universe_report.json
+            gate_summary.json
+          if-no-files-found: error
+          retention-days: 30

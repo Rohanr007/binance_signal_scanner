@@ -116,7 +116,7 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
         if frame is None:
             gap = True
             continue
-        replay_open_signal_bars(r, frame, end, expiry_seconds=r["expiry_s"] - 1e-6,
+        replay_open_signal_bars(r, frame, end, expiry_seconds=r["expiry_s"],
                                 tp1_r=FIRST, tp2_r=2.5, tp1_weight=.5)
     stats = summary(rows, now)
     frozen = book.get("identity", identity)

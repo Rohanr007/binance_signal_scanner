@@ -248,7 +248,7 @@ def _prepare_funding_features(
     )
 
 
-def _outcome_coverage(ts, interval, horizon, settlements):
+def _outcome_coverage(ts, interval, horizon, settlements, funding_hours=None):
     """Check all outcome bars and funding coverage independently of predictions."""
     if horizon < 1:
         raise ValueError("Expected positive holding horizon")
@@ -264,7 +264,14 @@ def _outcome_coverage(ts, interval, horizon, settlements):
     right = np.searchsorted(settlements, end, side="left")
     # Some historical contracts settle more often than every eight hours.
     diff = np.diff(settlements)
-    bad = np.r_[0, np.cumsum((diff <= 0) | (diff > 12 * 3600 * 10**9))]
+    if funding_hours is None:
+        funding_hours = np.full(len(settlements), 8.)
+    hours = np.asarray(funding_hours, dtype=float)
+    if hours.shape != settlements.shape:
+        raise ValueError("Funding intervals do not align with settlements")
+    limit = np.minimum(12., hours[1:]) * 3600 * 10**9 + 60 * 10**9
+    bad = np.r_[0, np.cumsum((diff <= 0) | ~np.isfinite(limit) |
+                             (hours[1:] <= 0) | (diff > limit))]
     valid = (left >= 0) & (right < len(settlements))
     return ok & valid & (bad[np.minimum(right, len(bad)-1)] == bad[np.maximum(left, 0)])
 
@@ -426,7 +433,12 @@ def build_dataset_for_pair(
     i = 205
     # Reject the whole observation window if its outcome could run past
     # the funding archive or encounter a candle gap. Never filter by realized exit.
-    coverage = _outcome_coverage(ts_ns, tf_ns, max_hold, fund_ts if include_funding_features else None)
+    funding_hours = None
+    if include_funding_features and funding_df is not None and "funding_interval_hours" in funding_df:
+        ordered = funding_df.dropna(subset=["calc_time", "last_funding_rate"]).sort_values("calc_time")
+        funding_hours = ordered.funding_interval_hours.to_numpy(float)
+    coverage = _outcome_coverage(ts_ns, tf_ns, max_hold, fund_ts if include_funding_features else None,
+                                 funding_hours)
     while i + max_hold < n:
         if not coverage[i]:
             i += 1
@@ -796,6 +808,8 @@ def _matched_replay(records, scores, threshold, stressed):
              stress_dd_pct=stress.get("portfolio_dd_unrounded_pct"),
              stress_profit_factor=stress.get("profit_factor"),
              stress_avg_r=stress.get("avg_r_per_filled"),
+             stress_win_pct=stress.get("filled_win_rate_pct"),
+             stress_alerts=stress.get("alerts"),
              stress_fills=stress.get("filled_trades", 0))
     # Daily returns include flat days, use exit time and the effective size per fill.
     # Both portfolios have the same calendar even after a drawdown stop.
@@ -1076,7 +1090,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
     ho_board = manifest.get("model_holdout_scoreboard") or {}
     ho_block = ""
     if ho_board:
-        b_lines = ["Model  AvgR   PF    DD%    N", "────────────────────────────"]
+        b_lines = ["Model R/fill  PF   DD% Fills", "────────────────────────────"]
         for k in ("linear", "lgbm", "xgb", "mlp", "tcn", "ensemble", "rules_only"):
             if k not in ho_board:
                 continue
@@ -1084,8 +1098,9 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
             lbl = "Rules" if k == "rules_only" else MODEL_DISPLAY_NAMES.get(k, k[:5])
             dd_v = float(m.get("portfolio_max_dd_pct", m.get("max_dd_pct", 0.0)))
             b_lines.append(
-                f"{lbl:<5s} {float(m.get('avg_r', 0.0)):+.3f} {float(m.get('profit_factor', 0.0)):4.2f} "
-                f"{dd_v:5.1f} {int(m.get('trades', 0)):4d}"
+                f"{lbl:<5s} {float(m.get('avg_r_per_filled') or 0):+.3f} {float(m.get('profit_factor', 0.0)):4.2f} "
+                f"{dd_v:5.1f} {int(m.get('filled_trades', 0)):4d}" if m.get("filled_trades")
+                else f"{lbl:<5s}      —    —     —    0"
             )
         ho_block = "<b>Holdout Model Scoreboard</b>\n<pre>" + html.escape("\n".join(b_lines)) + "</pre>\n"
 
