@@ -124,7 +124,8 @@ def main():
     light = preds["lgbm"]
     study(records, valid, x, policies["incumbent"][0], fixed, light, half, PORTFOLIO_RISK_CFG,
           run_portfolio_simulation, BinanceVisionDataLake(market="spot", use_rest_tail=False),
-          SIGNAL_SYMBOLS, state, fingerprint=eligible.get("ensemble"))
+          SIGNAL_SYMBOLS, state, fingerprint=fingerprints.get(live.active_model_name),
+          slot=live.active_model_name)
     blend = np.minimum(light, fixed)
     dates = np.array([t["entry_ts"] for t in valid])
     split = pd.Timestamp("2026-05-01T00:00Z").value
