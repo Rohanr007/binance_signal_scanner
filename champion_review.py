@@ -1,6 +1,5 @@
 """Read-only, matched replay of the registered evaluation snapshot. No model writes."""
 import json
-import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -45,12 +44,7 @@ def check_drift_baseline(model, fingerprint, dev, cutoff):
         summary = compute_psi_against_profile(profile, features, scores)
         if not summary["valid"] or max(summary["pred_psi"], summary["max_feature_psi"]) > 1e-10:
             raise ValueError("Drift baseline failed its self-check")
-        payload = dict(fingerprint=fingerprint, timeframe=tf, n=len(rows), profile=profile,
-                       last_exit=int(max(t["exit_ts"] for t in rows)), cutoff=int(cutoff))
         print("DRIFT_CHECK", tf, len(rows), fingerprint[:12], flush=True)
-        if os.getenv("EXPORT_DRIFT_REFERENCE") == "1":
-            # Only aggregate development distributions. No live data or model weights.
-            print("DRIFT_REFERENCE", tf, json.dumps(payload, separators=(",", ":"), allow_nan=False), flush=True)
 
 
 def main():
@@ -64,7 +58,7 @@ def main():
     print("Evaluation snapshot",version,champion.active_model_name, pd.Timestamp(cutoff,unit="ns",tz="UTC"),flush=True)
     targets = (0.9, 1.0, 1.2)
     records, _, _ = load_spot_lake_and_build_records(
-        years=3, use_rest_tail=False, apply_live_filters=True, research_targets=targets
+        years=10, use_rest_tail=False, apply_live_filters=True, research_targets=targets
     )
     valid = [t for t in records if t["entry_ts"] >= cutoff]
     if not valid:

@@ -975,7 +975,8 @@ def evaluate_bar_signal(
     }
 
 
-MAX_PROJECTED_DD_PCT = 14.99
+MAX_PROJECTED_DD_PCT = 12.0
+STOP_RESERVE = 1.25
 
 
 @dataclass(frozen=True)
@@ -998,7 +999,8 @@ def effective_risk_pct(
     c = cfg or PortfolioRiskConfig()
     base = c.risk_per_trade_4h_pct if str(timeframe).lower() == "4h" else c.risk_per_trade_pct
     if current_dd_pct >= c.dd_throttle_pct:
-        return base * c.dd_throttle_factor
+        # Cut exposure again before getting close to the portfolio budget.
+        return base * c.dd_throttle_factor * (0.5 if current_dd_pct >= 8.0 else 1.0)
     return base
 
 
@@ -1036,9 +1038,9 @@ def check_portfolio_risk_gate(
         total_open_risk = len(open_pre_tp1_dirs) * c.risk_per_trade_pct
         same_dir = sum(1 for d in open_pre_tp1_dirs if str(d).upper() == direction.upper())
         corr_risk = same_dir * c.risk_per_trade_pct
-    # Fractions are of current modeled equity. Reserve one stop for every
+    # Fractions are of current modeled equity. Reserve 1.25 stops for every
     # pre-TP1 setup including this one. Gaps and execution costs can exceed it.
-    projected_dd = current_dd_pct + (100 - current_dd_pct) * (total_open_risk + trade_risk)
+    projected_dd = current_dd_pct + (100 - current_dd_pct) * STOP_RESERVE * (total_open_risk + trade_risk)
     if not math.isfinite(projected_dd) or projected_dd > MAX_PROJECTED_DD_PCT:
         return False, f"projected drawdown {projected_dd:.3f}% exceeds budget", 0.0
     if total_open_risk + trade_risk > c.max_total_open_risk_pct + 1e-9:

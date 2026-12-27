@@ -27,7 +27,7 @@ permissions:
 jobs:
   research:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
 
     steps:
       - name: Checkout repository
@@ -53,45 +53,14 @@ jobs:
           python3 -m venv .venv-ml
           .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
 
-      - name: Restore incremental full-history Spot Parquet lake
-        id: lake-cache
-        uses: actions/cache@v4
-        with:
-          path: data_lake
-          key: spot-full-history-v3-${{ github.run_id }}
-          restore-keys: |
-            spot-full-history-v3-
-
       - name: Restore live signal ledger (for scoreboard and circuit breaker)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null || echo "No durable ledger release yet."
 
-      - name: Restore backup Spot data lake from GitHub Release if cache missed
-        if: steps.lake-cache.outputs.cache-hit != 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ ! -f data_lake/spot_manifest.json ]; then
-            if gh release download ml-data-lake-spot --pattern "spot_data_lake.tar.gz" --clobber 2>/dev/null; then
-              mkdir -p data_lake
-              tar -xzf spot_data_lake.tar.gz -C data_lake
-              rm -f spot_data_lake.tar.gz
-              echo "Restored data_lake from ml-data-lake-spot release backup."
-            else
-              echo "No Spot release backup found; performing initial full-history Binance Vision ingestion."
-            fi
-          fi
-
-      - name: Sync incremental Spot Parquet lake (Binance Vision)
-        run: |
-          FLAGS=""
-          if [ ! -f data_lake/.extended_backfill_done ]; then
-            FLAGS="--backfill"
-          fi
-          .venv-ml/bin/python data_lake.py --market spot --years 10 --timeframes 1h 4h --concurrency 24 $FLAGS
-          touch data_lake/.extended_backfill_done
+      - name: Build a job-local historical archive
+        run: .venv-ml/bin/python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
 
       - name: Run 10Y Purged Walk-Forward Training & Integrity Gate
         env:
@@ -124,24 +93,9 @@ jobs:
         with:
           name: weekly-ml-research
           path: |
-            research_report.json
             universe_report.json
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Back up Spot Parquet lake to rolling GitHub Release (ml-data-lake-spot)
-        if: ${{ github.repository == 'Rohanr007/binance_signal_scanner' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [ -f data_lake/spot_manifest.json ]; then
-            tar -czf spot_data_lake.tar.gz -C data_lake spot_klines funding spot_manifest.json .extended_backfill_done 2>/dev/null || tar -czf spot_data_lake.tar.gz -C data_lake spot_klines funding spot_manifest.json
-            if ! gh release view ml-data-lake-spot >/dev/null 2>&1; then
-              gh release create ml-data-lake-spot --title "Spot Parquet Data Lake" --notes "Rolling compressed Binance Vision Spot Parquet lake (1h/4h) and historical funding rates (auto-updated weekly)."
-            fi
-            gh release upload ml-data-lake-spot spot_data_lake.tar.gz --clobber
-            rm -f spot_data_lake.tar.gz
-          fi
 
       - name: Commit promoted Champion ML artifacts (never touches best_config.json)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
