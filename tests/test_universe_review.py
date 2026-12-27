@@ -30,10 +30,12 @@ def test_weekly_refit_excludes_late_and_unresolved_results():
 
 def test_only_completed_delivered_fills_train_error_estimate_once():
     r = dict(watch_enabled=True, filled=True, status="LOSS", r=-1., expected_r=.2,
-             resolved_at=START/1e9-100, sym="BTCUSDT", bar_ts="x", tf="1h", dir="LONG")
+             resolved_at=START/1e9-100, sym="BTCUSDT", bar_ts="x", tf="1h", dir="LONG",
+             model_fingerprints={"ensemble":"same"})
     rows = [r, r, dict(r, sym="A", watch_enabled=False), dict(r, sym="B", resolved_at=START/1e9),
             dict(r, sym="C", status="OPEN"), dict(r, sym="D", expected_r=np.nan)]
-    out = feedback({"__ledger__":rows}, START)
+    assert feedback({"__ledger__":rows}, START)["trailing_fills"] == 0
+    out = feedback({"__ledger__":rows}, START, "same")
     assert out["last_week_fills"] == out["trailing_fills"] == 1
     assert -.04 < out["experimental_bias_r"] < 0
     assert feedback({}, START)["experimental_bias_r"] is None
