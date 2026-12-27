@@ -1323,7 +1323,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "tp2": round(sig.tp2, 6),
         "funding_rate_8h": round((sig.funding_rate_pct or 0.0) / 100.0, 6),
         "funding_z": round(sig.funding_z, 3),
-        "funding_source": sig.funding_source,
+        "funding_source": getattr(sig, "funding_source", "none"),
         "risk_pct": sig.risk_pct,
         "limit_entry": True,
         "full_minutes_only": True,
