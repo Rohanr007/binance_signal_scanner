@@ -86,6 +86,7 @@ from signal_core import (
     DEFAULT_TP3_R,
     ENTRY_MAKER_COST,
     ENTRY_TAKER_COST,
+    EXPIRY_TAKER_COST,  # Re-exported for existing ledger consumers.
     MIN_BREAKOUT_SCORE,
     MIN_PULLBACK_SCORE,
     MIN_SR_ROOM_R_PULLBACK,
@@ -835,13 +836,14 @@ def format_signal_card(s: TradeSignal) -> str:
     tf_badge = "4H SWING" if tf_lo == "4h" else ("1H+4H" if tf_lo == "1h+4h" else s.timeframe.upper())
     htf_lbl = "1D" if tf_lo == "4h" else "4H"
     stop_distance = abs(s.entry - s.stop_loss)
+    pullback_sign = "-" if s.direction == "LONG" else "+"
     def target_r(target: float) -> str:
         if not math.isfinite(stop_distance) or stop_distance <= 0 or not math.isfinite(target):
             return "—"
         return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     head = (f"{emoji} <b>{s.direction} · {_html_escape(s.symbol)} · {tf_badge}</b>\n"
             f"{_html_escape(s.setup_type)}{regime_part} · {_html_escape(s.grade)} {s.score} · {s.leverage}x isolated\n\n"
-            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  ({DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  ({pullback_sign}{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
             f"Band  <code>{_fmt_price(s.entry_low, dec)} – {_fmt_price(s.entry_high, dec)}</code>\n"
             f"🛑 <b>STOP</b>  <code>{_fmt_price(s.stop_loss, dec)}</code>  (−{s.stop_pct:.2f}%)\n"
             f"Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk)\n"
