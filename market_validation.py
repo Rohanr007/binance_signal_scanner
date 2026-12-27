@@ -11,8 +11,13 @@ def drift(train, hold, model):
         if len(a)<200 or len(b)<200 or not np.isfinite(a).all() or not np.isfinite(b).all(): return None
         if np.ptp(a)==0:
             return 0.0 if np.all(b==a[0]) else None
-        edges=np.unique(np.quantile(a,np.linspace(0,1,11)))[1:-1]
-        edges=np.r_[-np.inf,edges,np.inf]
+        # Keep the outer reference cuts. With binary or tied inputs, discarding
+        # both endpoints can leave a single bin and mask even a full reversal.
+        cuts = np.unique(np.quantile(a, np.linspace(0, 1, 11)))
+        upper = np.nextafter(cuts[-1], np.inf)
+        if not np.isfinite(upper):
+            return None
+        edges = np.r_[-np.inf, cuts, upper, np.inf]
         x=np.histogram(a,bins=edges)[0]+.5
         y=np.histogram(b,bins=edges)[0]+.5
         x=x/x.sum(); y=y/y.sum()
