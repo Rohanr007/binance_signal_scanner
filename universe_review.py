@@ -190,6 +190,8 @@ def render(report):
         m = book["stats"]
         rows.append(f'| {label} | {m.get("fills", 0)} | {pct(m.get("win_pct"))} | '
                     f'{pct(m.get("return_pct"))} | {pct(m.get("max_dd_pct"))} | {book["status"]} |')
+    rows.append("\nSource · [Binance Vision](https://data.binance.vision/) · Derived statistics · "
+                "[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)")
     return "\n".join(rows) + "\n"
 
 
@@ -230,11 +232,12 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
     print("WEEKLY", json.dumps({k:v for k,v in report.items() if k not in ("fits", "results")}), flush=True)
     split = pd.Timestamp("2026-05-01T00:00Z").value
     masks = {n:np.array([t["symbol"] in ranks[w][:n] for t,w in zip(valid,weeks)])
-             for n in (5, 10, 15, 30)}
+             for n in (5, 10, 15, 20, 30)}
     # Keep the original, unfiltered 30-pair universe as the matched control.
     masks["all"] = np.ones(len(dates), dtype=bool)
     for name, rows, values, risk in (
         ("incumbent", valid, champion, baseline),
+        ("lower_risk", valid, champion, half),
         ("agreement", alt, np.minimum(fixed, light), half),
         ("weekly_ridge", alt, weekly, half),
         ("weekly_agreement", alt, np.minimum(weekly, light), half),
@@ -253,7 +256,11 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
                 result[label]["last_entry"] = at(run["taken"][-1]["entry_ts"]) if run["taken"] else None
             report["results"][f"{name}_{n}"] = result
             print("UNIVERSE", name, n, json.dumps(result, allow_nan=False), flush=True)
-    report["next_fit"] = fit_next(records, boundary)
+    # Do not distribute fitted models, features or weights in a public artifact.
+    fit = fit_next(records, boundary)
+    report["next_fit"] = {k:fit[k] for k in ("week", "training_rows", "latest_training_entry", "research_only")}
+    report["source"] = "Binance Vision historical data. Derived research statistics. CC BY-NC-SA 4.0."
+    report["license"] = "https://creativecommons.org/licenses/by-nc-sa/4.0/"
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as file:

@@ -8,11 +8,15 @@ from signal_core import check_portfolio_risk_gate
 
 
 def test_projected_stop_accounts_for_open_risk_and_current_equity():
-    assert check_portfolio_risk_gate("LONG", [], 0, 14.7)[0]
-    assert not check_portfolio_risk_gate("LONG", [], 0, 14.8)[0]
-    assert not check_portfolio_risk_gate("LONG", ["SHORT"], 0, 14.7, open_pre_tp1_risks=[.005])[0]
-    assert not check_portfolio_risk_gate("LONG", [], 0, 14.99)[0]
+    assert check_portfolio_risk_gate("LONG", [], 0, 11.8)[0]
+    assert not check_portfolio_risk_gate("LONG", [], 0, 11.9)[0]
+    assert not check_portfolio_risk_gate("LONG", ["SHORT"], 0, 11.8, open_pre_tp1_risks=[.005])[0]
+    assert not check_portfolio_risk_gate("LONG", [], 0, 12.0)[0]
     assert not check_portfolio_risk_gate("LONG", [], -3, 0)[0]
+    assert check_portfolio_risk_gate("SHORT", [], 0, 8)[2] == pytest.approx(.00125)
+    assert check_portfolio_risk_gate("LONG", [], 0, 8, timeframe="4h")[2] == pytest.approx(.000625)
+    # At 11.88%, one plain stop would fit. Fees and slippage reserve must veto.
+    assert not check_portfolio_risk_gate("LONG", [], 0, 11.88)[0]
 
 
 @pytest.mark.parametrize("invalid", [math.nan, math.inf, -1])
