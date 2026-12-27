@@ -128,3 +128,19 @@ def test_response_age_alone_cannot_validate_a_feed():
     stats = diagnose(payload,"BTC",None,t)
     assert stats["response_age_s"] == 0 and not stats["usable_for_trading"]
     assert not stats["event_time_provided"] and not stats["contract_id_match"]
+
+
+def test_shared_end_is_exclusive_and_buffer_is_decided_before_outcome():
+    from native_replay import matched_results
+    # 1% ATR and a 2 ATR stop imply an extra 0.05R round trip.
+    choices = [row(-1), row(0, edge=.05), row(1, edge=.061, r=-1.), row(2)]
+    books = {"spot": (T+5*DAY, choices), "futures": (T+2*DAY, choices)}
+    result = matched_results(books, [5])
+    assert result["promotion_allowed"] is False
+    for market in result["markets"].values():
+        assert market["standard"][5]["base"]["fills"] == 2
+        assert market["buffered"][5]["base"]["fills"] == 1
+        assert market["buffered"][5]["base"]["avg_r"] == -1.
+        assert market["buffered"][5]["stress"]["fills"] == 1
+    with unittest.TestCase().assertRaises(ValueError):
+        matched_results({"spot": books["spot"]})

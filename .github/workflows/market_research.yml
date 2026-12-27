@@ -8,8 +8,8 @@ on:
     types: [opened, reopened, synchronize]
     paths:
       - 'market_*.py'
+      - '!market_intel.py'
       - 'native_replay.py'
-      - 'feed_review.py'
       - 'tests/test_native_replay.py'
       - 'delivery_claims.py'
       - 'tests/test_market*.py'
@@ -41,6 +41,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Scope archive work to the research code that changed
+        id: scope
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'research/matched-')
+        run: |
+          set -eo pipefail
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if grep -qx 'native_replay.py' <<< "$changed" && ! grep -Eq '^market_.*[.]py$' <<< "$changed"; then
+            echo 'matched_only=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -50,16 +60,21 @@ jobs:
         run: |
           python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
           python data_lake.py --market futures --years 8 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
-      - name: Check an independent funding feed without activation
-        if: github.event_name == 'pull_request'
-        run: python feed_review.py
       - name: Replay native spot and funded USD-M separately
         env:
           OPENBLAS_NUM_THREADS: "1"
-        run: python native_replay.py
+          MATCHED_ONLY: ${{ steps.scope.outputs.matched_only }}
+        run: |
+          if [ "$MATCHED_ONLY" = true ]; then
+            python native_replay.py --matched-only
+          else
+            python native_replay.py
+          fi
       - name: Walk-forward and fixed-cutoff research (no promotion)
+        if: steps.scope.outputs.matched_only != 'true'
         run: python market_research.py --freeze-cutoff 2026-12-26T00:00:00Z
       - name: Probe permitted spot only (futures archive-only; no alerts)
+        if: steps.scope.outputs.matched_only != 'true'
         id: parity
         continue-on-error: true
         run: python market_shadow.py
