@@ -8,6 +8,9 @@ on:
     types: [opened, reopened, synchronize]
     paths:
       - 'market_*.py'
+      - 'native_replay.py'
+      - 'feed_review.py'
+      - 'tests/test_native_replay.py'
       - 'delivery_claims.py'
       - 'tests/test_market*.py'
       - 'tests/test_delivery_claims.py'
@@ -33,7 +36,7 @@ jobs:
          github.event.workflow_run.conclusion == 'success' &&
          github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,8 +48,15 @@ jobs:
       - run: python -m pytest -q tests
       - name: Download native public archives only (no REST tail contamination)
         run: |
-          python data_lake.py --market spot --years 6 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 8 --no-rest-tail
-          python data_lake.py --market futures --years 6 --symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT --timeframes 1h 4h --concurrency 8 --no-rest-tail
+          python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
+          python data_lake.py --market futures --years 8 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
+      - name: Check an independent funding feed without activation
+        if: github.event_name == 'pull_request'
+        run: python feed_review.py
+      - name: Replay native spot and funded USD-M separately
+        env:
+          OPENBLAS_NUM_THREADS: "1"
+        run: python native_replay.py
       - name: Walk-forward and fixed-cutoff research (no promotion)
         run: python market_research.py --freeze-cutoff 2026-12-26T00:00:00Z
       - name: Probe permitted spot only (futures archive-only; no alerts)
@@ -58,6 +68,7 @@ jobs:
         with:
           name: dedicated-market-research
           path: |
+            native_replay.json
             market_research_summary.json
             challenger_metrics.json
             market_shadow_summary.json
