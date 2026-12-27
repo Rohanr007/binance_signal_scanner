@@ -44,11 +44,13 @@ jobs:
           fetch-depth: 2
       - name: Scope archive work to the research code that changed
         id: scope
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'research/matched-')
+        if: github.event_name == 'pull_request'
         run: |
           set -eo pipefail
           changed=$(git diff --name-only HEAD^1 HEAD)
-          if grep -qx 'native_replay.py' <<< "$changed" && ! grep -Eq '^market_.*[.]py$' <<< "$changed"; then
+          if grep -qx 'market_validation.py' <<< "$changed" && ! grep -Evq '^(market_validation[.]py|tests/.*|[.]github/workflows/market_research[.]yml)$' <<< "$changed"; then
+            echo 'drift_only=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_HEAD_REF" == research/matched-* ]] && grep -qx 'native_replay.py' <<< "$changed" && ! grep -Eq '^market_.*[.]py$' <<< "$changed"; then
             echo 'matched_only=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/setup-python@v5
@@ -57,10 +59,17 @@ jobs:
       - run: python -m pip install -r requirements-ml.txt pytest
       - run: python -m pytest -q tests
       - name: Download native public archives only (no REST tail contamination)
+        env:
+          DRIFT_ONLY: ${{ steps.scope.outputs.drift_only }}
         run: |
-          python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
-          python data_lake.py --market futures --years 8 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail
+          symbols=()
+          if [ "$DRIFT_ONLY" = true ]; then
+            symbols=(--symbols BTCUSDT ETHUSDT SOLUSDT XRPUSDT BNBUSDT)
+          fi
+          python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail "${symbols[@]}"
+          python data_lake.py --market futures --years 8 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail "${symbols[@]}"
       - name: Replay native spot and funded USD-M separately
+        if: steps.scope.outputs.drift_only != 'true'
         env:
           OPENBLAS_NUM_THREADS: "1"
           MATCHED_ONLY: ${{ steps.scope.outputs.matched_only }}
@@ -74,7 +83,7 @@ jobs:
         if: steps.scope.outputs.matched_only != 'true'
         run: python market_research.py --freeze-cutoff 2026-12-26T00:00:00Z
       - name: Probe permitted spot only (futures archive-only; no alerts)
-        if: steps.scope.outputs.matched_only != 'true'
+        if: steps.scope.outputs.matched_only != 'true' && steps.scope.outputs.drift_only != 'true'
         id: parity
         continue-on-error: true
         run: python market_shadow.py
