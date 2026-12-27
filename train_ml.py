@@ -1,4 +1,4 @@
-"""5-year Binance Spot weekly multi-model Net-R trainer (Linear, LightGBM, XGBoost, MLP, 1D TCN).
+"""Extended-history Binance Spot weekly Net-R trainer (Ridge, LightGBM, XGBoost, MLP, 1D TCN).
 
 Guarantees:
   - Uses Binance Spot (`market="spot"`, `spot_klines/`) identically to the live scanner,
@@ -11,7 +11,7 @@ Guarantees:
   - Never switches automatically to rules-only: keeps `ml_enabled=True` and flags clearly
     inside the weekly Telegram scoreboard if ML trails the rules baseline.
   - Never compares models on data either trained on: compares Champion vs Challenger
-    strictly past `max(train_end_ts) + 48h embargo`, plus live shadow confirmation.
+    after both training windows and a 192h embargo with 4h bars, plus forward confirmation.
   - Never overwrites private `best_config.json`.
 """
 
@@ -74,6 +74,7 @@ from model_registry import (
     compute_time_decay_weights,
     evaluate_promotion_gate,
     load_registry,
+    paired_shadow_scoreboard,
     promote_champion,
     purged_walk_forward_folds,
     record_rejection,
@@ -89,6 +90,7 @@ from signal_core import (
     DEFAULT_TP2_R,
     DEFAULT_TP3_R,
     MAX_ATR_PCT_BY_TF,
+    MAX_ALERTS_PER_SCAN,
     PortfolioRiskConfig,
     check_portfolio_risk_gate,
     compute_indicator_frame,
@@ -246,6 +248,27 @@ def _prepare_funding_features(
     )
 
 
+def _outcome_coverage(ts, interval, horizon, settlements):
+    """Check all outcome bars and funding coverage independently of predictions."""
+    if horizon < 1:
+        raise ValueError("Expected positive holding horizon")
+    start = ts[:-horizon] + interval
+    end = ts[horizon:] + interval
+    gaps = np.r_[0, np.cumsum(np.diff(ts) != interval)]
+    ok = gaps[horizon:] == gaps[:-horizon]
+    if settlements is None:
+        return ok
+    if not len(settlements):
+        return np.zeros_like(ok)
+    left = np.searchsorted(settlements, start, side="right") - 1
+    right = np.searchsorted(settlements, end, side="left")
+    # Some historical contracts settle more often than every eight hours.
+    diff = np.diff(settlements)
+    bad = np.r_[0, np.cumsum((diff <= 0) | (diff > 12 * 3600 * 10**9))]
+    valid = (left >= 0) & (right < len(settlements))
+    return ok & valid & (bad[np.minimum(right, len(bad)-1)] == bad[np.maximum(left, 0)])
+
+
 def compute_uniqueness_weights(
     entry_ts_ns: np.ndarray,
     exit_ts_ns: np.ndarray,
@@ -401,7 +424,13 @@ def build_dataset_for_pair(
     records: list[dict[str, Any]] = []
     n = len(df)
     i = 205
-    while i + max_hold + 1 < n:
+    # Reject the whole observation window if its outcome could run past
+    # the funding archive or encounter a candle gap. Never filter by realized exit.
+    coverage = _outcome_coverage(ts_ns, tf_ns, max_hold, fund_ts if include_funding_features else None)
+    while i + max_hold < n:
+        if not coverage[i]:
+            i += 1
+            continue
         # Reserve a complete outcome window and require current funding features.
         if include_funding_features and not np.isfinite([fund_rate_a[i], fund_z_a[i]]).all():
             i += 1
@@ -602,7 +631,7 @@ def run_portfolio_simulation(
     risk_cfg: PortfolioRiskConfig | None = None,
     enforce_limits: bool = True,
 ) -> dict[str, Any]:
-    """Chronological portfolio backtest enforcing ALL live risk/concurrency/same-symbol/daily-stop/DD limits."""
+    """Chronological approximation. Hold a symbol slot until its modeled exit."""
     cfg = risk_cfg or PortfolioRiskConfig(risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT)
     if not records:
         return {"metrics": compute_oos_metrics(np.array([]), np.array([]), np.array([]), np.array([]), threshold=threshold), "taken": [], "breakdowns": {}}
@@ -643,10 +672,16 @@ def run_portfolio_simulation(
     taken: list[dict[str, Any]] = []
     day_ns = 86_400 * 1_000_000_000
 
+    batch_ts, batch_size = None, 0
     for idx in order:
         rec = recs_m[idx]
         et = int(rec["entry_ts"])
         xt = int(rec["exit_ts"])
+
+        if et != batch_ts:
+            batch_ts, batch_size = et, 0
+        if enforce_limits and batch_size >= MAX_ALERTS_PER_SCAN:
+            continue
 
         # Settle all positions closed on or before this entry timestamp
         while active_heap and active_heap[0][0] <= et:
@@ -682,6 +717,7 @@ def run_portfolio_simulation(
             eff_risk = cfg.risk_per_trade_4h_pct if tf_k == "4h" else cfg.risk_per_trade_pct
 
         heapq.heappush(active_heap, (xt, sym, rec["dir"], float(rec["r"]), eff_risk))
+        batch_size += 1
         taken.append({**rec, "eff_risk_pct": eff_risk * 100.0})
 
     while active_heap:
@@ -746,6 +782,32 @@ def run_portfolio_simulation(
             "by_month": _group("month"),
         },
     }
+
+
+def _matched_replay(records, scores, threshold, stressed):
+    """Re-run exposure limits after adding 0.05R per fill to both portfolios."""
+    if not finite_real(threshold) or not np.isfinite(scores).all():
+        raise ValueError("Invalid frozen model scores or threshold")
+    run = run_portfolio_simulation(records, scores, threshold=threshold)
+    stress = run_portfolio_simulation(stressed, scores, threshold=threshold)["metrics"]
+    m = run["metrics"]
+    m.update(comparison_window=[int(records[0]["entry_ts"]), int(records[-1]["entry_ts"]), len(records)],
+             stress_return_pct=stress.get("portfolio_return_pct"),
+             stress_dd_pct=stress.get("portfolio_dd_unrounded_pct"),
+             stress_profit_factor=stress.get("profit_factor"),
+             stress_avg_r=stress.get("avg_r_per_filled"),
+             stress_fills=stress.get("filled_trades", 0))
+    # Daily returns include flat days, use exit time and the effective size per fill.
+    # Both portfolios have the same calendar even after a drawdown stop.
+    day = 86_400 * 1_000_000_000
+    start = int(records[0]["entry_ts"]) // day
+    daily = np.ones(max(int(r["exit_ts"]) for r in records) // day - start + 1)
+    for row in run["taken"]:
+        daily[int(row["exit_ts"]) // day - start] *= 1 + row["r"] * row["eff_risk_pct"] / 100
+    daily -= 1
+    std = daily.std(ddof=1) if len(daily) > 1 else 0.
+    m["sharpe"] = round(float(daily.mean() / std * np.sqrt(365)), 4) if std > 1e-12 else 0.
+    return run
 
 
 def _fit_lgbm_model(
@@ -1001,10 +1063,13 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
             "───────────────────────────",
             _row("Sharpe", f"{float(cp.get('sharpe', 0.0)):.2f}" if cp else "N/A", f"{float(ch.get('sharpe', 0.0)):.2f}"),
             _row("PF", f"{float(cp.get('profit_factor', 0.0)):.2f}" if cp else "N/A", f"{float(ch.get('profit_factor', 0.0)):.2f}"),
-            _row("WinRate", f"{float(cp.get('win_rate_pct', 0.0)):.1f}%" if cp else "N/A", f"{float(ch.get('win_rate_pct', 0.0)):.1f}%"),
-            _row("Avg R", f"{float(cp.get('avg_r', 0.0)):+.3f}" if cp else "N/A", f"{float(ch.get('avg_r', 0.0)):+.3f}"),
+            _row("Fill wins", *[f"{m['filled_win_rate_pct']:.1f}%" if finite_real(m.get('filled_win_rate_pct')) else "N/A" for m in (cp, ch)]),
+            _row("R/fill", *[f"{m['avg_r_per_filled']:+.3f}" if finite_real(m.get('avg_r_per_filled')) else "N/A" for m in (cp, ch)]),
+            _row("Return", *[f"{m['portfolio_return_pct']:+.2f}%" if finite_real(m.get('portfolio_return_pct')) else "N/A" for m in (cp, ch)]),
+            _row("Stress", *[f"{m['stress_return_pct']:+.2f}%" if finite_real(m.get('stress_return_pct')) else "N/A" for m in (cp, ch)]),
+            _row("Stress DD", *[f"{m['stress_dd_pct']:.2f}%" if finite_real(m.get('stress_dd_pct')) else "N/A" for m in (cp, ch)]),
             _row("Max DD", f"{float(cp.get('portfolio_max_dd_pct', cp.get('max_dd_pct', 0.0))):.1f}%" if cp else "N/A", f"{float(ch.get('portfolio_max_dd_pct', ch.get('max_dd_pct', 0.0))):.1f}%"),
-            _row("Trades", f"{int(cp.get('trades', 0))}" if cp else "N/A", f"{int(ch.get('trades', 0))}"),
+            _row("Fills", *[str(m.get("filled_trades", "N/A")) for m in (cp, ch)]),
         ]
     )
 
@@ -1083,7 +1148,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         else ""
     )
     underperf_line = (
-        "⚠️ <b>ML UNDERPERFORMING RULES BASELINE</b> — ML kept ON per standing preference; review shadow scoreboard.\n"
+        "⚠️ <b>ML UNDERPERFORMING RULES BASELINE</b> · Review the shadow scoreboard.\n"
         if underperf
         else ""
     )
@@ -1125,6 +1190,7 @@ def format_retrain_digest(manifest: dict[str, Any]) -> str:
         f"🗄️ <b>Spot Lake:</b> <code>{n_sym}</code> pairs · <code>{n_candles:,}</code> bars (+{n_new:,})\n"
         f"   Funding <code>{n_fr:,}</code> · Gaps <code>{n_gaps}</code> · <code>{d_min}→{d_max}</code>\n\n"
         f"<pre>{html.escape(table)}</pre>\n"
+        f"<i>51% win target · 12% drawdown cap · stress adds 0.05R per fill</i>\n"
         f"{rules_line}{ho_block}{tf_block}{sh_block}"
         f"📉 PSI pred <code>{(format(psi['pred_psi'], '.3f') if psi.get('pred_psi') is not None else 'N/A')}</code> · "
         f"feat <code>{(format(psi['mean_feature_psi'], '.3f') if psi.get('mean_feature_psi') is not None else 'N/A')}</code> · "
@@ -1347,8 +1413,7 @@ def train_and_validate(
     te_mask = entry_ts >= eval_cutoff_ts
     te_indices = np.where(te_mask)[0]
     if len(te_indices) < 50:
-        te_indices = np.arange(split_oos, len(X))
-        champ_eval_model = None
+        raise RuntimeError("Insufficient paired holdout after Champion embargo. Retain incumbent.")
 
     X_te = X[te_indices]
     S_te = S[te_indices]
@@ -1356,16 +1421,24 @@ def train_and_validate(
 
     cv_folds = purged_walk_forward_folds(et_dev, xt_dev, n_folds=4, embargo_ns=embargo_ns)
     if not cv_folds:
-        cv_folds = purged_walk_forward_folds(et_dev, xt_dev, n_folds=2, embargo_ns=0)
+        cv_folds = purged_walk_forward_folds(et_dev, xt_dev, n_folds=2, embargo_ns=embargo_ns)
+    if len(cv_folds) < 2:
+        raise RuntimeError("Insufficient purged walk-forward folds. Retain incumbent.")
 
     champ_tuning = _load_champion_tuning(champ_eval_model)
+    # Uniqueness and time decay depend on the training window, not the hyperparameters.
+    # Cache only within this run and never include validation rows in the weights.
+    fold_weights = [
+        compute_sample_weights(et_dev[tr], xt_dev[tr], sym_dev[tr], half_life_days=half_life_days)
+        for tr, _ in cv_folds
+    ]
 
     # 1. Tune regularized Ridge & tree depth strictly inside DEV purged walk-forward CV (Net-R MSE)
     best_l2, best_lin_rmse = 500.0, float("inf")
     for reg_val in (250.0, 500.0, 1000.0):
         rmses = []
-        for tr_idx, va_idx in cv_folds:
-            sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
+        for f_id, (tr_idx, va_idx) in enumerate(cv_folds):
+            sw = fold_weights[f_id].copy()
             m = PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=reg_val)
             rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - m.predict_raw_batch(X_dev[va_idx])) ** 2))))
         mr = float(np.mean(rmses))
@@ -1379,8 +1452,8 @@ def train_and_validate(
     best_tree_cfg, best_gb_rmse = tree_grid[0], float("inf")
     for cfg in tree_grid:
         rmses = []
-        for tr_idx, va_idx in cv_folds:
-            sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
+        for f_id, (tr_idx, va_idx) in enumerate(cv_folds):
+            sw = fold_weights[f_id].copy()
             gb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, cfg)
             rmses.append(float(np.sqrt(np.mean((r_dev[va_idx] - gb.predict_raw_batch(X_dev[va_idx])) ** 2))))
         mr = float(np.mean(rmses))
@@ -1407,7 +1480,7 @@ def train_and_validate(
     oof: dict[str, list[np.ndarray]] = {k: [] for k in BASE_MODEL_ORDER}
     oof_r_list, oof_fid_list = [], []
     for f_id, (tr_idx, va_idx) in enumerate(cv_folds):
-        sw = compute_sample_weights(et_dev[tr_idx], xt_dev[tr_idx], sym_dev[tr_idx], half_life_days=half_life_days)
+        sw = fold_weights[f_id]
         es = max(10, int(len(tr_idx) * 0.85))
         oof["linear"].append(PureNumpyLinear().fit(X_dev[tr_idx], r_dev[tr_idx], sample_weight=sw, l2_reg=float(clamped_params["l2_reg"])).predict_raw_batch(X_dev[va_idx]))
         m_lgb, _ = _fit_lgbm_reg_model(X_dev[tr_idx], r_dev[tr_idx], sw, tree_params_clamped)
@@ -1503,20 +1576,29 @@ def train_and_validate(
         metadata={"task": "regression", "ml_enabled": True},
     )
 
+    # Evaluate the same quantized model that would actually be saved for inference.
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td) / "candidate.json"
+        oos_challenger.save(tmp)
+        oos_challenger = MLMetaRanker.load(tmp)
+    if not oos_challenger.is_regression or not oos_challenger.loaded:
+        raise RuntimeError("Could not verify exported candidate")
+
     # 4. Evaluate ALL 5 models + active ensemble + rules baseline on strictly unseen holdout
     rules_port = run_portfolio_simulation(te_records, scores=None, threshold=0.0, enforce_limits=True)
     rules_oos = rules_port["metrics"]
     te_preds_all = oos_challenger.predict_all_models_batch(X_te, S=S_te)
     model_holdout_board: dict[str, dict[str, Any]] = {}
     for mname in BASE_MODEL_ORDER:
-        if mname in te_preds_all:
+        if mname in te_preds_all and mname != active_model_name:
             model_holdout_board[mname] = run_portfolio_simulation(
                 te_records, scores=te_preds_all[mname], threshold=model_thresholds[mname], enforce_limits=True
             )["metrics"]
-    p_te_ch = oos_challenger.predict_expected_r_batch(X_te, S=S_te)
-    chall_port = run_portfolio_simulation(te_records, scores=p_te_ch, threshold=eval_th, enforce_limits=True)
+    p_te_ch = te_preds_all[active_model_name]
+    stressed = [dict(t, r=t["r"] - .05, y=int(t["r"] > .05)) if t["filled"] else t for t in te_records]
+    chall_port = _matched_replay(te_records, p_te_ch, eval_th, stressed)
     challenger_oos = chall_port["metrics"]
-    model_holdout_board["ensemble"] = challenger_oos
+    model_holdout_board[active_model_name] = challenger_oos
     model_holdout_board["rules_only"] = rules_oos
 
     p_dev_ch = oos_challenger.predict_expected_r_batch(X_dev, S=S_dev)
@@ -1535,15 +1617,20 @@ def train_and_validate(
     psi_stats = compute_psi_against_profile(ref_profile, X_te, p_te_ch)
 
     champion_oos: dict[str, Any] | None = None
-    if champ_eval_model is not None:
-        p_te_cp = (
-            champ_eval_model.predict_expected_r_batch(X_te, S=S_te)
-            if champ_eval_model.is_regression
-            else champ_eval_model.predict_proba_batch(X_te)
-        )
-        champ_th = float(champ_eval_model.metadata.get("eval_threshold", eval_th))
-        champ_port = run_portfolio_simulation(te_records, scores=p_te_cp, threshold=champ_th, enforce_limits=True)
-        champion_oos = champ_port["metrics"]
+    incumbent = None
+    if champ_eval_model is not None and champ_train_end_ts and champ_eval_model.is_regression:
+        # The registered snapshot must identify today's calling weights and threshold.
+        live = MLMetaRanker.load(save_path)
+        slot = champ_eval_model.active_model_name
+        fp = champ_eval_model.model_fingerprints().get(slot)
+        champ_th = champ_eval_model.metadata.get("eval_threshold")
+        live_th = live.metadata.get("eval_threshold")
+        if (fp and live.active_model_name == slot and live.model_fingerprints().get(slot) == fp
+                and finite_real(champ_th) and finite_real(live_th)
+                and max(MIN_ENTRY_R, champ_th) == max(MIN_ENTRY_R, live_th)):
+            incumbent = (slot, fp, max(MIN_ENTRY_R, champ_th))
+            p_te_cp = champ_eval_model.predict_expected_r_batch(X_te, S=S_te)
+            champion_oos = _matched_replay(te_records, p_te_cp, incumbent[2], stressed)["metrics"]
 
     # Standing Preference #1: NEVER disable ML automatically; warn loudly if underperforming rules!
     ml_beats_rules = (
@@ -1558,13 +1645,7 @@ def train_and_validate(
         hard_max_dd_pct=12.0,
         min_oos_trades=max(30, min(120, int(len(X_te) * 0.02))),
     )
-    shadow_check_key = active_model_name if active_model_name in BASE_MODEL_ORDER else "ensemble"
-    fingerprint = oos_challenger.model_fingerprints().get(shadow_check_key)
-    exact_shadow_board = (
-        compute_live_shadow_scoreboard(st_raw, exact_model=(shadow_check_key, fingerprint))
-        if fingerprint
-        else {}
-    )
+    exact_shadow_board = paired_shadow_scoreboard(st_raw, incumbent, (active_model_name, calling_fp, eval_th))
     gcfg.require_profit_targets = True
     gcfg.require_exact_shadow = True
     decision: GateDecision = evaluate_promotion_gate(
@@ -1574,7 +1655,7 @@ def train_and_validate(
         wf_positive_frac=wf_pos_frac,
         config=gcfg,
         shadow_scoreboard=exact_shadow_board,
-        candidate_model=shadow_check_key,
+        candidate_model="candidate",
     )
 
     top_features = _compute_top_features(
@@ -1588,7 +1669,7 @@ def train_and_validate(
     active_model_label = oos_challenger.active_components_label()
     retained_label = (
         champ_eval_model.active_components_label()
-        if (not decision.promoted and champ_eval_model is not None)
+        if ((dry_run or not decision.promoted) and champ_eval_model is not None)
         else active_model_label
     )
     now_dt = datetime.now(timezone.utc)
@@ -1601,7 +1682,9 @@ def train_and_validate(
         "train_end_ts": train_end_ts,
         "holdout_start_ts": holdout_start_ts,
         "eval_cutoff_ts": eval_cutoff_ts,
-        "promoted": bool(decision.promoted),
+        "promoted": bool(decision.promoted and not dry_run),
+        "passed_promotion_checks": bool(decision.promoted),
+        "incumbent_fingerprint": incumbent[1] if incumbent else None,
         "ml_enabled": True,  # Standing Preference #1: ML stays ON
         "ml_underperforming_rules": bool(not ml_beats_rules),
         "active_model": active_model_name,
@@ -1613,7 +1696,7 @@ def train_and_validate(
         "cv_candidates": cand_cv_summary,
         "shadow_gate_status": decision.shadow_status,
         "shadow_models_refreshed": False,
-        "verdict_summary": decision.summary,
+        "verdict_summary": ("Research checks passed. No promotion." if dry_run and decision.promoted else decision.summary),
         "gate_reasons": decision.reasons,
         "gate_deltas": decision.deltas,
         "active_version": reg_before.get("active_version"),
@@ -1636,7 +1719,7 @@ def train_and_validate(
         "live_timeframe_breakdown": live_tf_board,
         "live_shadow_scoreboard": live_shadow_board,
         "exact_candidate_shadow_scoreboard": exact_shadow_board,
-        "candidate_fingerprint": fingerprint,
+        "candidate_fingerprint": calling_fp,
         "psi": psi_stats,
         "candidate_reference_profiles_by_tf": reference_profiles_by_tf,
         "clamp_notes": clamp_notes,
