@@ -8,7 +8,7 @@ from signal_bot import _passes_stage2_quality_gate
 from train_ml import run_portfolio_simulation
 
 def candidate(edge, active=True, task="regression", tf="1h"):
-    return SimpleNamespace(timeframe=tf, direction="LONG", htf_bias="BULL", btc_bias="BULL",
+    return SimpleNamespace(score=70, grade="B", timeframe=tf, direction="LONG", htf_bias="BULL", btc_bias="BULL",
                            setup_type="Volume Breakout", sr_room_r=2., vol_ratio=2.,
                            atr_pct=.5, ml_active=active, ml_task=task, ml_prob=edge, expected_r=edge)
 

@@ -33,7 +33,7 @@ class EntryPolicyTests(unittest.TestCase):
 
     def test_live_gate(self):
         from signal_bot import _entry_veto, _passes_stage2_quality_gate
-        sig = SimpleNamespace(timeframe="1h", direction="LONG", htf_bias="BULL",
+        sig = SimpleNamespace(score=70, grade="B", timeframe="1h", direction="LONG", htf_bias="BULL",
                               btc_bias="BULL", setup_type="Volume Breakout", vol_ratio=5,
                               atr_pct=.1, ml_active=True, ml_task="regression")
         for edge, accepted in ((.00999, False), (.01, True), (.05, True)):
