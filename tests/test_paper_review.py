@@ -69,3 +69,44 @@ def test_short_stop_on_fill_bar_is_a_net_loss():
     assert done["rows"][0]["status"] == "LOSS"
     assert done["stats"]["max_dd_pct"] > .25
     assert done["stats"]["wins"] == 0 and done["stats"]["fills"] == 1
+
+
+def paired_idea(**overrides):
+    row = dict(idea(), grade="A", model_preds={"ensemble":.02,"xgb":.04},
+               model_fingerprints={"ensemble":"e","xgb":"x"})
+    return dict(row, **overrides)
+
+
+def match(state, ideas, bars=None, now=T, xgb="x"):
+    return paper.paired_books(state, ideas, bars or {}, now, {"ensemble":"e","xgb":xgb},
+                              "ensemble", .01, PortfolioRiskConfig(), 600, now)
+
+
+def test_independent_forward_exits_and_model_change():
+    original = paired_idea()
+    first = match({}, [original])
+    assert first[paper.CONTROL]["rows"][0]["tp1"] == 115
+    assert first[paper.XGB]["rows"][0]["tp1"] == 112
+    assert first[paper.XGB]["rows"][0]["risk_pct"] == .5
+    assert first == match(first, [original])
+    assert first[paper.XGB]["rows"] is not first[paper.CONTROL]["rows"]
+    other = paired_idea(sym="BTCUSDT")
+    changed = match(first, [other], xgb="new")
+    assert all(b["model_changed"] and len(b["rows"]) == 1 for b in changed.values())
+    gap = match(first, [other], now=T+120)
+    assert all(b["gap"] and len(b["rows"]) == 1 for b in gap.values())
+    bars = frame()
+    bars.loc[1,"high"] = 113
+    bars.loc[1,"low"] = 102
+    snapshot = match(first, [], {"ETHUSDT":bars}, T+120)
+    assert snapshot[paper.XGB]["rows"][0]["hit_tp1"]
+    assert not snapshot[paper.CONTROL]["rows"][0].get("hit_tp1")
+    assert original["tp1"] == 115
+
+
+def test_paired_models_can_decline_but_both_must_score():
+    assert not match({},[paired_idea(grade="C+",score=69)])
+    assert not match({},[paired_idea(model_preds={"ensemble":.03})])
+    assert not match({},[paired_idea(model_fingerprints={"ensemble":"old","xgb":"x"})])
+    single = paired_idea(model_preds={"ensemble":-.05,"xgb":.03})
+    assert set(match({},[single])) == {paper.XGB}

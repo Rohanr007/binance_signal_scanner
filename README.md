@@ -97,6 +97,18 @@ The terminal compares six challengers on setups scored by both sides with the sa
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
+### First-target experiment
+
+A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52369235158) compared the same entry window from October 2025 through November 2026. Results below are cumulative portfolio simulations at standard risk. Stress charges another 0.05R per fill and reruns the exposure decisions.
+
+| Policy | Fills | Net wins | Mean net R | Profit factor | Return | Max drawdown | Stressed return |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier floor of 65 | 1,071 | 46.03% | +0.0793 | 1.142 | +29.43% | 11.33% | −8.63% |
+| Champion, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
+| XGBoost, B or better, first target at 1.2R | 1,067 | 52.48% | +0.1033 | 1.210 | +41.51% | 11.10% | +22.31% |
+
+The last row was selected after reviewing multiple variations on the same history. The XGBoost score was trained on the original exits and serves only as an entry filter in this experiment. A separate forward study compares this 1.2R target with the Champion’s 1.5R target. Each simulated book keeps its own exposure and outcomes. Missing minute data or changed weights pause admissions. Neither book sends alerts. The dashboard’s standard XGBoost comparison uses the original exits, so it measures a different question. All results are modeled, and losses can exceed the historical drawdown.
+
 ### Context study
 
 On eligible scans, a separate model estimates net R and win probability from previously resolved, filled setups. It compares current conditions with similar past observations and halves the influence of each observation every 14 days. It abstains below 60 fills, below ten examples of either outcome or below 25 effective observations. Later results score the frozen predictions against the prior win rate using Brier loss. These forecasts cannot change entries, position sizing or promotions.
