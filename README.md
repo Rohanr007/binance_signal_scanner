@@ -4,7 +4,7 @@
 <h1 align="center">VECTOR</h1>
 <h3 align="center">Markets move. VECTOR observes.</h3>
 <p align="center"><strong>By Rohan Aditya</strong></p>
-<p align="center">AI/ML-powered crypto signal intelligence · research · live paper-trading analytics</p>
+<p align="center">AI/ML-powered crypto signal intelligence · research · live model portfolio analytics</p>
 
 <p align="center">
   <a href="https://vectorobserves.pages.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
@@ -27,7 +27,7 @@
 - XGBoost entry scoring with 1H and 4H analysis.
 - Closed-candle signals, confirmed delivery and minute replay.
 
-### Paper-trading terminal
+### Quantitative research terminal
 - Virtual $10,000 starting portfolio, equity curve, trade history and active positions.
 - Real Telegram-delivered setups only; live OKX spot reference prices.
 
@@ -40,7 +40,7 @@
 ## Public and private development
 
 ### Public VECTOR
-- Open signal intelligence, reproducible research and public paper-trading terminal.
+- Open signal intelligence, reproducible research and public quantitative research terminal.
 - Production Telegram signals and read-only modeled trade tracking.
 - No automatic real orders.
 
@@ -112,7 +112,7 @@ The operator selected XGBoost after comparing multiple variations on the same hi
 
 **New signals** take 50% at 1.2R and 50% at 2.5R. The stop moves to entry on the bar after the first target. The 3.5R level is a reference only. Each row keeps its own first target through final settlement. Earlier positions keep 1.5R. All open exposure and historical drawdown still count.
 
-The terminal compares entry models on the new 1.2R exits. A separate paper study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
+The terminal compares entry models on the new 1.2R exits. A separate simulation study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
 
 **Rollback** requires changing `LIVE_POLICY` in `production_policy.py` to `"registered"` and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
 
@@ -150,9 +150,9 @@ Read [the matched evaluation](https://github.com/Rohanr007/binance_signal_scanne
 
 ### Following a delivered setup
 
-Read **limit, stop, risk and validity** before the targets. Check the actual contract price on your exchange. Estimated liquidation and candle touches can differ from account activity. The scanner retains one-minute checks through expiry. A gap in required minutes defers affected decisions. Missing or stale BTC context or less than 85% candle coverage pauses new entries. Monitoring continues. Live entries require a current forming bar whose range has yet to touch the proposed limit. Depth comes from the named OKX book only. Scheduled logs omit the full alert card. Check access to the ledger and model files separately. At shadow capacity, the scanner counts skipped admissions and preserves existing observations. The logs separate `Delivered setups` for the current model from `Paired forecasts` and the paper study.
+Read **limit, stop, risk and validity** before the targets. Check the actual contract price on your exchange. Estimated liquidation and candle touches can differ from account activity. The scanner retains one-minute checks through expiry. A gap in required minutes defers affected decisions. Missing or stale BTC context or less than 85% candle coverage pauses new entries. Monitoring continues. Live entries require a current forming bar whose range has yet to touch the proposed limit. Depth comes from the named OKX book only. Scheduled logs omit the full alert card. Check access to the ledger and model files separately. At shadow capacity, the scanner counts skipped admissions and preserves existing observations. The logs separate `Delivered setups` for the current model from `Paired forecasts` and the simulation study.
 
-**Paper tracking only** · The [exit study](paper_review.py) keeps separate top-five and all-pair ledgers, up to 500 observations each. Both require LightGBM and Ridge to predict at least +0.010R. They use half risk, take 50% at 0.90R and target 2.50R on the remainder. Ranking reuses downloaded candles. Missing minutes or changed model fingerprints pause new observations. Search for `Paper agreement 0.9R` in the scanner logs.
+**Simulation tracking only** · The [exit study](paper_review.py) keeps separate top-five and all-pair ledgers, up to 500 observations each. Both require LightGBM and Ridge to predict at least +0.010R. They use half risk, take 50% at 0.90R and target 2.50R on the remainder. Ranking reuses downloaded candles. Missing minutes or changed model fingerprints pause new observations. Search for `Paper agreement 0.9R` in the scanner logs.
 
 Archive scores for the frozen pair of models were trained on the original exits. The earlier first target is a sensitivity test. Forward monitoring uses complete one-minute candles and a funding estimate. These ledgers cannot promote a model, issue alerts or place orders.
 
