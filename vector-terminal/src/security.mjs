@@ -60,3 +60,21 @@ export function publicFeed(m){
  const keys=["lastSuccess","lastAttempt","deliveredRows","rejected","status"];
  return Object.fromEntries(keys.map(k=>[k,m[k]??null]));
 }
+
+// Only bounded aggregate model results may cross the public boundary.
+export function publicArena(report){
+ const pairs={};
+ const validCount=x=>Number.isInteger(x)&&x>=0&&x<=100000;
+ const side=s=>{
+  if(!validCount(s?.fills)||!validCount(s?.wins)||s.wins>s.fills)return null;
+  if(s.fills&&(!Number.isFinite(s.mean)||Math.abs(s.mean)>1000))return null;
+  return {fills:s.fills,wins:s.wins,mean:s.fills?s.mean:null};
+ };
+ for(const key of ["lgbm","xgb","linear","ridge_refit","mlp","tcn"]){
+  const x=report?.pairs?.[key], live=side(x?.live),candidate=side(x?.candidate);
+  if(live&&candidate)pairs[key]={live,candidate};
+ }
+ if(!Object.keys(pairs).length)return null;
+ const count=report?.context?.matured??report?.matured;
+ return {pairs,matured:validCount(count)?count:null};
+}

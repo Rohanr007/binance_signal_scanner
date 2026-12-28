@@ -1,6 +1,6 @@
 import {normalize,performance,stage,SOURCE} from "./model.mjs";
 import {HTML,CSS,JS,ICON} from "./assets.mjs";
-import {SITE_ORIGIN,newSession,readSession,apiContextAllowed,obviousAutomation,visitorKey,publicTrade,publicFeed} from "./security.mjs";
+import {SITE_ORIGIN,newSession,readSession,apiContextAllowed,obviousAutomation,visitorKey,publicTrade,publicFeed,publicArena} from "./security.mjs";
 const DB_UPSERT="INSERT INTO trades(id,sent_at,resolved_at,stage,payload,observed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET resolved_at=excluded.resolved_at,stage=excluded.stage,payload=excluded.payload,observed_at=excluded.observed_at WHERE excluded.observed_at>=trades.observed_at AND excluded.stage>=trades.stage AND (excluded.payload<>trades.payload OR excluded.stage<>trades.stage)";
 const META_UPSERT="INSERT INTO feed_metadata(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload";
 const standard={
@@ -34,12 +34,13 @@ async function sync(env){
  try{
  const response=await fetchLedger();
  if(!response.ok)throw Error("Source returned HTTP "+response.status);
- const payload=normalize(JSON.parse(await boundedBody(response)));
+ const source=JSON.parse(await boundedBody(response));
+ const payload=normalize(source),arena=publicArena(source.__arena_v1__);
  const modifiedRaw=response.headers.get("last-modified"),sourceModified=modifiedRaw&&Number.isFinite(Date.parse(modifiedRaw))?Date.parse(modifiedRaw):null;
  const observed=sourceModified??attempt;
  const rowStatements=payload.trades.map(row=>env.DB.prepare(DB_UPSERT).bind(row.id,row.sentAt,row.resolvedAt,stage(row),JSON.stringify(row),observed));
  for(let i=0;i<rowStatements.length;i+=75)await env.DB.batch(rowStatements.slice(i,i+75));
- const m={lastSuccess:Date.now(),lastAttempt:attempt,lastSourceModified:sourceModified,sourceRows:payload.sourceRows,deliveredRows:payload.trades.length,rejected:payload.rejected,status:"ok"};
+ const m={arena,lastSuccess:Date.now(),lastAttempt:attempt,lastSourceModified:sourceModified,sourceRows:payload.sourceRows,deliveredRows:payload.trades.length,rejected:payload.rejected,status:"ok"};
  await env.DB.prepare(META_UPSERT).bind(JSON.stringify(m)).run();
  console.log(JSON.stringify({event:"public_ledger_sync",accepted:payload.trades.length,rejected:payload.rejected}));
  }catch(err){
@@ -51,14 +52,14 @@ async function sync(env){
 async function snapshot(env,ctx){
  // A fixed internal cache key, never a public request URL, excludes query/cookie/header poisoning.
  // Only the already-authorized handler can return cached data. The browser response is never publicly cacheable.
- const key=new Request(SITE_ORIGIN+"/__vector_internal/cache/snapshot-v2",{method:"GET"});
+ const key=new Request(SITE_ORIGIN+"/__vector_internal/cache/snapshot-v3",{method:"GET"});
  try{
  const cached=await caches.default.match(key);if(cached)return privateSnapshot(cached);
  const m=await meta(env.DB);
  const result=await env.DB.prepare("SELECT payload FROM trades ORDER BY sent_at DESC LIMIT 1000").all();
  const rows=result.results.map(r=>publicTrade(JSON.parse(r.payload)));
  const c=await env.DB.prepare("SELECT COUNT(*) AS n FROM trades").first();
- const response=json({asOf:Date.now(),feed:publicFeed(m),archiveTotal:c.n,windowLimit:1000,source:"Telegram-confirmed production ledger",account:performance(rows),trades:rows},200,"public, max-age=20");
+ const response=json({asOf:Date.now(),feed:publicFeed(m),arena:publicArena(m.arena),archiveTotal:c.n,windowLimit:1000,source:"Telegram-confirmed production ledger",account:performance(rows),trades:rows},200,"public, max-age=20");
  ctx.waitUntil(caches.default.put(key,response.clone()).catch(()=>{}));return privateSnapshot(response);
  }catch(err){console.warn(JSON.stringify({event:"snapshot_read_failed"}));return unavailable()}
 }

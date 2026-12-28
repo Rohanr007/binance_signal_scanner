@@ -48,7 +48,7 @@ async function refresh(manual=false){
   if(!res.ok||!next.account||!Array.isArray(next.trades))throw Error("Ledger unavailable");
   const isFirst=data===null,newIds=next.trades.filter(x=>!previousIds.has(x.id));previousIds=new Set(next.trades.map(x=>x.id));
   const oldSignature=data?JSON.stringify([data.account,data.trades]):"";
-  data=next;loadError=false;updateFeedStatus();
+  data=next;loadError=false;updateFeedStatus();renderArena();
   if(oldSignature!==JSON.stringify([data.account,data.trades])){render();if(!isFirst&&newIds.length)toast(newIds.length+" new Telegram-confirmed setup"+(newIds.length===1?"":"s"))}
   if(!data.feed?.lastSuccess||data.feed?.status==="degraded"){
    $("warning").textContent=data.feed?.lastSuccess?"The source could not be refreshed. The last verified ledger remains visible; outcomes may be delayed.":"The first verified synchronization is pending. No trades will be displayed until the source is validated.";
@@ -177,3 +177,36 @@ document.querySelectorAll("nav a").forEach(a=>a.addEventListener("click",()=>{do
 document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket();else{refresh();configureMarket()}});
 if("ResizeObserver" in window){let chartWidth=0;new ResizeObserver(()=>{const w=$("equityChart").clientWidth;if(w!==chartWidth){chartWidth=w;renderChart()}}).observe($("equityChart"))}else window.addEventListener("resize",renderChart);
 refresh();updateClock();setInterval(updateClock,1000);setInterval(()=>{if(!document.hidden)refresh()},15000);
+
+const modelNames={lgbm:"LightGBM",xgb:"XGBoost",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
+function renderArena(){
+ const a=data?.arena, pick=$("opponent"), keys=Object.keys(modelNames).filter(k=>a?.pairs?.[k]);
+ const previous=pick.value;
+ if(pick.dataset.keys!==keys.join()){
+  pick.dataset.keys=keys.join();
+  pick.replaceChildren(...keys.map(k=>new Option(modelNames[k],k)));
+  if(!keys.length)pick.add(new Option("Awaiting results",""));
+  if(keys.includes(previous))pick.value=previous;
+ }
+ pick.disabled=!keys.length;
+ $("match").classList.toggle("hidden",!keys.length);
+ $("arenaWait").classList.toggle("hidden",!!keys.length);
+ if(!keys.length)return;
+ const pair=a.pairs[pick.value];
+ put("incumbent","Active model");
+ put("contender",modelNames[pick.value]);
+ function stats(id,s){
+  const items=[["Fills",fmt(s.fills,0)],["Win rate",s.fills?fmt(100*s.wins/s.fills,1)+"%":"—"],["Mean net R",plus(s.mean,3,"R")]];
+  $(id).replaceChildren(...items.map(([label,value],i)=>{
+    const box=document.createElement("div"),title=document.createElement("small"),n=document.createElement("b");
+    title.textContent=label;n.textContent=value;if(i===2)n.className=cls(s.mean);
+    box.append(title,n);return box;
+  }));
+ }
+ stats("baseStats",pair.live);stats("rivalStats",pair.candidate);
+ const n=Math.min(pair.live.fills,pair.candidate.fills);
+ $("reviewProgress").value=Math.min(20,n);
+ put("reviewStatus",n<20?"Collecting evidence · "+n+" / 20 fills on the smaller side":"Both models have 20+ fills · further checks required");
+ put("learning",Number.isInteger(a.matured)?"Market context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
+}
+$("opponent").addEventListener("change",renderArena);

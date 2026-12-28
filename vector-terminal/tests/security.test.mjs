@@ -47,3 +47,14 @@ test("worker blocks unauthenticated, forged, cross-origin, unsupported and rate-
  const oldReads=reads;r=await worker.fetch(req("/api/snapshot"),env,ctx);assert.equal(r.status,401);assert.equal(reads,oldReads);
  r=await worker.fetch(await sessionRequest(),env,ctx);assert.equal(r.status,200);assert.equal(reads,oldReads);
 });
+
+test("only verified aggregate counts and net returns appear in research",async()=>{
+ const {publicArena}=await import("../src/security.mjs");
+ const c={fills:8,wins:4,mean:-.01,features:[1],symbol:"SECRET"};
+ const p={live:c,candidate:c},a=publicArena({pairs:{lgbm:p,unknown:p,xgb:{live:c,candidate:{...c,wins:9}}},context:{matured:4}});
+ assert.deepEqual(Object.keys(a.pairs),["lgbm"]);
+ assert.equal(a.matured,4);assert.deepEqual(publicArena(a),a);
+ assert.deepEqual(a.pairs.lgbm.live,{fills:8,wins:4,mean:-.01});
+ assert.equal(publicArena(null),null);
+ assert.equal(publicArena({pairs:{mlp:{live:c,candidate:{...c,mean:Infinity}}}}),null);
+});

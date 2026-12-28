@@ -36,3 +36,7 @@ The showcase is frictionless: no CAPTCHA or sign-in. It issues a strictly scoped
 - Raw source metadata and internal scoring fields are withheld from the public API. Bulk CSV export is intentionally removed from the public showcase. All otherwise visible trades and search/filter/detail views remain intact.
 - No security setting is changed on the production scanner. Never enable orders, access the trading credentials, or modify the production scheduler as part of showroom maintenance.
 - Public accessibility means absolute prevention of scraping or DDoS is impossible. Traffic consuming the Workers free-tier quota may still temporarily affect service availability.
+
+## Forward comparison panel
+
+The scanner publishes aggregate matchups separately from trade history. The terminal accepts only six known challenger names, bounded counts, wins, average net R and a context sample count. The smaller fill count measures progress toward review. The panel never adds shadow rows to portfolio history. Without a valid report it displays a waiting state.
