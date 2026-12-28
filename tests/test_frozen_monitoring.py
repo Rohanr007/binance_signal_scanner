@@ -57,3 +57,24 @@ def test_live_ranking_ignores_future_turnover_and_partial_scans():
     assert all("liquidity_rank" not in r for r in candidates)
     del cache["C","1h"]
     assert liquid_candidates(candidates, cache, symbols, boundary.timestamp()+11) == []
+
+
+@pytest.mark.parametrize("tf", ["1h", "4h"])
+def test_xgb_profile_is_independent_and_causal(tf):
+    from production_policy import XGB_FP, CONTROL_FP
+    from model_registry import load_registry
+
+    xgb = frozen_reference(tf, XGB_FP)
+    control = frozen_reference(tf, CONTROL_FP)
+    trained = next(item for item in load_registry()["versions"]
+                   if item["version"] == "v20261225_0929")
+    assert xgb["fingerprint"] == XGB_FP
+    assert xgb["last_exit"] < xgb["cutoff"] == int(trained["train_end_ts"])
+    assert xgb["profile"]["pred_edges"] != control["profile"]["pred_edges"]
+    state = {}
+    x = np.zeros(len(FEATURE_NAMES))
+    observe_candidate(state, tf, "old", CONTROL_FP, x, 0., control)
+    for i in range(50):
+        result = observe_candidate(state, tf, str(i), XGB_FP, x, .04, xgb)
+    assert result["status"] == "valid" and result["samples"] == 50
+    assert result["pred_psi"] > 0 and result["max_feature_psi"] > 0

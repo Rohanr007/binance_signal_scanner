@@ -167,7 +167,7 @@ The [Sunday research job](https://github.com/Rohanr007/binance_signal_scanner/ac
 
 ### Drift monitoring
 
-The incumbent uses separate 1H and 4H reference histograms reconstructed from pre-evaluation candidates. They require the same model fingerprint. Each timeframe needs 50 distinct observations before reporting PSI and retains the latest 256. Unknown drift is never recorded as a zero reading. Drift telemetry does not certify the expected return of an individual alert.
+XGBoost and the registered ensemble use separate 1H and 4H reference histograms from pre-evaluation candidates. The [XGBoost reference](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52395848019) uses 49,914 hourly and 11,442 four-hour observations. They require the same model fingerprint. Each timeframe needs 50 distinct observations before reporting PSI and retains the latest 256. Unknown drift is never recorded as a zero reading. Drift telemetry does not certify the expected return of an individual alert.
 
 ### Research jobs
 
