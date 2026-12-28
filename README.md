@@ -91,6 +91,22 @@ On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving average
 3. A new entry needs valid funding inputs and finite predicted Net-R of **at least +0.010R**, or a higher model threshold. One R represents the planned loss at the stop before costs. Protective updates do not require a positive forecast.
 4. The scanner checks the risk budget and records a claim before Telegram delivery. An uncertain claim suppresses retries to avoid duplicates. Review delivery receipts before intervening.
 
+## Forward model comparisons
+
+The terminal compares six challengers on setups scored by both sides with the same frozen weights for each model throughout a matchup. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
+
+A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
+
+### Context study
+
+On eligible scans, a separate model estimates net R and win probability from previously resolved, filled setups. It compares current conditions with similar past observations and halves the influence of each observation every 14 days. It abstains below 60 fills, below ten examples of either outcome or below 25 effective observations. Later results score the frozen predictions against the prior win rate using Brier loss. These forecasts cannot change entries, position sizing or promotions.
+
+Inputs include OKX top-trader positioning, taker flow, spread, basis and open interest, plus volatility, funding, BTC trend disagreement, market breadth, dollar and VIX context. Missing values have separate flags. Top-trader ratios are exchange aggregates. They do not identify wallets. Dated RSS items flag rates, policy, conflict and security topics for two hours. Coverage is incomplete. Indexed X mentions are display-only. The [tentative Fed calendar](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm) covers decisions through January 2028 and needs review when dates change.
+
+### Isolated margin
+
+The scanner can suggest up to 10× for BTC, ETH and BNB. The top tier requires A+, the existing trend and volatility checks, at least +0.05R predicted edge, four passing base models, estimated reward after trading costs of at least 1.25 times stop risk, moderate funding, a tight recent book and recent headline coverage outside flagged events. Lower tiers apply otherwise. The margin estimate includes a stop and trading-cost allowance of at most 10% of isolated margin, with wallet risk unchanged. Funding, gaps and exchange liquidation rules can produce larger losses.
+
 ## Portfolio controls
 
 | Check | Rule for new alerts |

@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import math
+import arena
 import ridge_shadow
 import paper_review
 from setup_watch import notify_updates
@@ -74,7 +75,7 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from drift_monitor import observe_candidate, frozen_reference
-from model_registry import check_live_drawdown_rollback, paired_shadow_scoreboard
+from model_registry import check_live_drawdown_rollback
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     MAX_ALERTS_PER_SCAN,
@@ -255,6 +256,7 @@ class TradeSignal:
     _htf_bias_int: int = 0
     _btc_bias_int: int = 0
     _merged_4h_bar_ts: str | None = None
+    _context: dict | None = None
     _ridge_observation: tuple[str, float, bool] | None = None
 
 
@@ -1042,6 +1044,32 @@ def _local_preview(card, send_telegram):
         print("\n" + card + "\n")
 
 
+def _finalize_margin(sig: TradeSignal, cd: CoinDerivatives) -> None:
+    """The technical tier is an upper bound. Never enlarge wallet risk."""
+    stop = abs(sig.entry - sig.stop_loss) * 100 / sig.entry
+    cost = ROUND_TRIP_FEE_RATE * 100
+    target = (DEFAULT_TP1_WEIGHT * DEFAULT_TP1_R + (1-DEFAULT_TP1_WEIGHT) * DEFAULT_TP2_R)
+    tp_cost = (ENTRY_MAKER_COST + TP_MAKER_COST) * 100
+    net_rr = (target * stop - tp_cost) / (stop + cost)
+    votes = sum((sig.model_gates or {}).get(k) is True for k in BASE_MODEL_ORDER)
+    context = sig._context or {}
+    allow_ten = (sig.leverage == 10 and sig.symbol in ASSET_BASE_LEVERAGE
+                 and sig.grade == "A+" and sig.ml_active and sig.ml_task == "regression"
+                 and finite_real(sig.expected_r) and sig.expected_r >= ML_HIGH_CONF_R
+                 and votes >= 4 and net_rr >= 1.25 and abs(sig.funding_z) <= 2
+                 and finite_real(cd.spread_bps) and 0 <= cd.spread_bps <= 2
+                 and context.get("fed") is False and context.get("news_seen") and not context.get("tags"))
+    cap = min(sig.leverage, 10 if allow_ten else 5)
+    lev = next(v for v in (10, 5, 3, 2, 1) if v <= cap and (stop + cost)*v <= MAX_MARGIN_RISK_PCT)
+    sig.leverage = lev
+    sig.margin_risk_pct = stop * lev
+    sig.suggested_wallet_margin_pct = _margin_budget(sig.risk_pct, (stop + cost)*lev)
+    sign = 1 if sig.direction == "LONG" else -1
+    sig.approx_liq_price = sig.entry * (1 - sign * (1/lev - MAINTENANCE_MARGIN_RATE))
+    for n, multiple in enumerate((DEFAULT_TP1_R, DEFAULT_TP2_R, DEFAULT_TP3_R), 1):
+        setattr(sig, f"tp{n}_net_margin_pct", round(max(0., (stop*multiple - tp_cost)*lev), 1))
+
+
 def _margin_budget(risk_pct, stop_and_fee_pct):
     """Round down. A minimum margin floor can overstate the allowed risk."""
     return math.floor(min(35.0, risk_pct * 100.0 / stop_and_fee_pct) * 100) / 100
@@ -1269,6 +1297,8 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "hit_tp1": False,
         "r": 0.0,
     }
+    if getattr(sig, "_context", None):
+        rec[arena.CONTEXT] = sig._context
     if sig._ridge_observation is not None:
         fingerprint, score, passed = sig._ridge_observation
         rec["model_fingerprints"][ridge_shadow.NAME] = fingerprint
@@ -1752,6 +1782,12 @@ def scan_market_once(
 
     # Re-score ALL active + shadow models with real live funding_rate & funding_z
     passed_stage2: list[TradeSignal] = []
+    slot = ml_model.active_model_name if ml_enabled else ""
+    try:
+        matured = list(arena.matured(state, wall_start, slot, model_fingerprints.get(slot)))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        logger.warning("Invalid forward observations, skipping adaptive fit")
+        matured = []
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
@@ -1817,6 +1853,18 @@ def scan_market_once(
                             drift.get("status"), drift.get("samples"), drift.get("pred_psi"),
                             drift.get("max_feature_psi"), drift.get("reason", "-"))
 
+        if sig.ml_active and finite_real(sig.expected_r):
+            try:
+                sig._context = arena.capture(sig, cd, macro, time.time())
+                arena.forecast(matured, sig._context)
+                if sig._context["fed"]:
+                    sig.notes.insert(0, "Scheduled Fed decision window · volatility risk")
+                if sig._context["tags"]:
+                    sig.notes.insert(0, "Recent headlines · " + ", ".join(sig._context["tags"]))
+            except Exception:
+                logger.warning("Context study unavailable", exc_info=True)
+                sig._context = None
+        _finalize_margin(sig, cd)
         if claims is not None and sig._ridge_observation is not None:
             try:
                 paper_candidates.append(_build_ledger_dict(sig, wall_start))
@@ -1966,38 +2014,24 @@ def scan_market_once(
             logger.warning("Paper study unavailable for %s. Retained checkpoint.", book_key, exc_info=True)
 
     _send_data_degraded_alert(state, token, chat_id, degraded_reasons, wall_start, send_telegram)
+    if ml_enabled and ml_model.is_regression and model_fingerprints.get(slot):
+        try:
+            rivals = [(k, model_fingerprints.get(k), ml_model.model_thresholds.get(k, champ_eval_th))
+                      for k in BASE_MODEL_ORDER]
+            if ridge_snapshot:
+                rivals.append((ridge_shadow.NAME, ridge_snapshot[1], MIN_ENTRY_R))
+            pairs = arena.scoreboard(state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
+            report = dict(pairs=pairs, context=arena.diagnostics(matured))
+            logger.info("B floor 70 | forward research %s", json.dumps(report, allow_nan=False))
+            if report != state.get(arena.KEY):
+                state[arena.KEY] = report
+                state_changed = True
+        except Exception:
+            logger.warning("Shadow comparison unavailable", exc_info=True)
     save_state(state, state_path)
     if state_changed:
         _flag_ledger_upload_if_needed()
 
-    # Compare exact weights on setups scored by both models, including shadow rows.
-    # This is observational only. It never authorizes a promotion or an alert.
-    comparisons = {"lgbm": model_fingerprints.get("lgbm"),
-                   ridge_shadow.NAME: ridge_snapshot[1] if ridge_snapshot else None}
-    slot = ml_model.active_model_name if ml_enabled else ""
-    for name, identity in comparisons.items():
-        if not (ml_enabled and ml_model.is_regression and identity):
-            continue
-        try:
-            threshold = (MIN_ENTRY_R if name == ridge_shadow.NAME else
-                         ml_model.model_thresholds.get(name, champ_eval_th))
-            if not finite_real(threshold):
-                continue
-            board = paired_shadow_scoreboard(
-                state, (slot, model_fingerprints.get(slot), champ_eval_th),
-                (name, identity, max(MIN_ENTRY_R, threshold)))
-
-            challenger = board.get("candidate", {})
-            logger.info(
-                "Paired forecasts | %s fingerprint=%s filled=%s unfilled=%s paired_incumbent=%s "
-                "win_pct=%s avg_r=%s pf=%s",
-                name, identity[:12], challenger.get("taken_n", 0),
-                challenger.get("unfilled_n", 0), board.get("live", {}).get("taken_n", 0),
-                *(challenger.get(k) if challenger.get("taken_n") else None
-                  for k in ("win_rate_pct", "avg_r", "profit_factor")),
-            )
-        except (ValueError, TypeError, KeyError, ArithmeticError, AttributeError):
-            logger.warning("Shadow comparison unavailable due to invalid ledger fields")
     if claims is not None:
         try:
             cohort = [r for r in state.get("__ledger__", []) if r.get("watch_enabled") is True
@@ -2061,6 +2095,8 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
     lbl = ml_model.active_components_label() if ml_enabled else "OFF"
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
+    if ml_is_reg:
+        eval_th = max(MIN_ENTRY_R, eval_th)
     avail = ml_model.available_base_models()
     sample_pool = {"linear": 0.012, "lgbm": 0.024, "xgb": 0.018, "mlp": 0.009, "tcn": -0.006}
     sample_preds = {k: sample_pool[k] for k in avail if k in sample_pool}
