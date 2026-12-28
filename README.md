@@ -7,7 +7,7 @@
 <p align="center">AI/ML-powered crypto signal intelligence · research · live paper-trading analytics</p>
 
 <p align="center">
-  <a href="https://rohan-aditya-vector.ndtjv86c8s.workers.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
+  <a href="https://vectorobserves.pages.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
 </p>
 <p align="center">
   <a href="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml">Scanner runs</a>
@@ -21,7 +21,7 @@
 
 ## Explore VECTOR
 
-**[VECTOR's live public terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
+**[VECTOR's live public terminal](https://vectorobserves.pages.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
 ### Signal intelligence
 - XGBoost entry scoring with 1H and 4H analysis.
