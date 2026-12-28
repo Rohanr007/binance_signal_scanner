@@ -74,7 +74,7 @@ from model_registry import (
     compute_time_decay_weights,
     evaluate_promotion_gate,
     load_registry,
-    paired_shadow_scoreboard,
+    paired_shadow_scoreboard, target_cohort,
     promote_champion,
     purged_walk_forward_folds,
     record_rejection,
@@ -1387,7 +1387,7 @@ def train_and_validate(
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
-            st_raw = json.loads(state_path.read_text(encoding="utf-8"))
+            st_raw = target_cohort(json.loads(state_path.read_text(encoding="utf-8")), DEFAULT_TP1_R)
             live_shadow_board = compute_live_shadow_scoreboard(st_raw)
             live_tf_board = compute_live_timeframe_breakdown(st_raw)
         except Exception as exc:

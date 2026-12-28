@@ -496,6 +496,15 @@ def compute_live_timeframe_breakdown(state: dict[str, Any] | None) -> dict[str, 
     return out
 
 
+def target_cohort(state, tp1_r):
+    """Return a ledger view for one exit policy. Untagged history used 1.5R."""
+    return {**state, **{
+        key: [row for row in (state.get(key) or [])
+              if isinstance(row, dict) and row.get("tp1_r", 1.5) == tp1_r]
+        for key in ("__ledger__", "__shadow_ledger__")
+    }}
+
+
 def paired_shadow_scoreboard(state, incumbent, challenger):
     """Score both frozen models on the same recorded forward opportunities.
 
