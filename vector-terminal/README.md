@@ -9,8 +9,8 @@ VECTOR follows the scanner's existing `signal-ledger` release asset, not a separ
 From this directory, run:
 
 ```sh
-node --test tests/model.test.mjs
 node build.mjs
+node --test tests/*.test.mjs
 node --check dist/worker.mjs
 ```
 
@@ -22,6 +22,17 @@ Cloudflare deployment: use the generated `dist/worker.mjs` as the module of Work
 
 - Starting virtual balance is USD 10,000. Realized equity compounds the scanner-recorded net R and risk percentage at settlement. This is a modeled portfolio, not a live exchange balance; open indicative P&L is separate. There are no real orders or funds.
 - Live marks are public OKX spot WebSocket quotes; they are not Binance futures execution prices and cannot confirm fills. Entry, partial profit, stop, expiry, and final modeled outcomes follow the ledger. Settled results update after the scanner publishes and the read-only mirror synchronizes.
-- The API is GET/HEAD only, cached at the edge, and the page refreshes metadata every 15s while visible. The archive persists older rows; current display and statistics use at most the latest 1,000 setups (a warning is displayed if truncated).
+- The trade API is GET-only, cached internally at the edge (public-facing data responses are private/no-store), and the page refreshes metadata every 15s while visible. The archive persists older rows; current display and statistics use at most the latest 1,000 setups (a warning is displayed if truncated).
 - Free-tier design: Workers and D1 only, plus public WebSocket market data. Monitor platform quotas if public traffic becomes substantial. No paid resource or domain required.
 - 12% drawdown ceiling is an informational reference in VECTOR; the scanner retains responsibility for its existing risk policy. No change to strategy, training, or portfolio gates is made by this showcase.
+
+## Public-terminal security
+
+The showcase is frictionless: no CAPTCHA or sign-in. It issues a strictly scoped, expiring and signed anonymous browser cookie. Only a validated same-origin session may access the read-only data API. The cookie is not proof of human identity; public data can still be collected using real browser automation. The scanner's pre-existing public release asset is outside this site's access controls.
+
+- Dedicated Cloudflare Worker rate-limit bindings: `REQUEST_LIMIT` (general per IP), `API_LIMIT` (API per IP), `SESSION_LIMIT` (per anonymous session), and `REGION_LIMIT` (per edge location), each with a unique namespace. Use the current deployed settings, do not reuse namespaces with other Workers. These are approximate, per-location limits, not an account-wide daily cap.
+- Preserve `SESSION_SECRET` as an encrypted Cloudflare secret binding on future deploys. Use a cryptographically strong random secret at provisioning; never store it here or reveal it. Do not replace or remove the secret when updating source. Keep preview URLs disabled.
+- The API has no cross-origin CORS access, no mutation methods, no user-controlled SQL or fetch destination, and no public internal-cache route. On rate limiting the browser backs off. Browser headers restrict content loading, embedding, and indexing. The upstream release download only follows allowlisted HTTPS GitHub redirects and enforces bounded input.
+- Raw source metadata and internal scoring fields are withheld from the public API. Bulk CSV export is intentionally removed from the public showcase. All otherwise visible trades and search/filter/detail views remain intact.
+- No security setting is changed on the production scanner. Never enable orders, access the trading credentials, or modify the production scheduler as part of showroom maintenance.
+- Public accessibility means absolute prevention of scraping or DDoS is impossible. Traffic consuming the Workers free-tier quota may still temporarily affect service availability.

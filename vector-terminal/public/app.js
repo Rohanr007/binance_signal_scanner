@@ -9,7 +9,7 @@ const time=v=>Number.isFinite(v)?new Intl.DateTimeFormat("en-IN",{timeZone:"Asia
 const dtime=v=>Number.isFinite(v)?new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(v*1000))+" IST":"—";
 const esc=v=>String(v??"").replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
 const cls=v=>v>0?"green":v<0?"red":"neutral";
-let data=null,range="all",filter="all",search="",fetching=false,loadError=false,dialogId=null,quotes=new Map(),socket=null,wsKey="",wsState="standby",backoff=1000,reconnect=null,wsHeartbeat=null,lastWsMsg=0,previousIds=new Set();
+let data=null,range="all",filter="all",search="",fetching=false,loadError=false,dialogId=null,quotes=new Map(),socket=null,wsKey="",wsState="standby",backoff=1000,reconnect=null,wsHeartbeat=null,lastWsMsg=0,previousIds=new Set(),nextRefreshAt=0;
 const status=(r)=>r.status==="OPEN"?(r.filled?(r.partial?["TP1 TAKEN","green"]:["POSITION OPEN","blue"]):["LIMIT PENDING","amber"]):r.status==="UNFILLED"?["UNFILLED","neutral"]:r.status==="WIN2"?["TP2 EXIT","green"]:r.status==="WIN1"?["TP1 / EXIT","green"]:r.status==="LOSS"?["STOPPED","red"]:r.status==="EXPIRED"?["EXPIRED","neutral"]:["INVALIDATED","neutral"];
 const tag=(t,c="neutral")=>'<span class="tag '+c+'">'+esc(t)+'</span>';
 const symbol=r=>r.symbol.slice(0,-4);
@@ -34,9 +34,17 @@ function updateFeedStatus(){
  put("syncAge",feed.lastSuccess?"Synced "+age(feed.lastSuccess):"No successful sync");
 }
 async function refresh(manual=false){
- if(fetching)return;fetching=true;$("refresh").disabled=true;
+ if(fetching)return;if(Date.now()<nextRefreshAt){if(manual)toast("Traffic protection is active. Please wait a moment.");return}fetching=true;$("refresh").disabled=true;
  try{
-  const res=await fetch("/api/snapshot",{cache:"no-store"});const next=await res.json();
+  const opts={cache:"no-store",credentials:"same-origin",signal:AbortSignal.timeout(15000)};
+  let res=await fetch("/api/snapshot",opts);
+  if(res.status===401){
+   // Renew the anonymous cookie without a page reload or human challenge.
+   const root=await fetch("/",{cache:"no-store",credentials:"same-origin",signal:AbortSignal.timeout(10000)});
+   if(root.ok){if(root.body)await root.body.cancel();res=await fetch("/api/snapshot",{...opts,signal:AbortSignal.timeout(15000)})}
+  }
+  if(res.status===429){nextRefreshAt=Date.now()+Math.max(60000,Math.min(300000,(Number(res.headers.get("Retry-After"))||60)*1000));throw Error("Rate limited")}
+  const next=await res.json();
   if(!res.ok||!next.account||!Array.isArray(next.trades))throw Error("Ledger unavailable");
   const isFirst=data===null,newIds=next.trades.filter(x=>!previousIds.has(x.id));previousIds=new Set(next.trades.map(x=>x.id));
   const oldSignature=data?JSON.stringify([data.account,data.trades]):"";
@@ -159,13 +167,9 @@ function renderDialog(r){
  $("dialogContent").innerHTML='<div>'+tag(st[0],st[1])+' '+tag(r.side,r.side.toLowerCase())+' '+tag(r.grade||"Grade unknown")+'</div><div class="dialog-grid">'+facts.map(([l,v])=>'<div><small>'+esc(l)+'</small><b>'+esc(v)+'</b></div>').join("")+'</div><h3>Lifecycle evidence</h3><div class="life">'+events.map(e=>'<div><b>'+esc(e.title)+'</b><small>'+esc(dtime(e.time)+" · "+e.text)+'</small></div>').join("")+'</div><div class="detail-note"><b>Model:</b> '+esc(r.model+" · "+r.version)+' · '+esc(r.setup)+'</div><p class="detail-note">This is a modeled setup from the Telegram-delivery ledger. Illustrative quantity assumes the virtual equity at delivery; it is not an actual exchange order. Live reference prices cannot verify fills, slippage, or funding.</p>';
 }
 function openTrade(id){const r=getRow(id);if(!r)return;dialogId=id;renderDialog(r);$("tradeDialog").showModal()}
-function exportCSV(){
- if(!data)return;const cols=["symbol","side","tf","status","sentAt","filledAt","tp1At","resolvedAt","entry","stop","tp1","tp2","riskPct","netR","exitPrice","expectedR","version"];
- const safe=v=>'"'+String(v??"").replaceAll('"','""')+'"';const text=cols.join(",")+"\n"+visibleRows().map(r=>cols.map(k=>safe(r[k])).join(",")).join("\n");const u=URL.createObjectURL(new Blob([text],{type:"text/csv;charset=utf-8"}));const a=document.createElement("a");a.href=u;a.download="vector-paper-ledger.csv";a.click();setTimeout(()=>URL.revokeObjectURL(u),500);toast("Exported current filtered trade history.");
-}
 document.querySelectorAll("[data-range]").forEach(b=>b.addEventListener("click",()=>{range=b.dataset.range;document.querySelectorAll("[data-range]").forEach(x=>x.classList.toggle("selected",x===b));renderChart()}));
 document.querySelectorAll("[data-filter]").forEach(b=>b.addEventListener("click",()=>{filter=b.dataset.filter;document.querySelectorAll("[data-filter]").forEach(x=>x.classList.toggle("selected",x===b));renderHistory()}));
-$("search").addEventListener("input",ev=>{search=ev.target.value;renderHistory()});$("refresh").addEventListener("click",()=>refresh(true));$("export").addEventListener("click",exportCSV);
+$("search").addEventListener("input",ev=>{search=ev.target.value;renderHistory()});$("refresh").addEventListener("click",()=>refresh(true));
 $("tradeRows").addEventListener("click",e=>{const tr=e.target.closest("[data-id]");if(tr)openTrade(tr.dataset.id)});$("tradeRows").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.matches("tr[data-id]")){e.preventDefault();openTrade(e.target.dataset.id)}});
 $("livePositions").addEventListener("click",e=>{const el=e.target.closest("[data-position]");if(el)openTrade(el.dataset.position)});$("livePositions").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.matches("[data-position]")){e.preventDefault();openTrade(e.target.dataset.position)}});
 $("closeDialog").addEventListener("click",()=>$("tradeDialog").close());$("tradeDialog").addEventListener("close",()=>{dialogId=null;});$("tradeDialog").addEventListener("click",e=>{if(e.target===$("tradeDialog")){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}});
