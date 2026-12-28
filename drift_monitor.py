@@ -12,9 +12,15 @@ import numpy as np
 from ml_ranker import FEATURE_NAMES, compute_psi_against_profile
 
 
-@lru_cache(maxsize=4)
-def frozen_reference(timeframe, fingerprint, path=Path(__file__).with_name("drift_baselines.json")):
+@lru_cache(maxsize=12)
+def frozen_reference(timeframe, fingerprint, path=None):
     """Use only pre-evaluation histograms tied to these exact calling weights."""
+    if path is None:
+        for name in ("drift_baselines.json", "xgb_drift_baselines.json"):
+            ref = frozen_reference(timeframe, fingerprint, Path(__file__).with_name(name))
+            if ref is not None:
+                return ref
+        return None
     try:
         row = json.loads(path.read_text(encoding="utf-8"))[timeframe]
         if (not fingerprint or row["fingerprint"] != fingerprint or row["timeframe"] != timeframe

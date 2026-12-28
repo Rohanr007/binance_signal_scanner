@@ -8,6 +8,7 @@ import time
 import requests
 from config import PUBLIC_SPOT_API_URL
 from ml_ranker import MLMetaRanker
+from production_policy import select_model
 
 def closed_candle(tf, interval_ms):
     response = requests.get(PUBLIC_SPOT_API_URL + "/api/v3/klines",
@@ -27,7 +28,7 @@ def closed_candle(tf, interval_ms):
 
 def main():
     t0 = time.monotonic()
-    model = MLMetaRanker.load()
+    model = select_model(MLMetaRanker.load())
     if not model.loaded or not model.is_regression or model.metadata.get("ml_enabled") is False:
         raise RuntimeError("Calling model unavailable")
     with ThreadPoolExecutor(max_workers=2) as pool:
