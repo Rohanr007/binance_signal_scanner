@@ -1,27 +1,62 @@
-name: Initialize private VECTOR ledger
+name: Retire public VECTOR ledger copies
 on:
   workflow_dispatch:
+    inputs:
+      verified_scan_run_id:
+        description: "Successful natural scanner run ID after private storage cutover"
+        required: true
+        type: string
 permissions:
-  contents: read
+  contents: write
+  actions: write
   id-token: write
 concurrency:
   group: signal-scanner
   cancel-in-progress: false
 jobs:
-  bootstrap:
+  cleanup:
     if: github.repository == 'Rohanr007/binance_signal_scanner' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Copy existing durable state to authenticated storage
+      - name: Verify private storage and natural production cutover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCAN_RUN_ID: ${{ inputs.verified_scan_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SCAN_RUN_ID" =~ ^[0-9]+$ ]]
+          python3 .github/scripts/private_ledger.py verify
+          if grep -Eq 'signal-state-v[23]|gh release (download|upload) signal-ledger' .github/workflows/signal_scanner.yml .github/workflows/ml_retrain.yml; then
+            echo "::error::Old public persistence path remains"
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCAN_RUN_ID" --jq 'select(.name=="Binance Signal Scanner" and .head_branch=="main" and .status=="completed" and .conclusion=="success") | .id' | grep -Fx "$SCAN_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCAN_RUN_ID/jobs" --jq '.jobs[] | select(.name=="scan" and .conclusion=="success") | .steps[] | select(.name=="Restore private durable ledger" and .conclusion=="success") | .name' | grep -Fx 'Restore private durable ledger'
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SCAN_RUN_ID/jobs" --jq '.jobs[] | select(.name=="scan" and .conclusion=="success") | .steps[] | select(.name=="Persist private durable ledger snapshot" and (.conclusion=="success" or .conclusion=="skipped")) | .name' | grep -Fx 'Persist private durable ledger snapshot'
+      - name: Remove only obsolete raw ledger caches and asset
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release download signal-ledger --pattern signal_state.json --clobber
-          python3 .github/scripts/private_ledger.py bootstrap
-      - name: Verify private access
-        run: python3 .github/scripts/private_ledger.py verify
+          # Enumerate before deletion; keep virtualenv and research caches intact.
+          gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | select(.key | startswith("signal-state-")) | .id' > "$RUNNER_TEMP/vector-raw-cache-ids"
+          deleted=0
+          while IFS= read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id" --silent
+            deleted=$((deleted+1))
+          done < "$RUNNER_TEMP/vector-raw-cache-ids"
+          remaining=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --paginate --jq '.actions_caches[] | select(.key | startswith("signal-state-")) | .id')
+          test -z "$remaining"
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/signal-ledger" --jq '.assets[] | select(.name=="signal_state.json") | .id')
+          if [[ -n "$asset" ]]; then
+            [[ "$asset" =~ ^[0-9]+$ ]]
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset" --silent
+          fi
+          remaining_asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/signal-ledger" --jq '.assets[] | select(.name=="signal_state.json") | .id')
+          test -z "$remaining_asset"
+          echo "Verified public raw ledger asset absent and $deleted raw state caches deleted."

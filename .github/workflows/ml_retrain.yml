@@ -23,9 +23,11 @@ concurrency:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   research:
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 100
 
@@ -53,11 +55,8 @@ jobs:
           python3 -m venv .venv-ml
           .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
 
-      - name: Restore live signal ledger (for scoreboard and circuit breaker)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download signal-ledger --pattern "signal_state.json" --clobber 2>/dev/null || echo "No durable ledger release yet."
+      - name: Restore private live signal ledger (for scoreboard and circuit breaker)
+        run: .venv-ml/bin/python .github/scripts/private_ledger.py get
 
       - name: Build a job-local historical archive
         run: .venv-ml/bin/python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 16 --no-rest-tail

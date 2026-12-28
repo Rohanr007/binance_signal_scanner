@@ -203,6 +203,6 @@ Coverage varies with listing dates. Check dates, funding source, costs, fill cou
 
 ## Operations
 
-- Preserve the `signal-ledger` release and `signal-delivery-claims` branch in the public scanner. Missing state requires investigation.
+- Preserve the private durable ledger and `signal-delivery-claims` branch in the public scanner. The scanner restores and writes raw state through an identity-restricted storage service; the public terminal serves only a minimized, modeled view. Missing state requires investigation; never initialize an empty live ledger.
 - Keep the active `ml_weights.json`, the [registry](models/registry.json) and versioned evaluation snapshots together. Verify active model predictions after a rollback.
 - Keep credentials in the deployment secret store. Local ledgers, caches and generated research outputs stay out of commits.
