@@ -1,6 +1,6 @@
 # Binance signal scanner
 
-[![Quality gates](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml/badge.svg?event=pull_request)](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml) · [Scanner runs](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml) · [Market research](docs/DEDICATED_MARKETS.md) · [Previous benchmarks](https://github.com/Rohanr007/binance_signal_scanner/blob/2a8e9c82ed16fdf01c9ef669189c45cb73abd2d9/README.md)
+[![Quality gates](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml/badge.svg?event=pull_request)](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml) · [Scanner runs](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml) · [Market research](docs/DEDICATED_MARKETS.md) · [Live VECTOR terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev) · [Previous benchmarks](https://github.com/Rohanr007/binance_signal_scanner/blob/2a8e9c82ed16fdf01c9ef669189c45cb73abd2d9/README.md)
 
 The public scanner is the only production Telegram sender. It evaluates closed candles, ranks setups and monitors previously delivered alerts. This workflow has no order execution step.
 
@@ -12,6 +12,18 @@ The public scanner is the only production Telegram sender. It evaluates closed c
 | **Research only** | Independent spot BUY and SELL exits, native USD-M LONG and SHORT models |
 
 A LONG alert does not authorize a separate spot purchase. Native futures data parity remains unverified. A scan can complete successfully with zero alerts.
+
+## VECTOR — live AI paper-trading terminal
+
+**[Open VECTOR by Rohan Aditya](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** · [Showcase source code](https://github.com/Rohanr007/binance_signal_scanner/tree/showcase/vector-terminal/vector-terminal)
+
+VECTOR is the public, read-only companion to the Binance Signal Scanner. It follows only validated Telegram-delivered setups and visualizes their modeled lifecycle: limit entries, stop-losses, partial take-profits, exits, expiry and portfolio performance. The terminal includes a virtual $10,000 starting balance, realized modeled equity, win rate, profit factor, average Net-R expectancy, drawdown and an execution journal.
+
+Live OKX spot reference prices update indicative open-position P&L. Confirmed modeled fills and exits come from the published scanner ledger, not the reference quote stream or a Binance account. The dashboard's independent read-only mirror does not dispatch the scanner, change the Champion, send Telegram messages or place real orders.
+
+Hosted on Cloudflare's free tier with rate limits, anonymous signed browser sessions, strict content security policies and minimized public data. No login or CAPTCHA is required. Publicly displayed information is not immune to scraping; free-tier usage limits apply.
+
+**Paper simulation only. No real funds, exchange executions, or guaranteed returns.**
 
 ## How an alert qualifies
 
