@@ -28,7 +28,8 @@ OPENER = urllib.request.build_opener(NoRedirect())
 def request(url, headers, method="GET", data=None, max_bytes=MAX_BYTES):
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url, headers=headers, method=method, data=data)
+            request_headers = {"User-Agent": "VECTOR-Ledger-Workflow/1.0", **headers}
+            req = urllib.request.Request(url, headers=request_headers, method=method, data=data)
             with OPENER.open(req, timeout=20) as res:
                 body = res.read(max_bytes + 1)
                 if len(body) > max_bytes:
@@ -36,7 +37,11 @@ def request(url, headers, method="GET", data=None, max_bytes=MAX_BYTES):
                 return body, res.headers
         except urllib.error.HTTPError as exc:
             if exc.code not in TRANSIENT or attempt == 2:
-                raise RuntimeError(f"Service returned HTTP {exc.code}") from None
+                service = "Private vault" if url == URL else "Actions identity endpoint"
+                media = (exc.headers.get("Content-Type") or "").split(";")[0]
+                if media not in {"application/json", "text/html", "text/plain"}:
+                    media = "unknown"
+                raise RuntimeError(f"{service} returned HTTP {exc.code} ({media})") from None
         except (urllib.error.URLError, TimeoutError):
             if attempt == 2:
                 raise RuntimeError("Ledger service unavailable") from None
