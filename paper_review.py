@@ -4,13 +4,16 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
-from entry_policy import allowed_entry, finite_real
+from entry_policy import MIN_ENTRY_R, allowed_entry, finite_real
 from live_safety import close_time, completed_minutes
-from signal_core import check_portfolio_risk_gate, replay_open_signal_bars
+from signal_core import MAX_ALERTS_PER_SCAN, check_portfolio_risk_gate, replay_open_signal_bars
 
 KEY = "__paper_agreement_v1__"
 LIQUID_KEY = "__paper_top5_v1__"
-BOOKS = (KEY, LIQUID_KEY)
+CONTROL = "__paper_champion_15_v1__"
+XGB = "__paper_xgb_12_v1__"
+MATCH = (CONTROL, XGB)
+BOOKS = (KEY, LIQUID_KEY, *MATCH)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
 
@@ -65,11 +68,15 @@ def summary(rows, now):
                 daily_r=daily, dd_pct=100 * (1 - equity / peak))
 
 
-def _eligible(candidates, now, delay):
+def _eligible(candidates, now, delay, first=FIRST, slot=None):
     by_symbol = {}
     for r in candidates:
         light, ridge = r["model_preds"].get("lgbm"), r["model_preds"].get("ridge_refit")
-        if not allowed_entry(light) or not allowed_entry(ridge):
+        if slot:
+            edge = r["model_preds"].get(slot)
+        else:
+            edge = min(light, ridge) if allowed_entry(light) and allowed_entry(ridge) else None
+        if not allowed_entry(edge):
             continue
         close = close_time(r["bar_ts"], r["tf"])
         if not 0 <= now - close <= delay:
@@ -79,7 +86,7 @@ def _eligible(candidates, now, delay):
         if (r["dir"] not in ("LONG", "SHORT") or not all(finite_real(r[k]) for k in
                 ("entry", "sl", "tp2", "funding_rate_8h", "funding_z"))
                 or min(entry, sl, r["tp2"]) <= 0 or side*(entry-sl) <= 0
-                or side*(r["tp2"]-entry) <= FIRST * abs(entry-sl)):
+                or side*(r["tp2"]-entry) <= first * abs(entry-sl)):
             continue
         keep = ("sym", "tf", "dir", "entry", "sl", "tp2", "expiry_s", "fill_window_s",
                 "funding_rate_8h", "score")
@@ -87,8 +94,12 @@ def _eligible(candidates, now, delay):
         if "liquidity_rank" in r:
             row.update(liquidity_rank=r["liquidity_rank"], liquidity_week=r["liquidity_week"])
         row.update(status="OPEN", limit_entry=True, filled=False, sent_at=math.ceil(now / 60) * 60,
-                   tp1=entry + side * FIRST * abs(entry-sl), decision=close,
-                   light=light, ridge=ridge, edge=min(light, ridge))
+                   tp1=entry + side * first * abs(entry-sl), decision=close,
+                   edge=edge)
+        if slot:
+            row["full_minutes_only"] = True
+        else:
+            row.update(light=light, ridge=ridge)
         by_symbol.setdefault(row["sym"], []).append(row)
     choices = []
     for group in by_symbol.values():
@@ -101,7 +112,7 @@ def _eligible(candidates, now, delay):
     return sorted(choices, key=lambda r: (-r["edge"], -r["score"], r["sym"]))
 
 
-def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=None):
+def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=None, first=FIRST, slot=None):
     """Advance a separate ledger. Halt admissions on a data gap or a model change."""
     rows = [dict(r) for r in book.get("rows", [])]
     gap = False
@@ -117,26 +128,66 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
             gap = True
             continue
         replay_open_signal_bars(r, frame, end, expiry_seconds=r["expiry_s"],
-                                tp1_r=FIRST, tp2_r=2.5, tp1_weight=.5)
+                                tp1_r=first, tp2_r=2.5, tp1_weight=.5)
     stats = summary(rows, now)
     frozen = book.get("identity", identity)
     if not gap and identity and frozen == identity:
-        half = replace(cfg, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
+        risk_cfg = cfg if slot else replace(cfg, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
         seen = {(r["sym"], r["decision"]) for r in rows}
         active = [r for r in rows if r["status"] == "OPEN"]
-        for row in _eligible(candidates, max(now, observed_at or now), delay):
+        admitted = 0
+        for row in _eligible(candidates, max(now, observed_at or now), delay, first, slot):
+            if slot and admitted >= MAX_ALERTS_PER_SCAN:
+                break
             if len(rows) >= LIMIT:
                 break
             if (row["sym"], row["decision"]) in seen or any(r["sym"] == row["sym"] for r in active):
                 continue
             ok, _, risk = check_portfolio_risk_gate(
                 row["dir"], [r["dir"] for r in active], stats["daily_r"], stats["dd_pct"],
-                cfg=half, timeframe=row["tf"], open_pre_tp1_risks=[r["risk_pct"]/100 for r in active])
+                cfg=risk_cfg, timeframe=row["tf"], open_pre_tp1_risks=[r["risk_pct"]/100 for r in active])
             if ok:
                 row["risk_pct"] = risk * 100
+                admitted += 1
                 active.append(row)
                 rows.append(row)
     if not rows:
         return {}
     return dict(identity=frozen, rows=rows, gap=gap, model_changed=identity != frozen,
                 stats=summary(rows, now))
+
+
+def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, cfg, delay, observed_at):
+    """Same observed opportunities, separate exposure, targets and completed-minute exits."""
+    ids = [slot, fingerprints.get(slot), fingerprints.get("xgb"), threshold]
+    frozen = next((state[k]["identity"] for k in MATCH if state.get(k)), ids)
+    aligned = all(state[k].get("identity") == frozen for k in MATCH if state.get(k))
+    valid = (aligned and frozen == ids and all(ids[:3]) and slot != "xgb"
+             and finite_real(threshold) and threshold >= MIN_ENTRY_R)
+    common = []
+    if valid and all(len(state.get(k, {}).get("rows", [])) < LIMIT for k in MATCH):
+        for r in candidates:
+            preds = r.get("model_preds", {})
+            fp = r.get("model_fingerprints", {})
+            if (r.get("grade") not in ("A+", "A", "B+", "B") or r.get("rule_vetoed")
+                    or not finite_real(r.get("score")) or not 70 <= r["score"] <= 100
+                    or not all(fp.get(k) == fingerprints[k] and finite_real(preds.get(k))
+                               for k in (slot, "xgb"))):
+                continue
+            common.append(r)
+
+    def replay(ideas):
+        out = {}
+        for key, name, first in ((CONTROL, slot, 1.5), (XGB, "xgb", 1.2)):
+            eligible = [r for r in ideas if r["model_preds"][name] >= (threshold if key == CONTROL else MIN_ENTRY_R)]
+            book = advance(state.get(key, {}), eligible, frames, now, ids if valid else None,
+                           cfg, delay, observed_at=observed_at, first=first, slot=name)
+            if book:
+                out[key] = book
+        return out
+
+    result = replay(common)
+    if common and any(b["gap"] for b in result.values()):
+        # Do not start new positions on either side with incomplete coverage.
+        result = replay([])
+    return result

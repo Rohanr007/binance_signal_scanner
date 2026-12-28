@@ -1865,7 +1865,7 @@ def scan_market_once(
                 logger.warning("Context study unavailable", exc_info=True)
                 sig._context = None
         _finalize_margin(sig, cd)
-        if claims is not None and sig._ridge_observation is not None:
+        if claims is not None and sig.ml_active and finite_real(sig.expected_r):
             try:
                 paper_candidates.append(_build_ledger_dict(sig, wall_start))
             except Exception:
@@ -1989,7 +1989,22 @@ def scan_market_once(
         state_changed |= updates_sent
 
     # Independent paper results never enter alert gating, live proof or promotion.
-    for book_key in (paper_review.BOOKS if claims is not None else ()):
+    if claims is not None:
+        try:
+            paired = paper_review.paired_books(
+                state, paper_candidates, bars_1m, wall_start, model_fingerprints, slot,
+                champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, time.time())
+            json.dumps(paired, allow_nan=False)
+            for key, book in paired.items():
+                if book != state.get(key):
+                    state[key] = book
+                    state_changed = True
+            logger.info("Forward TP1 review | %s", json.dumps({
+                k:dict(gap=v["gap"], changed=v["model_changed"], stats=v["stats"])
+                for k,v in paired.items()}, allow_nan=False))
+        except Exception:
+            logger.warning("Forward TP1 study unavailable. Retained checkpoint.", exc_info=True)
+    for book_key in ((paper_review.KEY, paper_review.LIQUID_KEY) if claims is not None else ()):
         paper_book = state.get(book_key, {})
         if not paper_book and not paper_candidates:
             continue
