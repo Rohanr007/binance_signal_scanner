@@ -12,7 +12,7 @@ from data_lake import BinanceVisionDataLake
 from universe_review import study
 from ml_ranker import (MLMetaRanker, PureNumpyLinear, FEATURE_NAMES, build_reference_profile,
                        compute_psi_against_profile)
-from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard
+from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard, target_cohort
 from signal_bot import PORTFOLIO_RISK_CFG, entry_grade
 from win_study import probability_review
 from train_ml import (compute_sample_weights, _load_champion_eval_model, load_spot_lake_and_build_records,
@@ -46,6 +46,25 @@ def check_drift_baseline(model, fingerprint, dev, cutoff):
         if not summary["valid"] or max(summary["pred_psi"], summary["max_feature_psi"]) > 1e-10:
             raise ValueError("Drift baseline failed its self-check")
         print("DRIFT_CHECK", tf, len(rows), fingerprint[:12], flush=True)
+
+
+def export_xgb_reference(model, fingerprint, dev, cutoff):
+    """Export only aggregate, pre-holdout distributions for the frozen XGB slot."""
+    for tf in ("1h", "4h"):
+        rows = [r for r in dev if r["tf"] == tf]
+        if len(rows) < 200 or max(r["exit_ts"] for r in rows) >= cutoff:
+            raise ValueError("Insufficient development coverage")
+        x = np.array([r["feat"] for r in rows])
+        scores = model.xgb.predict_raw_batch(x)
+        profile = build_reference_profile(x, scores)
+        check = compute_psi_against_profile(profile, x, scores)
+        if not check["valid"] or max(check["pred_psi"], check["max_feature_psi"]) > 1e-10:
+            raise ValueError("Invalid XGB reference")
+        data = json.dumps(dict(timeframe=tf, fingerprint=fingerprint, n=len(rows),
+                               last_exit=int(max(r["exit_ts"] for r in rows)), cutoff=int(cutoff),
+                               profile=profile), separators=(",", ":"), allow_nan=False)
+        for i in range(0, len(data), 3000):
+            print("XGB_REFERENCE", tf, i, data[i:i+3000], flush=True)
 
 
 def main():
@@ -84,6 +103,8 @@ def main():
     dev = [t for t in records if t["exit_ts"] < end and t["entry_ts"] < end-pd.Timedelta("192h").value]
     if len(dev) < 200:
         raise RuntimeError("Insufficient matured development data")
+    if eligible.get("xgb") and eligible["xgb"] == fingerprints.get("xgb"):
+        export_xgb_reference(champion, eligible["xgb"], dev, end)
     legacy_scores = champion.predict_expected_r_batch(
         np.array([t["feat"] for t in legacy]), S=np.array([t["seq"] for t in legacy]))
     incumbent, floor = policies["incumbent"]
@@ -115,7 +136,7 @@ def main():
     print("RIDGE_PSI",json.dumps({k:v for k,v in drift.items() if k!="feature_psi"}, allow_nan=False))
     half = replace(PORTFOLIO_RISK_CFG, risk_per_trade_pct=.0025, risk_per_trade_4h_pct=.00125)
     ledger = Path("signal_state.json")
-    state = json.loads(ledger.read_text()) if ledger.exists() else {}
+    state = target_cohort(json.loads(ledger.read_text()), 1.5) if ledger.exists() else {}
     for name, (scores, gate) in policies.items():
         key = champion.active_model_name if name=="incumbent" else name
         stats = summarize(valid, scores, gate)
