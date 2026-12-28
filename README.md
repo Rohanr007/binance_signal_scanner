@@ -30,7 +30,6 @@
 ### Paper-trading terminal
 - Virtual $10,000 starting portfolio, equity curve, trade history and active positions.
 - Real Telegram-delivered setups only; live OKX spot reference prices.
-- Adaptive layout for wide desktop screens, tablets and phones.
 
 ### Risk and validation
 - Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown.
