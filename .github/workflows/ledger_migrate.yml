@@ -1,0 +1,27 @@
+name: Initialize private VECTOR ledger
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: signal-scanner
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Copy existing durable state to authenticated storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download signal-ledger --pattern signal_state.json --clobber
+          python3 .github/scripts/private_ledger.py bootstrap
+      - name: Verify private access
+        run: python3 .github/scripts/private_ledger.py verify
