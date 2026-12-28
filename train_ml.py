@@ -81,6 +81,7 @@ from model_registry import (
 )
 from regime import MarketRegimeDetector
 from signal_core import (
+    MIN_PULLBACK_SCORE,
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     DEFAULT_MAX_HOLD_BARS,
     DEFAULT_RISK_PER_TRADE_PCT,
@@ -387,6 +388,7 @@ def build_dataset_for_pair(
     stop_atr_mult: float = DEFAULT_STOP_ATR_MULT,
     tp1_r: float = DEFAULT_TP1_R,
     research_targets: tuple[float, ...] = (),
+    research_score_floor: int = MIN_PULLBACK_SCORE,
     tp2_r: float = DEFAULT_TP2_R,
     tp3_r: float = DEFAULT_TP3_R,
     use_structural_stop: bool = True,
@@ -470,6 +472,7 @@ def build_dataset_for_pair(
             tp3_r=tp3_r,
             use_structural_stop=use_structural_stop,
             apply_live_filters=apply_live_filters,
+            min_pullback_score=research_score_floor,
         )
         if raw_ev is None:
             i += 1

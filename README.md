@@ -82,6 +82,11 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 ## How an alert qualifies
 
+**New setups require B or better.** B starts at 70, B+ at 75, A at 80 and A+ at 90. Existing positions still receive protection. Historical results include all previously delivered grades.
+
+On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving averages on closed Bitcoin candles. A 1H or combined card uses BTC 4H and BTC 1H. Opposing labels mean the trends differ. An edge of +0.078R is a modeled average net reward per unit risk, not a win probability.
+
+
 1. Cloudflare dispatches the public scanner at **00 and 30 minutes past each UTC hour**. The runner has a ten-minute entry window after a candle closes. Monitoring continues outside that window.
 2. The scanner checks closed 1H and 4H candles. Aligned ideas share one 1H+4H card. Opposing ideas compete for a single slot.
 3. A new entry needs valid funding inputs and finite predicted Net-R of **at least +0.010R**, or a higher model threshold. One R represents the planned loss at the stop before costs. Protective updates do not require a positive forecast.

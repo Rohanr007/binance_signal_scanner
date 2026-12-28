@@ -53,7 +53,7 @@ DEFAULT_MAX_HOLD_BARS: int = 48
 MAX_ALERTS_PER_SCAN: int = 5
 
 # Canonical entry / filter constants shared by training, portfolio backtest, and live scanner
-MIN_PULLBACK_SCORE: int = 65
+MIN_PULLBACK_SCORE: int = 70
 MIN_BREAKOUT_SCORE: int = 80
 MIN_VOLUME_RATIO: float = 0.85
 MIN_SR_ROOM_R_PULLBACK: float = 0.90

@@ -156,18 +156,15 @@ HIGH_VOL_ATR_PCT_CAP: dict[str, float] = {
 
 # Canonical costs, grades, risk & anti-burst controls
 ROUND_TRIP_FEE_RATE: float = ENTRY_TAKER_COST + STOP_TAKER_COST  # 0.18% (fees + slippage)
-GRADE_A_PLUS_SCORE: int = 90
-GRADE_A_SCORE: int = 80
-GRADE_B_PLUS_SCORE: int = 75
-GRADE_B_SCORE: int = 70
-GRADE_C_PLUS_SCORE: int = 65
-GRADE_RISK_PCT: dict[str, float] = {
-    "A+": 0.5,
-    "A": 0.5,
-    "B+": 0.5,
-    "B": 0.5,
-    "C+": 0.5,
-}
+GRADE_BANDS = ((90, "A+"), (80, "A"), (75, "B+"), (MIN_PULLBACK_SCORE, "B"))
+
+
+def entry_grade(score: int) -> str | None:
+    if not finite_real(score) or not 0 <= score <= 100 or int(score) != score:
+        return None
+    return next((grade for floor, grade in GRADE_BANDS if score >= floor), None)
+
+
 PORTFOLIO_RISK_CFG = PortfolioRiskConfig(
     risk_per_trade_pct=DEFAULT_RISK_PER_TRADE_PCT,
     max_total_open_risk_pct=0.025,
@@ -547,19 +544,10 @@ def evaluate_symbol_timeframe(
         logger.debug("Candidate exceeded the chase cap")
         return None
 
-    score = int(raw["score"])
-    if score >= GRADE_A_PLUS_SCORE:
-        grade = "A+"
-    elif score >= GRADE_A_SCORE:
-        grade = "A"
-    elif score >= GRADE_B_PLUS_SCORE:
-        grade = "B+"
-    elif score >= GRADE_B_SCORE:
-        grade = "B"
-    elif score >= GRADE_C_PLUS_SCORE:
-        grade = "C+"
-    else:
+    grade = entry_grade(raw["score"])
+    if grade is None:
         return None
+    score = int(raw["score"])
 
     market_ref = raw["entry"]
     d = raw["d_sign"]
@@ -605,7 +593,7 @@ def evaluate_symbol_timeframe(
     target_risk = (
         PORTFOLIO_RISK_CFG.risk_per_trade_4h_pct * 100.0
         if str(timeframe).lower() == "4h"
-        else GRADE_RISK_PCT.get(grade, TARGET_WALLET_RISK_PCT)
+        else TARGET_WALLET_RISK_PCT
     )
     total_risk_with_fee = margin_risk_pct + sl_fee_margin_pct
     suggested_wallet_margin_pct = _margin_budget(target_risk, total_risk_with_fee)
@@ -736,7 +724,7 @@ ML_MED_EDGE_PROB: float = 0.50
 def _ml_conviction_label(s: TradeSignal) -> str:
     if s.ml_task == "regression":
         if s.expected_r >= ML_HIGH_CONF_R:
-            return "🟢 High Confidence"
+            return "🟢 Higher edge"
         if s.expected_r >= ML_MED_EDGE_R:
             return "🟡 Medium Edge"
         return "🟡 Positive Edge" if s.expected_r > 0 else "🔴 Low Edge"
@@ -854,7 +842,7 @@ def format_signal_card(s: TradeSignal) -> str:
             f"TP3  <code>{_fmt_price(s.tp3, dec)}</code>  ({target_r(s.tp3)} ref | +{s.tp3_price_pct:.2f}%)\n"
             f"50% at TP1 · 50% at TP2{plan_block}{context_block}\n")
     detail = (f"{ml_line}{agree_line}{thesis_line}"
-              f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC <b>{s.btc_bias}/{s.btc_1h_bias}</b> · Breadth {s.mkt_breadth * 100:.0f}%\n"
+              f"📊 {htf_lbl} <b>{s.htf_bias}</b> · BTC {htf_lbl} <b>{s.btc_bias}</b> · BTC {'4H' if tf_lo == '4h' else '1H'} <b>{s.btc_1h_bias}</b> · Breadth {s.mkt_breadth * 100:.0f}%\n"
               f"ADX {s.adx} · RSI {s.rsi} · Vol {s.vol_ratio:.2f}x · ATR {s.atr_pct:.2f}%{v24_part}\n"
               f"Est. liquidation <code>{_fmt_price(s.approx_liq_price, dec)}</code>")
     if intel_section:
@@ -1390,6 +1378,9 @@ def _passes_stage2_quality_gate(
 
 
 def _entry_veto(sig: TradeSignal, threshold: float) -> str:
+    grade = entry_grade(getattr(sig, "score", None))
+    if grade is None or grade != getattr(sig, "grade", None):
+        return "invalid_entry_grade"
     if not sig.ml_active or sig.ml_task != "regression":
         return "ml_unavailable_or_not_net_r"
     return entry_veto(sig.ml_prob, sig.expected_r, threshold)

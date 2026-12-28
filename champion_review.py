@@ -13,7 +13,8 @@ from universe_review import study
 from ml_ranker import (MLMetaRanker, PureNumpyLinear, FEATURE_NAMES, build_reference_profile,
                        compute_psi_against_profile)
 from model_registry import MODELS_DIR, load_registry, compute_live_shadow_scoreboard
-from signal_bot import PORTFOLIO_RISK_CFG
+from signal_bot import PORTFOLIO_RISK_CFG, entry_grade
+from win_study import probability_review
 from train_ml import (compute_sample_weights, _load_champion_eval_model, load_spot_lake_and_build_records,
                       run_portfolio_simulation)
 
@@ -58,8 +59,11 @@ def main():
     print("Evaluation snapshot",version,champion.active_model_name, pd.Timestamp(cutoff,unit="ns",tz="UTC"),flush=True)
     targets = (0.9, 1.0, 1.2)
     records, _, _ = load_spot_lake_and_build_records(
-        years=10, use_rest_tail=False, apply_live_filters=True, research_targets=targets
+        years=10, use_rest_tail=False, apply_live_filters=True, research_targets=targets, research_score_floor=65
     )
+    # One archive pass, then independently rerun both portfolios from flat.
+    legacy = [t for t in records if t["entry_ts"] >= cutoff]
+    records = [t for t in records if entry_grade(t["score"])]
     valid = [t for t in records if t["entry_ts"] >= cutoff]
     if not valid:
         raise RuntimeError("No matched OOS rows")
@@ -80,6 +84,17 @@ def main():
     dev = [t for t in records if t["exit_ts"] < end and t["entry_ts"] < end-pd.Timedelta("192h").value]
     if len(dev) < 200:
         raise RuntimeError("Insufficient matured development data")
+    legacy_scores = champion.predict_expected_r_batch(
+        np.array([t["feat"] for t in legacy]), S=np.array([t["seq"] for t in legacy]))
+    incumbent, floor = policies["incumbent"]
+    filtered, diagnostics = probability_review(dev, valid, incumbent)
+    print("WIN_DIAGNOSTICS", json.dumps(diagnostics, allow_nan=False), flush=True)
+    for name, cohort, predictions in (("prior", legacy, legacy_scores), ("B_floor", valid, incumbent),
+                                       ("B_win_filter", valid, filtered)):
+        stressed = [dict(r, r=r["r"] - .05) if r["filled"] else r for r in cohort]
+        for cost, rows in (("normal", cohort), ("stress", stressed)):
+            print("GRADE_STUDY", name, cost, json.dumps(summarize(rows, predictions, floor),
+                  allow_nan=False), flush=True)
     if eligible.get(champion.active_model_name) == fingerprints.get(champion.active_model_name):
         check_drift_baseline(champion, eligible.get(champion.active_model_name), dev, end)
     sw = compute_sample_weights(np.array([t["entry_ts"] for t in dev]),
