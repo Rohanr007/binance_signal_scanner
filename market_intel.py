@@ -587,10 +587,12 @@ def fetch_coinglass_cme_btc_oi(timeout: int = 5) -> float | None:
 def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[dict[str, str]]:
     """Fetch recent crypto headlines from public RSS feeds (Cointelegraph + Cryptonews)."""
     feeds = [
+        ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_monetary.xml"),
         ("Cointelegraph", "https://cointelegraph.com/rss"),
         ("Cryptonews", "https://cryptonews.com/news/feed/"),
     ]
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=max_age_hours)
+    observed = datetime.now(timezone.utc)
+    cutoff = observed - timedelta(hours=max_age_hours)
     results: list[dict[str, str]] = []
     seen_titles: set[str] = set()
 
@@ -605,17 +607,14 @@ def fetch_recent_headlines(max_age_hours: int = 12, timeout: int = 5) -> list[di
             for item in root.findall("./channel/item")[:15]:
                 title = (item.findtext("title") or "").strip()
                 pub = (item.findtext("pubDate") or "").strip()
-                if not title:
+                if not title or not pub:
                     continue
-                if pub:
-                    try:
-                        dt = parsedate_to_datetime(pub)
-                        if dt.tzinfo is None:
-                            dt = dt.replace(tzinfo=timezone.utc)
-                        if dt < cutoff:
-                            continue
-                    except Exception:
-                        pass
+                try:
+                    dt = parsedate_to_datetime(pub)
+                    if dt.tzinfo is None or not cutoff <= dt <= observed:
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 out.append({"source": source, "title": title, "pubDate": pub})
         except Exception as exc:
             logger.debug("RSS fetch failed (%s): %s", source, exc)
@@ -945,6 +944,9 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
         if r.status_code == 200:
             data = r.json().get("data") or []
             if data:
+                age = datetime.now(timezone.utc).timestamp() - int(data[0]["ts"]) / 1000
+                if not -2 <= age <= 30:
+                    return None, None
                 bids = data[0].get("bids") or []
                 asks = data[0].get("asks") or []
                 if bids and asks:
@@ -1165,9 +1167,9 @@ def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str
 
     if cd.top_pos_ls is not None and cd.ls_ratio is not None:
         if direction == "LONG" and cd.ls_ratio >= 2.2 and cd.top_pos_ls <= 0.95:
-            notes.append(f"Whales net short ({cd.top_pos_ls:.2f}) vs retail ({cd.ls_ratio:.2f})")
+            notes.append(f"Top traders net short ({cd.top_pos_ls:.2f}) vs retail ({cd.ls_ratio:.2f})")
         elif direction == "SHORT" and cd.ls_ratio <= 0.7 and cd.top_pos_ls >= 1.25:
-            notes.append(f"Whales net long ({cd.top_pos_ls:.2f}) vs retail ({cd.ls_ratio:.2f})")
+            notes.append(f"Top traders net long ({cd.top_pos_ls:.2f}) vs retail ({cd.ls_ratio:.2f})")
 
     if cd.oi_4h_pct is not None:
         if direction == "LONG" and cd.oi_4h_pct <= -1.0:
@@ -1369,7 +1371,7 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
 
     smart_parts: list[str] = []
     if cd.top_pos_ls is not None:
-        smart_parts.append(f"Whales <code>{cd.top_pos_ls:.2f}</code>")
+        smart_parts.append(f"Top positions L/S <code>{cd.top_pos_ls:.2f}</code>")
     if cd.book_imbalance is not None:
         smart_parts.append(f"OKX book <code>{cd.book_imbalance * 100:+.0f}%</code>")
     if cd.basis_bps is not None:
@@ -1472,7 +1474,7 @@ def format_macro_heartbeat(
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"🧲 OI {oi_str}")
-    whale_part = f" · Whales <code>{macro.btc_top_pos_ls:.2f}</code>" if macro.btc_top_pos_ls is not None else ""
+    whale_part = f" · Top positions L/S <code>{macro.btc_top_pos_ls:.2f}</code>" if macro.btc_top_pos_ls is not None else ""
     lines.append(f"⚖️ L/S {ls_str}{whale_part} · Taker Buy {tk_str}")
     book_part = f" · OKX book <code>{macro.btc_book_imbalance * 100:+.0f}%</code>" if macro.btc_book_imbalance is not None else ""
     lines.append(f"💸 Funding preview {fr_str}{book_part}")

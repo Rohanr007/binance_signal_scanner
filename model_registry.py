@@ -515,6 +515,9 @@ def paired_shadow_scoreboard(state, incumbent, challenger):
         for r in records:
             if not isinstance(r, dict) or r.get("rule_vetoed") or r.get("full_minutes_only") is not True:
                 continue
+            if (r.get("grade") not in ("B", "B+", "A", "A+")
+                    or not finite_real(r.get("score")) or not 70 <= r["score"] <= 100):
+                continue
             if not all(r.get(k) for k in ("sym", "bar_ts", "tf", "dir")):
                 continue
             if not finite_real(r.get("r")) or not finite_real(r.get("resolved_at")):
@@ -605,7 +608,13 @@ def _paired_comparison(cp, ch, cfg, deltas):
     deltas.update(material_improvements=improvements, material_regressions=regressions)
     # A better hit rate can settle a tie, never override missing profit or risk evidence.
     economic_gain = any(votes[k] > 0 for k in ("portfolio_return_pct", "stress_return_pct", "portfolio_dd_unrounded_pct"))
-    if (not economic_gain or improvements < 2 or improvements < regressions
+    # One material economic win may suffice when the hit rate also rises
+    # and every other measured outcome is at least as good in both replays.
+    efficient = (economic_gain and improvements == 1 and wr_ch - wr_cp >= 2
+                 and all(ch[k] >= cp[k] for k in fields if "dd_" not in k)
+                 and all(ch[k] <= cp[k] for k in fields if "dd_" in k))
+    deltas["win_rate_path"] = int(efficient)
+    if not efficient and (not economic_gain or improvements < 2 or improvements < regressions
             or (improvements == regressions and wr_ch - wr_cp < 1)):
         failures.append("Need broad improvement including portfolio return, stressed return or drawdown")
     if votes["portfolio_return_pct"] < 0 and votes["stress_return_pct"] < 0:

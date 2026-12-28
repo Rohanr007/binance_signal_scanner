@@ -52,10 +52,10 @@ def test_cost_risk_alignment_and_missing_evidence():
 
 
 def test_joint_forward_cohort_filters_wrong_id_missing_gate_and_unfilled():
-    row = dict(sym="TEST", dir="LONG", tf="1h", bar_ts="x", status="WIN2", resolved_at=5000,
+    row = dict(grade="B", score=70, sym="TEST", dir="LONG", tf="1h", bar_ts="x", status="WIN2", resolved_at=5000,
                full_minutes_only=True, filled=True, r=1., model_fingerprints=dict(ensemble="A", tcn="B"),
                model_preds=dict(ensemble=.02, tcn=.2), model_gates=dict(ensemble=True, tcn=True))
-    sample = [row, row, dict(row, bar_ts="y", model_fingerprints=dict(ensemble="X", tcn="B")),
+    sample = [row, row, dict(row, bar_ts="c", score=69, grade="C+"), dict(row, bar_ts="y", model_fingerprints=dict(ensemble="X", tcn="B")),
               dict(row, bar_ts="z", model_gates=dict(ensemble=True)),
               dict(row, bar_ts="u", status="UNFILLED", filled=False, r=0.),
               dict(row, bar_ts="t", model_preds=dict(ensemble=-.05, tcn=.2),
@@ -72,3 +72,14 @@ def test_same_window_stress_reserves_cost_only_for_fills():
     result = _matched_replay(rows, np.ones(5), .01, stressed)["metrics"]
     assert result["stress_fills"] == result["filled_trades"] == 4
     assert result["stress_avg_r"] == .95 and result["avg_r_per_filled"] == 1.
+
+
+def test_one_economic_gain_requires_two_points_and_no_other_regression():
+    cp, _ = evidence()
+    ch = dict(cp, filled_wins=116, portfolio_return_pct=13.)
+    assert vote(cp, ch).promoted
+    assert not vote(cp, dict(ch, filled_wins=111)).promoted
+    assert not vote(cp, dict(ch, stress_dd_pct=10.01)).promoted
+    assert not vote(cp, dict(ch, stress_return_pct=2.99)).promoted
+    assert not vote(cp, dict(ch, portfolio_return_pct=11.)).promoted
+    assert not vote(cp, ch, board={}).promoted

@@ -159,6 +159,20 @@ def main():
         for threshold in (.01, .10, .20, .30):
             compare(valid, name, values, threshold)
 
+    # Observed windows, fixed weights. Secondary studies cannot authorize promotion.
+    for name, values in (("lightgbm", light), ("xgboost", preds["xgb"]),
+                         ("agreement", blend), ("ensemble", policies["incumbent"][0])):
+        for first in (None, 1.2):
+            rows = valid if first is None else [{**r, **r["exit_variants"][first]} for r in valid]
+            stress = [dict(r, r=r["r"]-.05) if r["filled"] else r for r in rows]
+            for mode, cfg in (("base", PORTFOLIO_RISK_CFG), ("half", half)):
+                for cost, cohort in (("normal", rows), ("stress", stress)):
+                    metrics = summarize(cohort, values, MIN_ENTRY_R, cfg)
+                    print("ROBUSTNESS", name, first or "default", mode, cost, json.dumps(
+                        {k:metrics[k] for k in ("filled_trades", "filled_win_rate_pct", "avg_r_per_filled",
+                         "portfolio_return_pct", "portfolio_max_dd_pct", "profit_factor")}, allow_nan=False),
+                         flush=True)
+
     # Scores still estimate the original payoff. Use as a frozen entry mask
     # only. Changed payoffs require new training and independent forward data.
     for first in targets:
