@@ -24,7 +24,7 @@
 **[VECTOR's live public terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
 ### Signal intelligence
-- LightGBM + XGBoost ensemble with 1H and 4H analysis.
+- XGBoost entry scoring with 1H and 4H analysis.
 - Closed-candle signals, confirmed delivery and minute replay.
 
 ### Paper-trading terminal
@@ -69,7 +69,8 @@ The public scanner is the only production Telegram sender. The terminal never di
 | Path | Current status |
 | --- | --- |
 | **Alerts** | LONG and SHORT with spot-reference candles, funding source shown on the card |
-| **Champion** | `v20261225_0929` · LightGBM and XGBoost ensemble |
+| **Live signals** | XGBoost · `v20261225_0929-xgb12` · operator selection under forward validation |
+| **Registered comparison** | `v20261225_0929` · LightGBM and XGBoost ensemble · 1.5R first target |
 | **Monitoring** | One-minute candle replay, setup warnings and persistent delivery receipts |
 | **Research only** | Independent spot BUY and SELL exits, native USD-M LONG and SHORT models |
 
@@ -83,12 +84,12 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 **New setups require B or better.** B starts at 70, B+ at 75, A at 80 and A+ at 90. Existing positions still receive protection. Historical results include all previously delivered grades.
 
-On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving averages on closed Bitcoin candles. A 1H or combined card uses BTC 4H and BTC 1H. Opposing labels mean the trends differ. An edge of +0.078R is a modeled average net reward per unit risk, not a win probability.
+On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving averages on closed Bitcoin candles. A 1H or combined card uses BTC 4H and BTC 1H. Opposing labels mean the trends differ. The XGBoost entry score uses the original 1.5R training labels. Treat it as a ranking signal. It does not estimate win probability or calibrated returns for the new exits.
 
 
 1. Cloudflare dispatches the public scanner at **00 and 30 minutes past each UTC hour**. The runner has a ten-minute entry window after a candle closes. Monitoring continues outside that window.
 2. The scanner checks closed 1H and 4H candles. Aligned ideas share one 1H+4H card. Opposing ideas compete for a single slot.
-3. A new entry needs valid funding inputs and finite predicted Net-R of **at least +0.010R**, or a higher model threshold. One R represents the planned loss at the stop before costs. Protective updates do not require a positive forecast.
+3. A new entry needs valid funding inputs and a finite entry score of **at least +0.010R**, or a higher model threshold. One R represents the planned loss at the stop before costs. Protective updates do not require a positive forecast.
 4. The scanner checks the risk budget and records a claim before Telegram delivery. An uncertain claim suppresses retries to avoid duplicates. Review delivery receipts before intervening.
 
 ## Forward model comparisons
@@ -97,17 +98,23 @@ The terminal compares six challengers on setups scored by both sides with the sa
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
-### First-target experiment
+### Replay behind the production selection
 
 A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52369235158) compared the same entry window from October 2025 through November 2026. Results below are cumulative portfolio simulations at standard risk. Stress charges another 0.05R per fill and reruns the exposure decisions.
 
 | Policy | Fills | Net wins | Mean net R | Profit factor | Return | Max drawdown | Stressed return |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Earlier floor of 65 | 1,071 | 46.03% | +0.0793 | 1.142 | +29.43% | 11.33% | −8.63% |
-| Champion, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
+| Registered ensemble, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
 | XGBoost, B or better, first target at 1.2R | 1,067 | 52.48% | +0.1033 | 1.210 | +41.51% | 11.10% | +22.31% |
 
-The last row was selected after reviewing multiple variations on the same history. The XGBoost score was trained on the original exits and serves only as an entry filter in this experiment. A separate forward study compares this 1.2R target with the Champion’s 1.5R target. Each simulated book keeps its own exposure and outcomes. Missing minute data or changed weights pause admissions. Neither book sends alerts. The dashboard’s standard XGBoost comparison uses the original exits, so it measures a different question. All results are modeled, and losses can exceed the historical drawdown.
+The operator selected XGBoost after comparing multiple variations on the same history. This change did not pass through automatic promotion. Forward profitability remains unproven.
+
+**New signals** take 50% at 1.2R and 50% at 2.5R. The stop moves to entry on the bar after the first target. The 3.5R level is a reference only. Each row keeps its own first target through final settlement. Earlier positions keep 1.5R. All open exposure and historical drawdown still count.
+
+The terminal compares entry models on the new 1.2R exits. A separate paper study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
+
+**Rollback** requires changing `LIVE_POLICY` in `production_policy.py` to `"registered"` and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
 
 ### Context study
 
@@ -117,7 +124,7 @@ Inputs include OKX top-trader positioning, taker flow, spread, basis and open in
 
 ### Isolated margin
 
-The scanner can suggest up to 10× for BTC, ETH and BNB. The top tier requires A+, the existing trend and volatility checks, at least +0.05R predicted edge, four passing base models, estimated reward after trading costs of at least 1.25 times stop risk, moderate funding, a tight recent book and recent headline coverage outside flagged events. Lower tiers apply otherwise. The margin estimate includes a stop and trading-cost allowance of at most 10% of isolated margin, with wallet risk unchanged. Funding, gaps and exchange liquidation rules can produce larger losses.
+The scanner can suggest up to 10× for BTC, ETH and BNB. The top tier requires A+, the existing trend and volatility checks, an entry score of at least +0.05R, four passing base models, estimated reward after trading costs of at least 1.25 times stop risk, moderate funding, a tight recent book and recent headline coverage outside flagged events. Lower tiers apply otherwise. The margin estimate includes a stop and trading-cost allowance of at most 10% of isolated margin, with wallet risk unchanged. Funding, gaps and exchange liquidation rules can produce larger losses.
 
 ## Portfolio controls
 

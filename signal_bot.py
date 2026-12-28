@@ -75,7 +75,8 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from drift_monitor import observe_candidate, frozen_reference
-from model_registry import check_live_drawdown_rollback
+from model_registry import check_live_drawdown_rollback, target_cohort
+from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     MAX_ALERTS_PER_SCAN,
@@ -250,6 +251,7 @@ class TradeSignal:
     risk_pct: float = 0.5
     validation_label: str = "VALIDATION PHASE"
     proof_closed_n: int = 0
+    tp1_r: float = DEFAULT_TP1_R
     _raw_eval: dict[str, Any] | None = None
     _seq_feats: Any = None
     _utc_hour: int = 0
@@ -448,7 +450,7 @@ def _score_all_ml_models(
         }
     p_ens, p_lr, p_gb = ml_model.predict_components(feat_vec)
     fee_r = (raw["entry"] * ROUND_TRIP_FEE_RATE) / raw["stop_dist"] if raw["stop_dist"] > 0 else 0.12
-    exp_r = ml_model.expected_value_r(p_ens, tp1_r=DEFAULT_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
+    exp_r = ml_model.expected_value_r(p_ens, tp1_r=LIVE_TP1_R, tp2_r=DEFAULT_TP2_R, fee_r=fee_r)
     return {
         "ml_prob": round(p_ens, 4), "ml_lr_prob": round(p_lr, 4),
         "ml_gbdt_prob": round(p_gb, 4) if p_gb is not None else None,
@@ -529,7 +531,7 @@ def evaluate_symbol_timeframe(
         min_sr_room_r=MIN_SR_ROOM_R_PULLBACK,
         max_atr_pct=HIGH_VOL_ATR_PCT_CAP.get(timeframe, 1.9) * 1.4,
         stop_atr_mult=DEFAULT_STOP_ATR_MULT,
-        tp1_r=DEFAULT_TP1_R,
+        tp1_r=LIVE_TP1_R,
         tp2_r=DEFAULT_TP2_R,
         tp3_r=DEFAULT_TP3_R,
         use_structural_stop=True,
@@ -573,7 +575,7 @@ def evaluate_symbol_timeframe(
     sl_fee_margin_pct = (ENTRY_MAKER_COST + STOP_TAKER_COST) * 100.0 * leverage
     liq_move = max(0.01, (1.0 / leverage) - MAINTENANCE_MARGIN_RATE)
     sl_px = entry - stop_dist * d
-    tp1_px = entry + stop_dist * DEFAULT_TP1_R * d
+    tp1_px = entry + stop_dist * LIVE_TP1_R * d
     tp2_px = entry + stop_dist * DEFAULT_TP2_R * d
     tp3_px = entry + stop_dist * DEFAULT_TP3_R * d
     if d == 1:
@@ -585,7 +587,7 @@ def evaluate_symbol_timeframe(
         entry_high = entry + atr_v * 0.05
         approx_liq = entry * (1.0 + liq_move)
 
-    tp1_p = stop_pct * DEFAULT_TP1_R
+    tp1_p = stop_pct * LIVE_TP1_R
     tp2_p = stop_pct * DEFAULT_TP2_R
     tp3_p = stop_pct * DEFAULT_TP3_R
     tp1_net_m = max(0.0, tp1_p * leverage - tp_fee_margin_pct)
@@ -652,6 +654,7 @@ def evaluate_symbol_timeframe(
         entry_high=entry_high,
         stop_loss=sl_px,
         tp1=tp1_px,
+        tp1_r=LIVE_TP1_R,
         tp2=tp2_px,
         tp3=tp3_px,
         stop_pct=round(stop_pct, 2),
@@ -742,6 +745,8 @@ def _ml_status_badge(s: TradeSignal) -> str:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
     edge_display = "<0.001R" if 0.0 < s.expected_r < 0.0005 else f"{clean_r:+.3f}R"
+    if s.model_version == XGB_VERSION:
+        return f"XGBoost · entry score <code>{_html_escape(edge_display)}</code> · TP1 {s.tp1_r:g}R"
     conv = _ml_conviction_label(s)
     ver_part = f"<code>{_html_escape(s.model_version)}</code> · " if s.model_version else ""
     lbl = _html_escape(s.model_label) if s.model_label else "LGB+XGB"
@@ -1048,7 +1053,8 @@ def _finalize_margin(sig: TradeSignal, cd: CoinDerivatives) -> None:
     """The technical tier is an upper bound. Never enlarge wallet risk."""
     stop = abs(sig.entry - sig.stop_loss) * 100 / sig.entry
     cost = ROUND_TRIP_FEE_RATE * 100
-    target = (DEFAULT_TP1_WEIGHT * DEFAULT_TP1_R + (1-DEFAULT_TP1_WEIGHT) * DEFAULT_TP2_R)
+    first = getattr(sig, "tp1_r", DEFAULT_TP1_R)
+    target = (DEFAULT_TP1_WEIGHT * first + (1-DEFAULT_TP1_WEIGHT) * DEFAULT_TP2_R)
     tp_cost = (ENTRY_MAKER_COST + TP_MAKER_COST) * 100
     net_rr = (target * stop - tp_cost) / (stop + cost)
     votes = sum((sig.model_gates or {}).get(k) is True for k in BASE_MODEL_ORDER)
@@ -1066,7 +1072,7 @@ def _finalize_margin(sig: TradeSignal, cd: CoinDerivatives) -> None:
     sig.suggested_wallet_margin_pct = _margin_budget(sig.risk_pct, (stop + cost)*lev)
     sign = 1 if sig.direction == "LONG" else -1
     sig.approx_liq_price = sig.entry * (1 - sign * (1/lev - MAINTENANCE_MARGIN_RATE))
-    for n, multiple in enumerate((DEFAULT_TP1_R, DEFAULT_TP2_R, DEFAULT_TP3_R), 1):
+    for n, multiple in enumerate((first, DEFAULT_TP2_R, DEFAULT_TP3_R), 1):
         setattr(sig, f"tp{n}_net_margin_pct", round(max(0., (stop*multiple - tp_cost)*lev), 1))
 
 
@@ -1206,7 +1212,7 @@ def _replay_ledger_list(
             bars_df,
             now_ts,
             expiry_seconds=exp_s,
-            tp1_r=DEFAULT_TP1_R,
+            tp1_r=rec.get("tp1_r", DEFAULT_TP1_R),
             tp2_r=DEFAULT_TP2_R,
             tp1_weight=DEFAULT_TP1_WEIGHT,
         )
@@ -1282,6 +1288,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "entry": round(sig.entry, 6),
         "sl": round(sig.stop_loss, 6),
         "tp1": round(sig.tp1, 6),
+        "tp1_r": getattr(sig, "tp1_r", DEFAULT_TP1_R),
         "tp2": round(sig.tp2, 6),
         "funding_rate_8h": round((sig.funding_rate_pct or 0.0) / 100.0, 6),
         "funding_z": round(sig.funding_z, 3),
@@ -1597,7 +1604,7 @@ def scan_market_once(
             )
             send_telegram_alert(token, chat_id, rb_msg)
 
-        ml_model = MLMetaRanker.load()
+        ml_model = select_model(MLMetaRanker.load())
         model_fingerprints = ml_model.model_fingerprints()
         ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
@@ -1777,14 +1784,16 @@ def scan_market_once(
             degraded_reasons.append(f"Funding history missing for {missing_fund}/{len(shortlist_syms)} shortlisted pairs")
     intel_ms = (time.monotonic() - t_int) * 1000.0
 
-    proof = evaluate_live_proof(extract_closed_r_from_ledger(state.get("__ledger__")))
+    # Evaluate evidence separately. Portfolio risk below retains ALL history and open positions.
+    cohort_state = target_cohort(state, LIVE_TP1_R)
+    proof = evaluate_live_proof(extract_closed_r_from_ledger(cohort_state["__ledger__"]))
     daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
 
     # Re-score ALL active + shadow models with real live funding_rate & funding_z
     passed_stage2: list[TradeSignal] = []
     slot = ml_model.active_model_name if ml_enabled else ""
     try:
-        matured = list(arena.matured(state, wall_start, slot, model_fingerprints.get(slot)))
+        matured = list(arena.matured(cohort_state, wall_start, slot, model_fingerprints.get(slot)))
     except (TypeError, ValueError, KeyError, AttributeError):
         logger.warning("Invalid forward observations, skipping adaptive fit")
         matured = []
@@ -1992,7 +2001,8 @@ def scan_market_once(
     if claims is not None:
         try:
             paired = paper_review.paired_books(
-                state, paper_candidates, bars_1m, wall_start, model_fingerprints, slot,
+                state, paper_candidates, bars_1m, wall_start, model_fingerprints,
+                "ensemble" if LIVE_POLICY == "xgb-12-v1" and slot else slot,
                 champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, time.time())
             json.dumps(paired, allow_nan=False)
             for key, book in paired.items():
@@ -2032,11 +2042,11 @@ def scan_market_once(
     if ml_enabled and ml_model.is_regression and model_fingerprints.get(slot):
         try:
             rivals = [(k, model_fingerprints.get(k), ml_model.model_thresholds.get(k, champ_eval_th))
-                      for k in BASE_MODEL_ORDER]
+                      for k in (*BASE_MODEL_ORDER, "ensemble") if k != slot]
             if ridge_snapshot:
                 rivals.append((ridge_shadow.NAME, ridge_snapshot[1], MIN_ENTRY_R))
-            pairs = arena.scoreboard(state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
-            report = dict(pairs=pairs, context=arena.diagnostics(matured))
+            pairs = arena.scoreboard(cohort_state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
+            report = dict(policy=LIVE_POLICY, pairs=pairs, context=arena.diagnostics(matured))
             logger.info("B floor 70 | forward research %s", json.dumps(report, allow_nan=False))
             if report != state.get(arena.KEY):
                 state[arena.KEY] = report
@@ -2049,7 +2059,8 @@ def scan_market_once(
 
     if claims is not None:
         try:
-            cohort = [r for r in state.get("__ledger__", []) if r.get("watch_enabled") is True
+            cohort = [r for r in state.get("__ledger__", []) if r.get("tp1_r", DEFAULT_TP1_R) == LIVE_TP1_R
+                      and r.get("watch_enabled") is True
                       and r.get("full_minutes_only") is True and not r.get("shadow_reason")
                       and model_fingerprints.get(slot)
                       and (r.get("model_fingerprints") or {}).get(slot) == model_fingerprints[slot]]
@@ -2061,9 +2072,9 @@ def scan_market_once(
             logger.warning("Delivered setup metrics unavailable")
     elapsed_ms = (time.monotonic() - t0) * 1000.0
     if ml_enabled and ml_model.is_regression:
-        avail_tag = ",".join(ml_model.available_base_models())
+        avail_tag = ",".join(k for k in model_fingerprints if k != slot)
         ver_tag = str((ml_model.metadata or {}).get("model_version") or "?")
-        ml_tag = f"NETR({ver_tag},active={ml_model.active_components_label()},shadow={avail_tag},gate={champ_eval_th:+.3f}R)"
+        ml_tag = f"ENTRY({ver_tag},tp1={LIVE_TP1_R:g}R,active={ml_model.active_components_label()},shadow={avail_tag},gate={champ_eval_th:+.3f}R)"
     elif ml_enabled:
         ml_tag = f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
     else:
@@ -2104,7 +2115,7 @@ def scan_market_once(
 def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     """Build a clearly labeled [SYSTEM VERIFICATION TEST] HTML card without touching state."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
-    ml_model = MLMetaRanker.load()
+    ml_model = select_model(MLMetaRanker.load())
     ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
     ml_is_reg = ml_enabled and ml_model.is_regression
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
@@ -2117,7 +2128,7 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     sample_preds = {k: sample_pool[k] for k in avail if k in sample_pool}
     sample_agree = str(compute_model_agreement(sample_preds, is_regression=ml_is_reg).get("label", "")) if sample_preds else ""
     ml_note = (
-        f"ML ON {ver} {lbl} Net-R · gate {eval_th:+.3f}R · shadow={','.join(avail)}"
+        f"ML ON {ver} {lbl} entry score · gate {eval_th:+.3f}R · shadow={','.join(avail)}"
         if ml_is_reg
         else (f"ML ON {ver} · th {eval_th * 100:.1f}%" if ml_enabled else "ML OFF")
     )
@@ -2142,15 +2153,16 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
         entry_low=49395.0,
         entry_high=49540.0,
         stop_loss=48770.0,
-        tp1=50595.0,
+        tp1=49500.0 + 730 * LIVE_TP1_R,
+        tp1_r=LIVE_TP1_R,
         tp2=51325.0,
         tp3=52055.0,
         stop_pct=1.47,
         margin_risk_pct=7.4,
-        tp1_price_pct=2.21,
+        tp1_price_pct=round(730 * LIVE_TP1_R / 495, 2),
         tp2_price_pct=3.68,
         tp3_price_pct=5.15,
-        tp1_net_margin_pct=10.2,
+        tp1_net_margin_pct=round((730 * LIVE_TP1_R / 495 - (ENTRY_MAKER_COST + TP_MAKER_COST)*100)*5, 1),
         tp2_net_margin_pct=17.5,
         tp3_net_margin_pct=24.9,
         suggested_wallet_margin_pct=6.0,
@@ -2160,10 +2172,10 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
             "Synthetic test preview: <ok> & verified",
             f"{ml_note} · 0.50% risk",
         ],
-        ml_prob=0.021 if ml_is_reg else 0.520,
+        ml_prob=sample_pool.get(ml_model.active_model_name, 0.021) if ml_is_reg else 0.520,
         ml_active=ml_enabled,
         ml_task="regression" if ml_is_reg else "classification",
-        expected_r=0.021 if ml_is_reg else 0.22,
+        expected_r=sample_pool.get(ml_model.active_model_name, 0.021) if ml_is_reg else 0.22,
         model_version=ver if ml_enabled else "",
         model_label=lbl,
         model_preds=sample_preds if ml_is_reg else None,
