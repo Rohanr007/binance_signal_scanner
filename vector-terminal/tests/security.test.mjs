@@ -58,3 +58,13 @@ test("only verified aggregate counts and net returns appear in research",async()
  assert.equal(publicArena(null),null);
  assert.equal(publicArena({pairs:{mlp:{live:c,candidate:{...c,mean:Infinity}}}}),null);
 });
+
+test("live policy and ensemble comparison survive the mirror without arbitrary labels",async()=>{
+ const {publicArena}=await import("../src/security.mjs");
+ const side={fills:0,wins:0,mean:null};
+ const pairs={ensemble:{live:side,candidate:side}};
+ const report=publicArena({policy:"xgb-12-v1",pairs,privateKey:"no"});
+ assert.deepEqual(publicArena(report),{policy:"xgb-12-v1",pairs,matured:null});
+ assert.equal(publicArena({policy:"<script>",pairs}).policy,undefined);
+ assert.equal(publicArena({policy:"registered",pairs}).policy,"registered");
+});
