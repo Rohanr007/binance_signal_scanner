@@ -8,7 +8,9 @@
 
 <p align="center">
   <a href="https://rohan-aditya-vector.ndtjv86c8s.workers.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
-  &nbsp; · &nbsp; <a href="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml">Scanner runs</a>
+</p>
+<p align="center">
+  <a href="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml">Scanner runs</a>
   &nbsp; · &nbsp; <a href="docs/DEDICATED_MARKETS.md">Market research</a>
   &nbsp; · &nbsp; <a href="https://github.com/Rohanr007/binance_signal_scanner/tree/showcase/vector-terminal/vector-terminal">Terminal source</a>
 </p>
@@ -21,27 +23,39 @@
 
 **[VECTOR's live public terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
-| Signal intelligence | Paper-trading terminal | Risk and validation |
-| --- | --- | --- |
-| LightGBM + XGBoost ensemble; 1H and 4H analysis | Virtual $10,000 initial portfolio, equity curve, trade history and open positions | Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown |
-| Closed-candle signals, confirmed delivery and minute replay | Real Telegram-delivered setups only; live OKX spot reference prices | Risk-aware Champion–Challenger research and a 12% modeled admission ceiling |
+### Signal intelligence
+- LightGBM + XGBoost ensemble with 1H and 4H analysis.
+- Closed-candle signals, confirmed delivery and minute replay.
+
+### Paper-trading terminal
+- Virtual $10,000 starting portfolio, equity curve, trade history and active positions.
+- Real Telegram-delivered setups only; live OKX spot reference prices.
+- Adaptive layout for wide desktop screens, tablets and phones.
+
+### Risk and validation
+- Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown.
+- Risk-aware Champion–Challenger research with a 12% modeled admission ceiling.
 
 **This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. Hosting is on Cloudflare's free tier, with rate limits, anonymous browser sessions, minimized public data and strict browser security policies. Usage limits apply; public data cannot be made completely immune to scraping.
 
 ## Public and private development
 
-| Public VECTOR | Private companion project |
-| --- | --- |
-| Open signal intelligence, reproducible research and public paper-trading terminal | Separate private strategy research, validation, backtesting and execution-development work |
-| Production Telegram signals and read-only modeled trade tracking | Workstation-capable simulation-only strategy loop and isolated sandbox testing |
-| No automatic real orders | Automatic real orders deliberately disabled; live execution would require separate development, risk validation and authorization |
+### Public VECTOR
+- Open signal intelligence, reproducible research and public paper-trading terminal.
+- Production Telegram signals and read-only modeled trade tracking.
+- No automatic real orders.
+
+### Private companion project
+- Separate private strategy research, validation, backtesting and execution-development work.
+- Workstation-capable simulation-only strategy loop and isolated sandbox testing.
+- Automatic real orders deliberately disabled; live execution would require separate development, risk validation and authorization.
 
 Private source, credentials and unpublished research are not exposed by this repository. The public production workflow is independent of the private strategy loop.
 
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
   A["Market data"] --> B["ML signal scanner"]
   B --> C["Risk & delivery gates"]
   C --> D["Telegram alerts"]
