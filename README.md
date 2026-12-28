@@ -1,8 +1,57 @@
-# Binance signal scanner
+<p align="center">
+  <img src="docs/vector-mark.svg" width="88" height="88" alt="VECTOR mark">
+</p>
+<h1 align="center">VECTOR</h1>
+<h3 align="center">Markets move. VECTOR observes.</h3>
+<p align="center"><strong>By Rohan Aditya</strong></p>
+<p align="center">AI/ML-powered crypto signal intelligence · research · live paper-trading analytics</p>
 
-[![Quality gates](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml/badge.svg?event=pull_request)](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml) · [Scanner runs](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml) · [Market research](docs/DEDICATED_MARKETS.md) · [Live VECTOR terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev) · [Previous benchmarks](https://github.com/Rohanr007/binance_signal_scanner/blob/2a8e9c82ed16fdf01c9ef669189c45cb73abd2d9/README.md)
+<p align="center">
+  <a href="https://rohan-aditya-vector.ndtjv86c8s.workers.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/signal_scanner.yml">Scanner runs</a>
+  &nbsp; · &nbsp; <a href="docs/DEDICATED_MARKETS.md">Market research</a>
+  &nbsp; · &nbsp; <a href="https://github.com/Rohanr007/binance_signal_scanner/tree/showcase/vector-terminal/vector-terminal">Terminal source</a>
+</p>
 
-The public scanner is the only production Telegram sender. It evaluates closed candles, ranks setups and monitors previously delivered alerts. This workflow has no order execution step.
+<p align="center"><a href="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml"><img src="https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/quality.yml/badge.svg?event=pull_request" alt="Quality gates"></a></p>
+
+---
+
+## Explore VECTOR
+
+**[VECTOR's live public terminal](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
+
+| Signal intelligence | Paper-trading terminal | Risk and validation |
+| --- | --- | --- |
+| LightGBM + XGBoost ensemble; 1H and 4H analysis | Virtual $10,000 initial portfolio, equity curve, trade history and open positions | Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown |
+| Closed-candle signals, confirmed delivery and minute replay | Real Telegram-delivered setups only; live OKX spot reference prices | Risk-aware Champion–Challenger research and a 12% modeled admission ceiling |
+
+**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. Hosting is on Cloudflare's free tier, with rate limits, anonymous browser sessions, minimized public data and strict browser security policies. Usage limits apply; public data cannot be made completely immune to scraping.
+
+## Public and private development
+
+| Public VECTOR | Private companion project |
+| --- | --- |
+| Open signal intelligence, reproducible research and public paper-trading terminal | Separate private strategy research, validation, backtesting and execution-development work |
+| Production Telegram signals and read-only modeled trade tracking | Workstation-capable simulation-only strategy loop and isolated sandbox testing |
+| No automatic real orders | Automatic real orders deliberately disabled; live execution would require separate development, risk validation and authorization |
+
+Private source, credentials and unpublished research are not exposed by this repository. The public production workflow is independent of the private strategy loop.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  A["Market data"] --> B["ML signal scanner"]
+  B --> C["Risk & delivery gates"]
+  C --> D["Telegram alerts"]
+  C --> E["Modeled signal ledger"]
+  E --> F["Read-only edge mirror"]
+  F --> G["VECTOR terminal"]
+  H["Live reference marks"] --> G
+```
+
+The public scanner is the only production Telegram sender. The terminal never dispatches scans, changes the Champion, sends Telegram messages or places orders.
 
 | Path | Current status |
 | --- | --- |
@@ -11,19 +60,11 @@ The public scanner is the only production Telegram sender. It evaluates closed c
 | **Monitoring** | One-minute candle replay, setup warnings and persistent delivery receipts |
 | **Research only** | Independent spot BUY and SELL exits, native USD-M LONG and SHORT models |
 
-A LONG alert does not authorize a separate spot purchase. Native futures data parity remains unverified. A scan can complete successfully with zero alerts.
+A LONG alert does not authorize a separate spot purchase. Native futures data parity remains unverified. A scan can complete successfully with zero alerts. No simulated result guarantees live profitability.
 
-## VECTOR — live AI paper-trading terminal
+[Previous benchmarks](https://github.com/Rohanr007/binance_signal_scanner/blob/2a8e9c82ed16fdf01c9ef669189c45cb73abd2d9/README.md)
 
-**[Open VECTOR by Rohan Aditya](https://rohan-aditya-vector.ndtjv86c8s.workers.dev)** · [Showcase source code](https://github.com/Rohanr007/binance_signal_scanner/tree/showcase/vector-terminal/vector-terminal)
-
-VECTOR is the public, read-only companion to the Binance Signal Scanner. It follows only validated Telegram-delivered setups and visualizes their modeled lifecycle: limit entries, stop-losses, partial take-profits, exits, expiry and portfolio performance. The terminal includes a virtual $10,000 starting balance, realized modeled equity, win rate, profit factor, average Net-R expectancy, drawdown and an execution journal.
-
-Live OKX spot reference prices update indicative open-position P&L. Confirmed modeled fills and exits come from the published scanner ledger, not the reference quote stream or a Binance account. The dashboard's independent read-only mirror does not dispatch the scanner, change the Champion, send Telegram messages or place real orders.
-
-Hosted on Cloudflare's free tier with rate limits, anonymous signed browser sessions, strict content security policies and minimized public data. No login or CAPTCHA is required. Publicly displayed information is not immune to scraping; free-tier usage limits apply.
-
-**Paper simulation only. No real funds, exchange executions, or guaranteed returns.**
+---
 
 ## How an alert qualifies
 
