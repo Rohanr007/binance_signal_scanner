@@ -4,7 +4,7 @@
 <h1 align="center">VECTOR</h1>
 <h3 align="center">Markets move. VECTOR observes.</h3>
 <p align="center"><strong>By Rohan Aditya</strong></p>
-<p align="center">AI/ML-powered crypto signal intelligence · research · live model portfolio analytics</p>
+<p align="center">AI/ML signal intelligence · quantitative research · live model portfolio analytics</p>
 
 <p align="center">
   <a href="https://vectorobserves.pages.dev"><strong>OPEN THE LIVE TERMINAL ↗</strong></a>
@@ -35,7 +35,7 @@
 - Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown.
 - Risk-aware Champion–Challenger research with a 12% modeled admission ceiling.
 
-**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. Hosting is on Cloudflare's free tier, with rate limits, anonymous browser sessions, minimized public data and strict browser security policies. Usage limits apply; public data cannot be made completely immune to scraping.
+**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. The terminal uses Cloudflare's global edge network with layered request protection, anonymous browser sessions, minimized public data and strict browser security policies. Public data cannot be made completely immune to scraping.
 
 ## Public and private development
 
