@@ -35,7 +35,7 @@
 - Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown.
 - Risk-aware Champion–Challenger research with a 12% modeled admission ceiling.
 
-**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. The terminal uses Cloudflare's global edge network with layered request protection, anonymous browser sessions, minimized public data and strict browser security policies. Public data cannot be made completely immune to scraping.
+**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. The terminal uses Cloudflare's global edge network with layered request protection, anonymous browser sessions, minimized public data and strict browser security policies.
 
 ## Public and private development
 
