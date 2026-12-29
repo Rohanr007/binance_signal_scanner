@@ -7,32 +7,40 @@ const fmt=(v,d=2)=>v===null||v===undefined||!Number.isFinite(v)?"—":Number(v).
 const money=v=>Number.isFinite(v)?nf.format(v):"—";
 const plus=(v,d=2,s="")=>Number.isFinite(v)?(v>0?"+":"")+fmt(v,d)+s:"—";
 const price=v=>Number.isFinite(v)?Number(v).toLocaleString("en-US",{minimumFractionDigits:v<1?5:v<10?4:2,maximumFractionDigits:v<1?6:v<10?5:3}):"—";
-const time=v=>Number.isFinite(v)?new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(new Date(v*1000)):"—";
-const dtime=v=>Number.isFinite(v)?new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date(v*1000))+" IST":"—";
+const briefClock=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+const time=v=>Number.isFinite(v)?briefClock.format(new Date(v*1000)):"—";
+const detailClock=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
+const dtime=v=>Number.isFinite(v)?detailClock.format(new Date(v*1000))+" IST":"—";
 const esc=v=>String(v??"").replace(/[&<>"']/g,x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
 const cls=v=>v>0?"green":v<0?"red":"neutral";
 let data=null,range="all",filter="all",search="",fetching=false,loadError=false,dialogId=null,quotes=new Map(),socket=null,wsKey="",wsState="standby",backoff=1000,reconnect=null,wsHeartbeat=null,lastWsMsg=0,previousIds=new Set(),nextRefreshAt=0;
 const status=(r)=>r.status==="OPEN"?(r.filled?(r.partial?["TP1 TAKEN","green"]:["POSITION OPEN","blue"]):["LIMIT PENDING","amber"]):r.status==="UNFILLED"?["UNFILLED","neutral"]:r.status==="WIN2"?["TP2 EXIT","green"]:r.status==="WIN1"?["TP1 / EXIT","green"]:r.status==="LOSS"?["STOPPED","red"]:r.status==="EXPIRED"?["EXPIRED","neutral"]:["INVALIDATED","neutral"];
 const tag=(t,c="neutral")=>'<span class="tag '+c+'">'+esc(t)+'</span>';
-const symbol=r=>r.symbol.slice(0,-4);
-const coin=r=>'<span class="coin">'+esc(symbol(r).slice(0,4))+'</span>';
-function put(id,value,tone){const e=$(id);if(!e)return;e.textContent=value;if(tone!==undefined){e.classList.remove("green","red","neutral","amber-text");if(tone)e.classList.add(tone)}}
+const symbol=r=>r.symbol.replace(/USDT$/i,"")||r.symbol;
+const COIN_SYMBOLS=new Set(["AAVE","ADA","ALGO","APT","ARB","ATOM","AVAX","BCH","BNB","BTC","DOGE","DOT","ETH","FET","FIL","HBAR","ICP","INJ","LINK","LTC","NEAR","OP","RENDER","SOL","SUI","TIA","TRX","UNI","XLM","XRP"]);
+const coin=r=>{const ticker=symbol(r).toUpperCase(),known=COIN_SYMBOLS.has(ticker),fallback='<span class="coin-fallback">'+esc(ticker.slice(0,2))+'</span>';return '<span class="coin'+(known?' has-icon':'')+'" aria-hidden="true">'+fallback+(known?'<img src="/coin-icons/'+ticker+'.svg?v=1" alt="" width="36" height="36" loading="lazy" decoding="async">':'')+'</span>'};
+document.addEventListener("error",event=>{const img=event.target;if(img instanceof HTMLImageElement&&img.parentElement?.classList.contains("coin")){img.parentElement.classList.remove("has-icon");img.remove()}},true);
+function writeText(el,value){if(el.textContent!==String(value))el.textContent=value}
+function writeClass(el,value){if(el.className!==value)el.className=value}
+function put(id,value,tone){const e=$(id);if(!e)return;writeText(e,value);if(tone!==undefined){e.classList.remove("green","red","neutral","amber-text");if(tone)e.classList.add(tone)}}
 function age(ms){if(!Number.isFinite(ms))return"Unavailable";const s=Math.max(0,Math.floor((Date.now()-ms)/1000));return s<60?s+"s ago":s<3600?Math.floor(s/60)+"m ago":Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m ago"}
 function toast(s){$("toast").textContent=s;$("toast").classList.remove("hidden");setTimeout(()=>$("toast").classList.add("hidden"),3200)}
 function getRow(id){return data?.trades.find(r=>r.id===id)}
+const clockFormat=new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"});
 function updateClock(){
+ if(document.hidden)return;
  const now=new Date();
- put("clock",new Intl.DateTimeFormat("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(now));
+ put("clock",clockFormat.format(now));
  const next=(Math.floor(now.getTime()/1800000)+1)*1800000;
  const sec=Math.floor((next-now.getTime())/1000);put("nextScan",String(Math.floor(sec/60)).padStart(2,"0")+":"+String(sec%60).padStart(2,"0"));
  updateFeedStatus();updateQuotes();
 }
 function updateFeedStatus(){
  const feed=data?.feed||{};
- if(loadError){put("sourceState","Ledger refresh failed");$("feedDot").className="dot amber";put("syncAge",feed.lastSuccess?"Last good "+age(feed.lastSuccess):"No verified data");return}
- if(!data){put("sourceState","Connecting ledger");$("feedDot").className="dot amber";return}
+ if(loadError){put("sourceState","Ledger refresh failed");writeClass($("feedDot"),"dot amber");put("syncAge",feed.lastSuccess?"Last good "+age(feed.lastSuccess):"No verified data");return}
+ if(!data){put("sourceState","Connecting ledger");writeClass($("feedDot"),"dot amber");return}
  const fresh=Number.isFinite(feed.lastSuccess)&&Date.now()-feed.lastSuccess<45*60000;
- put("sourceState",feed.status==="ok"&&fresh?"Ledger synchronized":feed.lastSuccess?"Last verified snapshot":"Awaiting first synchronization");$("feedDot").className="dot "+(feed.status==="ok"&&fresh?"":"amber");
+ put("sourceState",feed.status==="ok"&&fresh?"Ledger synchronized":feed.lastSuccess?"Last verified snapshot":"Awaiting first synchronization");writeClass($("feedDot"),"dot "+(feed.status==="ok"&&fresh?"":"amber"));
  put("syncAge",feed.lastSuccess?"Synced "+age(feed.lastSuccess):"No successful sync");
 }
 async function refresh(manual=false){
@@ -50,7 +58,7 @@ async function refresh(manual=false){
   if(!res.ok||!next.account||!Array.isArray(next.trades))throw Error("Ledger unavailable");
   const isFirst=data===null,newIds=next.trades.filter(x=>!previousIds.has(x.id));previousIds=new Set(next.trades.map(x=>x.id));
   const oldSignature=data?JSON.stringify([data.account,data.trades,data.arena?.policy]):"";
-  data=next;loadError=false;updateFeedStatus();renderArena();
+  data=next;renderScan(next.scan);loadError=false;updateFeedStatus();renderArena();
   if(oldSignature!==JSON.stringify([data.account,data.trades,data.arena?.policy])){render();if(!isFirst&&newIds.length)toast(newIds.length+" new Telegram-confirmed setup"+(newIds.length===1?"":"s"))}
   if(!data.feed?.lastSuccess||data.feed?.status==="degraded"){
    $("warning").textContent=data.feed?.lastSuccess?"The source could not be refreshed. The last verified ledger remains visible; outcomes may be delayed.":"The first verified synchronization is pending. No trades will be displayed until the source is validated.";
@@ -61,6 +69,18 @@ async function refresh(manual=false){
   if(manual)toast("Latest published ledger loaded.");
  }catch(e){loadError=true;updateFeedStatus();$("warning").textContent=data?"Refresh unavailable. Showing the last successfully loaded ledger.":"The public ledger is temporarily unavailable. No demo trades are shown."; $("warning").classList.remove("hidden");if(manual)toast("Could not refresh ledger.")}
  finally{fetching=false;$("refresh").disabled=false}
+}
+function renderScan(s){
+ const panel=$("scanPanel");
+ if(!panel)return;
+ panel.hidden=!s;
+ if(!s)return;
+ put("scanTitle",s.degraded?"Limited market data":s.sent?"Signals delivered":!s.checked?"No eligible candles":!s.setups?"No qualifying pattern":"No new signals");
+ put("scanChecked",s.checked);put("scanSetups",s.setups);put("scanSent",s.sent);
+ put("scanDate",time(s.at)+" IST"+(Date.now()/1000-s.at>4500?" · Delayed":""));
+ const reasons=[[s.noPattern,"no trigger"],[s.score,"score or direction"],[s.checked-s.noPattern-s.score-s.setups,"other setup checks"],[s.model,"model filter"],[s.risk,"portfolio limits"],[s.setups-s.sent-s.model-s.risk,"other entry checks or merged setups"]];
+ const parts=reasons.filter(([n])=>n>0).map(([n,label])=>n+" "+label);
+ put("scanWhy",parts.length?"Checks that did not result in a separate alert · "+parts.join(" · "):s.checked?"All checked setups were delivered.":"No completed checks were recorded for this scan.");
 }
 function render(){
  if(!data)return;const a=data.account,rows=data.trades,latest=rows[0];
@@ -119,23 +139,23 @@ function gross(r,current){
 function renderPositions(){
  const active=data.trades.filter(r=>r.status==="OPEN");
  if(!active.length){$("livePositions").innerHTML='<div class="empty"><b>No active positions or limit orders</b><p>VECTOR is waiting for the next real Telegram-delivered setup.</p></div>';return}
- $("livePositions").innerHTML=active.map(r=>{const st=status(r);return '<article class="position-card" tabindex="0" data-position="'+esc(r.id)+'" aria-label="Details for '+esc(r.symbol)+'"><div class="position-head"><div class="asset-group">'+coin(r)+'<div><div class="asset-name">'+esc(symbol(r))+' <span>/ USDT</span> '+tag(r.side,r.side.toLowerCase())+'</div><small>'+esc(r.tf.toUpperCase()+' · '+r.setup)+' · '+tag(st[0],st[1])+'</small></div></div><div class="position-quote"><b id="mark-'+esc(r.id)+'">—</b><small>Live OKX spot reference</small></div></div><div class="position-values"><div><small>LIMIT ENTRY</small><strong>'+price(r.entry)+'</strong></div><div><small>STOP LOSS</small><strong class="red">'+price(r.stop)+'</strong></div><div><small>TP1 · 50%</small><strong class="green">'+price(r.tp1)+'</strong></div><div><small>TP2 · 50%</small><strong class="green">'+price(r.tp2)+'</strong></div></div><div class="level-shell"><div class="levels"><div class="left"></div><div class="right"></div></div><span id="marker-'+esc(r.id)+'" class="marker hidden"></span></div><div class="progress-labels"><span>Stop</span><span>Entry</span><span>TP2</span></div><div class="position-footer"><span>Entry score <strong class="green">'+plus(r.expectedR,3,"R")+'</strong> · Risk <strong>'+fmt(r.riskPct,2)+'%</strong></span><span>Gross indicative P&L <strong id="pnl-'+esc(r.id)+'">—</strong></span></div><div class="position-alert" id="alert-'+esc(r.id)+'">'+(r.filled?"Awaiting live reference quote; exit confirmed only by scanner ledger.":"Awaiting modeled limit fill; live marks cannot confirm entry.")+'</div></article>'}).join("");
+ $("livePositions").innerHTML=active.map(r=>{const st=status(r);return '<article class="position-card" tabindex="0" data-position="'+esc(r.id)+'" aria-label="Details for '+esc(symbol(r))+'"><div class="position-head"><div class="asset-group">'+coin(r)+'<div><div class="asset-name">'+esc(symbol(r))+' '+tag(r.side,r.side.toLowerCase())+'</div><small>'+esc(r.setup+' · '+r.tf.toUpperCase())+' · '+tag(st[0],st[1])+'</small></div></div><div class="position-quote"><b id="mark-'+esc(r.id)+'">—</b><small>Live OKX spot reference</small></div></div><div class="position-values"><div><small>LIMIT ENTRY</small><strong>'+price(r.entry)+'</strong></div><div><small>STOP LOSS</small><strong class="red">'+price(r.stop)+'</strong></div><div><small>TP1 · 50%</small><strong class="green">'+price(r.tp1)+'</strong></div><div><small>TP2 · 50%</small><strong class="green">'+price(r.tp2)+'</strong></div></div><div class="level-shell"><div class="levels"><div class="left"></div><div class="right"></div></div><span id="marker-'+esc(r.id)+'" class="marker hidden"></span></div><div class="progress-labels"><span>Stop</span><span>Entry</span><span>TP2</span></div><div class="position-footer"><span>Entry score <strong class="green">'+plus(r.expectedR,3,"R")+'</strong> · Risk <strong>'+fmt(r.riskPct,2)+'%</strong></span><span>Gross indicative P&L <strong id="pnl-'+esc(r.id)+'">—</strong></span></div><div class="position-alert" id="alert-'+esc(r.id)+'">'+(r.filled?"Awaiting live reference quote; exit confirmed only by scanner ledger.":"Awaiting modeled limit fill; live marks cannot confirm entry.")+'</div></article>'}).join("");
  updateQuotes();
 }
 function updateQuotes(){
  const active=data?.trades.filter(r=>r.status==="OPEN")||[];
  for(const r of active){
   const q=viewMark(r),e=$("mark-"+r.id),p=$("pnl-"+r.id),alert=$("alert-"+r.id),marker=$("marker-"+r.id);if(!e)continue;
-  if(q){e.textContent=price(q.price);e.classList.remove("quote-stale");const pnl=gross(r,q.price);p.textContent=pnl?plus(pnl.r,3,"R")+" · "+(pnl.usd>=0?"+":"")+money(pnl.usd):"—";p.className=pnl?cls(pnl.r):"neutral";const dir=r.side==="LONG"?1:-1;const frac=(q.price-r.stop)*dir/((r.tp2-r.stop)*dir);marker.style.left=(Math.max(0,Math.min(1,frac))*100)+"%";marker.classList.remove("hidden");
+  if(q){writeText(e,price(q.price));e.classList.remove("quote-stale");const pnl=gross(r,q.price);writeText(p,pnl?plus(pnl.r,3,"R")+" · "+(pnl.usd>=0?"+":"")+money(pnl.usd):"—");writeClass(p,pnl?cls(pnl.r):"neutral");const dir=r.side==="LONG"?1:-1;const frac=(q.price-r.stop)*dir/((r.tp2-r.stop)*dir);marker.style.left=(Math.max(0,Math.min(1,frac))*100)+"%";marker.classList.remove("hidden");
    let msg=r.filled?"Indicative mark only · awaiting scanner settlement":"Modeled limit pending · scanner confirms completed minute";
    if(r.filled&&((r.side==="LONG"&&q.price<=r.stop)||(r.side==="SHORT"&&q.price>=r.stop)))msg="Reference mark crossed original stop · awaiting scanner verification";
    else if(r.filled&&((r.side==="LONG"&&q.price>=r.tp2)||(r.side==="SHORT"&&q.price<=r.tp2)))msg="Reference mark reached TP2 · awaiting scanner verification";
    else if(!r.filled&&((r.side==="LONG"&&q.price<=r.entry)||(r.side==="SHORT"&&q.price>=r.entry)))msg="Reference mark touched limit · fill not confirmed";
    else if(r.partial)msg="TP1 confirmed · remainder tracked by scanner";
-   alert.textContent=msg;
-  }else{e.textContent="—";e.classList.add("quote-stale");p.textContent="—";p.className="neutral";marker.classList.add("hidden");alert.textContent="Live reference quote unavailable or stale · no execution inferred."}
+   writeText(alert,msg);
+  }else{writeText(e,"—");e.classList.add("quote-stale");writeText(p,"—");writeClass(p,"neutral");marker.classList.add("hidden");writeText(alert,"Live reference quote unavailable or stale · no execution inferred.")}
  }
- const hasFresh=active.some(r=>viewMark(r));$("marketDot").className="dot "+(hasFresh?"pulse":wsState==="connecting"?"amber":"off");
+ const hasFresh=active.some(r=>viewMark(r));writeClass($("marketDot"),"dot "+(hasFresh?"pulse":wsState==="connecting"?"amber":"off"));
  put("marketStatus",hasFresh?"OKX reference live":active.length?(wsState==="connecting"?"Connecting mark feed":"Mark feed unavailable"):"Mark feed standby");
 }
 function configureMarket(){
@@ -164,27 +184,27 @@ function eventRows(){
  }return ev.sort((a,b)=>b.time-a.time);
 }
 function renderActivity(){
- const ev=eventRows().slice(0,9);$("activity").innerHTML=ev.length?ev.map(e=>'<div class="event"><div class="event-icon '+esc(e.tone)+'">'+esc(e.icon)+'</div><div class="event-content"><b>'+esc(e.r.symbol+" · "+e.title)+'</b><span>'+esc(e.text)+'</span></div><time>'+esc(time(e.time))+'</time></div>').join(""):'<div class="empty">No recorded execution events.</div>';
+ const ev=eventRows().slice(0,9);$("activity").innerHTML=ev.length?ev.map(e=>'<div class="event"><div class="event-icon '+esc(e.tone)+'">'+esc(e.icon)+'</div><div class="event-content"><b>'+esc(symbol(e.r)+" · "+e.title)+'</b><span>'+esc(e.text)+'</span></div><time>'+esc(time(e.time))+'</time></div>').join(""):'<div class="empty">No recorded execution events.</div>';
 }
 function visibleRows(){return (data?.trades||[]).filter(r=>(filter==="all"||filter==="open"&&r.status==="OPEN"||filter==="closed"&&r.status!=="OPEN"&&r.filled||filter==="unfilled"&&r.status!=="OPEN"&&!r.filled)&&(!search||(r.symbol+" "+r.side+" "+r.setup+" "+r.tf).toLowerCase().includes(search.toLowerCase())))}
 function renderHistory(){
- const rows=visibleRows();$("tradeRows").innerHTML=rows.length?rows.map(r=>{const st=status(r);return '<tr role="row" tabindex="0" data-id="'+esc(r.id)+'"><td role="cell" data-label="Market / setup"><div class="row-asset">'+coin(r)+'<div><strong>'+esc(r.symbol)+'</strong><small>'+esc(r.setup+" · "+r.tf.toUpperCase())+'</small></div></div></td><td role="cell" data-label="Direction">'+tag(r.side,r.side.toLowerCase())+'</td><td role="cell" data-label="Entry">'+price(r.entry)+'</td><td role="cell" data-label="Stop loss" class="red">'+price(r.stop)+'</td><td role="cell" data-label="TP1">'+price(r.tp1)+'</td><td role="cell" data-label="TP2">'+price(r.tp2)+'</td><td role="cell" data-label="Status">'+tag(st[0],st[1])+'</td><td role="cell" data-label="Net R" class="'+cls(r.netR)+'">'+(r.netR===null?"—":plus(r.netR,3,"R"))+'</td><td role="cell" data-label="Risk">'+fmt(r.riskPct,2)+'%</td><td role="cell" data-label="Delivered (IST)">'+esc(time(r.sentAt))+'</td><td role="cell" data-label="Details"><button class="detail-btn" type="button" aria-label="View '+esc(r.symbol)+' trade">View</button></td></tr>'}).join(""):'<tr><td colspan="11" class="empty">No delivered trades match these filters.</td></tr>';
+ const rows=visibleRows();$("tradeRows").innerHTML=rows.length?rows.map(r=>{const st=status(r);return '<tr role="row" tabindex="0" data-id="'+esc(r.id)+'"><td role="cell" data-label="Asset / setup"><div class="row-asset">'+coin(r)+'<div><strong>'+esc(symbol(r))+'</strong><small>'+esc(r.setup+" · "+r.tf.toUpperCase())+'</small></div></div></td><td role="cell" data-label="Direction">'+tag(r.side,r.side.toLowerCase())+'</td><td role="cell" data-label="Entry">'+price(r.entry)+'</td><td role="cell" data-label="Stop loss" class="red">'+price(r.stop)+'</td><td role="cell" data-label="TP1">'+price(r.tp1)+'</td><td role="cell" data-label="TP2">'+price(r.tp2)+'</td><td role="cell" data-label="Status">'+tag(st[0],st[1])+'</td><td role="cell" data-label="Net R" class="'+cls(r.netR)+'">'+(r.netR===null?"—":plus(r.netR,3,"R"))+'</td><td role="cell" data-label="Risk">'+fmt(r.riskPct,2)+'%</td><td role="cell" data-label="Delivered (IST)">'+esc(time(r.sentAt))+'</td><td role="cell" data-label="Details"><button class="detail-btn" type="button" aria-label="View '+esc(symbol(r))+' trade details">Details</button></td></tr>'}).join(""):'<tr><td colspan="11" class="empty">No delivered trades match these filters.</td></tr>';
  put("tableCount","Showing "+rows.length+" of "+(data?.trades.length||0)+" delivered setups");
 }
 function renderDialog(r){
- const st=status(r);put("dialogTitle",r.symbol+" · "+r.side+" "+r.tf.toUpperCase());const risk=equityAt(r.sentAt)*r.riskPct/100,qty=risk/Math.abs(r.entry-r.stop),events=eventRows().filter(x=>x.r.id===r.id).reverse();
+ const st=status(r);put("dialogTitle",symbol(r)+" · "+r.tf.toUpperCase());const risk=equityAt(r.sentAt)*r.riskPct/100,qty=risk/Math.abs(r.entry-r.stop),events=eventRows().filter(x=>x.r.id===r.id).reverse();
  const facts=[["Recorded status",st[0]],["Signal model",r.version===MAE_VERSION?"Adverse Movement AI · 1.2R":r.version===XGB_VERSION?"XGBoost · 1.2R":r.model||"—"],["Entry score",plus(r.expectedR,3,"R")],["Net modeled result",plus(r.netR,3,"R")],["Limit entry",price(r.entry)],["Original stop",price(r.stop)],["Target 1 · 50%",price(r.tp1)],["Target 2 · 50%",price(r.tp2)],["Modeled risk",fmt(r.riskPct,2)+"%"],["Modeled risk allocation",money(risk)],["Illustrative position size",fmt(qty,4)+" "+symbol(r)],["Estimated expiry",r.expiry?dtime(r.sentAt+r.expiry):"—"],["Final modeled exit price",price(r.exitPrice)]];
- $("dialogContent").innerHTML='<div>'+tag(st[0],st[1])+' '+tag(r.side,r.side.toLowerCase())+' '+tag(r.grade||"Grade unknown")+'</div><div class="dialog-grid">'+facts.map(([l,v])=>'<div><small>'+esc(l)+'</small><b>'+esc(v)+'</b></div>').join("")+'</div><h3>Lifecycle evidence</h3><div class="life">'+events.map(e=>'<div><b>'+esc(e.title)+'</b><small>'+esc(dtime(e.time)+" · "+e.text)+'</small></div>').join("")+'</div><div class="detail-note"><b>Model:</b> '+esc(r.model+" · "+r.version)+' · '+esc(r.setup)+'</div><p class="detail-note">This is a modeled setup from the Telegram-delivery ledger. Illustrative quantity assumes the virtual equity at delivery; it is not an actual exchange order. Live reference prices cannot verify fills, slippage, or funding.</p>';
+ $("dialogContent").innerHTML='<div>'+tag(st[0],st[1])+' '+tag(r.side,r.side.toLowerCase())+' '+tag(r.grade||"Grade unknown")+'</div><div class="dialog-grid">'+facts.map(([l,v])=>'<div><small>'+esc(l)+'</small><b>'+esc(v)+'</b></div>').join("")+'</div><h3>Trade timeline</h3><div class="life">'+events.map(e=>'<div><b>'+esc(e.title)+'</b><small>'+esc(dtime(e.time)+" · "+e.text)+'</small></div>').join("")+'</div><div class="detail-note"><b>Model:</b> '+esc(r.model+" · "+r.version)+' · '+esc(r.setup)+'</div><p class="detail-note">This is a modeled setup from the Telegram-delivery ledger. Illustrative quantity assumes the virtual equity at delivery; it is not an actual exchange order. Live reference prices cannot verify fills, slippage, or funding.</p>';
 }
 function openTrade(id){const r=getRow(id);if(!r)return;dialogId=id;renderDialog(r);$("tradeDialog").showModal()}
 document.querySelectorAll("[data-range]").forEach(b=>b.addEventListener("click",()=>{range=b.dataset.range;document.querySelectorAll("[data-range]").forEach(x=>{x.classList.toggle("selected",x===b);x.setAttribute("aria-pressed",String(x===b))});renderChart()}));
 document.querySelectorAll("[data-filter]").forEach(b=>b.addEventListener("click",()=>{filter=b.dataset.filter;document.querySelectorAll("[data-filter]").forEach(x=>{x.classList.toggle("selected",x===b);x.setAttribute("aria-pressed",String(x===b))});renderHistory()}));
-$("search").addEventListener("input",ev=>{search=ev.target.value;renderHistory()});$("refresh").addEventListener("click",()=>refresh(true));
+$("search").addEventListener("input",ev=>{search=ev.target.value.trim().replace(/\s*[-/]\s*USDT$/i,"USDT");renderHistory()});$("refresh").addEventListener("click",()=>refresh(true));
 $("tradeRows").addEventListener("click",e=>{const tr=e.target.closest("[data-id]");if(tr)openTrade(tr.dataset.id)});$("tradeRows").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.matches("tr[data-id]")){e.preventDefault();openTrade(e.target.dataset.id)}});
 $("livePositions").addEventListener("click",e=>{const el=e.target.closest("[data-position]");if(el)openTrade(el.dataset.position)});$("livePositions").addEventListener("keydown",e=>{if((e.key==="Enter"||e.key===" ")&&e.target.matches("[data-position]")){e.preventDefault();openTrade(e.target.dataset.position)}});
 $("closeDialog").addEventListener("click",()=>$("tradeDialog").close());$("tradeDialog").addEventListener("close",()=>{dialogId=null;});$("tradeDialog").addEventListener("click",e=>{if(e.target===$("tradeDialog")){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}});
-document.querySelectorAll("nav a").forEach(a=>a.addEventListener("click",()=>{document.querySelectorAll("nav a").forEach(x=>{x.classList.toggle("selected",x===a);if(x===a)x.setAttribute("aria-current","location");else x.removeAttribute("aria-current")})}));
-document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket();else{refresh();configureMarket()}});
+function selectNav(){const hash=location.hash||"#overview";document.querySelectorAll("nav a").forEach(x=>{const selected=x.getAttribute("href")===hash;x.classList.toggle("selected",selected);if(selected)x.setAttribute("aria-current","location");else x.removeAttribute("aria-current")})}window.addEventListener("hashchange",selectNav);selectNav();
+document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket();else{updateClock();refresh();configureMarket()}});
 if("ResizeObserver" in window){let chartWidth=0;new ResizeObserver(()=>{const w=$("equityChart").clientWidth;if(w!==chartWidth){chartWidth=w;renderChart()}}).observe($("equityChart"))}else window.addEventListener("resize",renderChart);
 refresh();updateClock();setInterval(updateClock,1000);setInterval(()=>{if(!document.hidden)refresh()},15000);
 
@@ -230,3 +250,63 @@ function renderArena(){
  put("learning",Number.isInteger(a.matured)?"Market context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
 }
 $("opponent").addEventListener("change",renderArena);
+
+/* Progressive enhancement; never hide content while waiting for JS or a reveal. */
+(function initVectorMotion(){
+ const intro=document.querySelector('.intro'), topBar=document.querySelector('.top');
+ const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+
+ const nav=[...document.querySelectorAll('nav a')];
+ const sections=nav.map(a=>document.querySelector(a.hash));
+
+ // Two ribbons of contour lines behind the headline. No chart or price data.
+ const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+ svg.setAttribute('viewBox','0 0 800 240');
+ svg.setAttribute('preserveAspectRatio','none');
+ svg.setAttribute('aria-hidden','true');
+ svg.classList.add('contours');
+ for(let i=0;i<12;i++){
+  const path=document.createElementNS(svg.namespaceURI,'path');
+  const n=i*2;
+  path.setAttribute('d',`M-5 ${160+n*3} C160 ${250-n*7} 205 ${-105+n*10} 380 ${90+n*4} S605 ${235-n*13} 820 ${-20+n*7}`);
+  path.setAttribute('stroke',n<13?'#60ffd2':'#75b1ff');
+  path.setAttribute('opacity',String(.68-n*.014));
+  svg.append(path);
+ }
+ intro.append(svg);
+ if(!reduced.matches&&scrollY<10&&!location.hash){
+  intro.classList.add('motion-hero');
+  setTimeout(()=>intro.classList.remove('motion-hero'),900);
+ }
+
+ // Track section crossings, with no scroll event or animation-frame loop.
+ if(!window.IntersectionObserver)return;
+ const footer=document.querySelector('main footer');
+ function selectSection(){
+  const line=topBar.offsetHeight+innerHeight*.16;
+  let index=0;
+  for(let i=1;i<sections.length;i++){
+   if(sections[i]?.getBoundingClientRect().top<=line+1)index=i;
+  }
+  if(footer&&footer.getBoundingClientRect().bottom<=innerHeight+1)index=nav.length-1;
+  nav.forEach((a,i)=>{
+   if(a.classList.contains('selected')===(i===index))return;
+   a.classList.toggle('selected',i===index);
+   if(i===index)a.setAttribute('aria-current','location');
+   else a.removeAttribute('aria-current');
+  });
+ }
+ let observer,previousLine;
+ function observe(){
+  const inset=Math.max(0,Math.round(innerHeight*.84-topBar.offsetHeight));
+  if(inset===previousLine)return;
+  previousLine=inset;
+  observer?.disconnect();
+  observer=new IntersectionObserver(selectSection,{rootMargin:'100000px 0px -'+inset+'px 0px'});
+  sections.slice(1).forEach(el=>el&&observer.observe(el));
+ }
+ observe();
+ if(footer)new IntersectionObserver(selectSection,{threshold:1}).observe(footer);
+ addEventListener('resize',observe);
+ addEventListener('pageshow',selectSection);
+})();

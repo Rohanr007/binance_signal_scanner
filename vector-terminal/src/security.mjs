@@ -79,3 +79,15 @@ export function publicArena(report){
  if(["mae-12-v1","xgb-12-v1","registered"].includes(report?.policy))result.policy=report.policy;
  return result;
 }
+
+export function publicScan(row){
+ if(!row || !Number.isFinite(row.at) || row.at<1700000000 || row.at>Date.now()/1000+60 ||
+    typeof row.degraded!=="boolean")return null;
+ const c=row.counts, checked=c?.evaluated??0, setups=row.shortlisted, sent=row.sent;
+ const noPattern=c?.no_trigger??0, score=c?.score_or_direction??0;
+ const model=(c?.non_positive_edge??0)+(c?.low_edge??0)+(c?.adverse_move??0);
+ const risk=c?.portfolio_risk??0;
+ if(![checked,setups,sent,noPattern,score,model,risk].every(x=>Number.isSafeInteger(x)&&x>=0&&x<=500)
+    ||noPattern+score+setups>checked || sent+model+risk>setups)return null;
+ return {at:Math.floor(row.at),checked,setups,sent,noPattern,score,model,risk,degraded:row.degraded};
+}

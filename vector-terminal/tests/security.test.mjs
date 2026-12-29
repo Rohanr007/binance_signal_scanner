@@ -76,3 +76,12 @@ test("MAE champion and XGB challenger remain separate from private estimates",as
  const report={policy:"mae-12-v1",pairs:{xgb:pair},mae_r:.55};
  assert.deepEqual(publicArena(publicArena(report)),{policy:report.policy,pairs:{xgb:pair},matured:null});
 });
+
+test("scan summary allows counts only and rejects inconsistent input",async()=>{
+ const {publicScan}=await import("../src/security.mjs");
+ const row={at:1750000000,shortlisted:3,sent:1,degraded:false,secret:"hidden",
+ counts:{evaluated:30,no_trigger:12,score_or_direction:15,non_positive_edge:1,portfolio_risk:1,foo:"hidden"}};
+ assert.deepEqual(publicScan(row),{at:1750000000,checked:30,setups:3,sent:1,noPattern:12,score:15,model:1,risk:1,degraded:false});
+ for(const bad of [null,{}, {...row,sent:2},{...row,at:Infinity},{...row,shortlisted:-1},
+                    {...row,counts:{evaluated:"NaN"}}])assert.equal(publicScan(bad),null);
+});

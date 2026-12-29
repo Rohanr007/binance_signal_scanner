@@ -13,3 +13,7 @@ The Champion and Challenger can take different subsets of the same scored opport
 Run `node build.mjs`, `node --check dist/worker.mjs` and `node --test tests/*.test.mjs` in this directory. For local development the optional FIXTURE binding exposes a read method returning a synthetic JSON Response. The production data adapter and private ledger remain separate. Never commit ledger snapshots or credentials.
 
 The terminal is read-only and cannot send Telegram alerts, dispatch scans, place orders or promote models. It exposes a restricted trade summary and aggregate comparisons. Production retains signed anonymous sessions, rate limits and same-origin API access.
+
+### Last entry scan
+
+The terminal shows the latest published entry window, including scans with zero alerts. Expand it to see why checks stopped. One symbol can contribute a 1H and a 4H check. The public projection includes aggregate counts and scan time only. Paper retests never appear as delivered trades. The public build uses the fixture adapter. Production coin artwork and the private ledger adapter remain on the edge.

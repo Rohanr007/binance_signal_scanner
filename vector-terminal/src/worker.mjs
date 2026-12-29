@@ -1,6 +1,6 @@
 import {normalize,performance,stage} from "./model.mjs";
 import {HTML,CSS,JS,ICON} from "./assets.mjs";
-import {SITE_ORIGIN,newSession,readSession,apiContextAllowed,obviousAutomation,visitorKey,publicTrade,publicFeed,publicArena} from "./security.mjs";
+import {SITE_ORIGIN,newSession,readSession,apiContextAllowed,obviousAutomation,visitorKey,publicTrade,publicFeed,publicArena,publicScan} from "./security.mjs";
 const DB_UPSERT="INSERT INTO trades(id,sent_at,resolved_at,stage,payload,observed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET resolved_at=excluded.resolved_at,stage=excluded.stage,payload=excluded.payload,observed_at=excluded.observed_at WHERE excluded.observed_at>=trades.observed_at AND excluded.stage>=trades.stage AND (excluded.payload<>trades.payload OR excluded.stage<>trades.stage)";
 const META_UPSERT="INSERT INTO feed_metadata(id,payload) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload";
 const standard={
@@ -34,7 +34,7 @@ async function sync(env){
  const observed=sourceModified??attempt;
  const rowStatements=payload.trades.map(row=>env.DB.prepare(DB_UPSERT).bind(row.id,row.sentAt,row.resolvedAt,stage(row),JSON.stringify(row),observed));
  for(let i=0;i<rowStatements.length;i+=75)await env.DB.batch(rowStatements.slice(i,i+75));
- const m={arena,lastSuccess:Date.now(),lastAttempt:attempt,lastSourceModified:sourceModified,sourceRows:payload.sourceRows,deliveredRows:payload.trades.length,rejected:payload.rejected,status:"ok"};
+ const m={arena,scan:publicScan(source.__entry_decisions_v1__?.at(-1)),lastSuccess:Date.now(),lastAttempt:attempt,lastSourceModified:sourceModified,sourceRows:payload.sourceRows,deliveredRows:payload.trades.length,rejected:payload.rejected,status:"ok"};
  await env.DB.prepare(META_UPSERT).bind(JSON.stringify(m)).run();
  console.log(JSON.stringify({event:"public_ledger_sync",accepted:payload.trades.length,rejected:payload.rejected}));
  }catch(err){
@@ -53,7 +53,7 @@ async function snapshot(env,ctx){
  const result=await env.DB.prepare("SELECT payload FROM trades ORDER BY sent_at DESC LIMIT 1000").all();
  const rows=result.results.map(r=>publicTrade(JSON.parse(r.payload)));
  const c=await env.DB.prepare("SELECT COUNT(*) AS n FROM trades").first();
- const response=json({asOf:Date.now(),feed:publicFeed(m),arena:publicArena(m.arena),archiveTotal:c.n,windowLimit:1000,source:"Telegram-confirmed production ledger",account:performance(rows),trades:rows},200,"public, max-age=20");
+ const response=json({asOf:Date.now(),feed:publicFeed(m),scan:m.scan??null,arena:publicArena(m.arena),archiveTotal:c.n,windowLimit:1000,source:"Telegram-confirmed production ledger",account:performance(rows),trades:rows},200,"public, max-age=20");
  ctx.waitUntil(caches.default.put(key,response.clone()).catch(()=>{}));return privateSnapshot(response);
  }catch(err){console.warn(JSON.stringify({event:"snapshot_read_failed"}));return unavailable()}
 }
