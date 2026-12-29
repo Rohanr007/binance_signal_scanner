@@ -449,6 +449,25 @@ def fetch_funding_history_and_z(
     return None, None, "none"
 
 
+def _recent_hourly(rows, n, now_ms):
+    """Require distinct, consecutive hourly observations. Reject stale or invalid feeds."""
+    if not isinstance(rows, list) or not 1 <= n <= len(rows):
+        return []
+    try:
+        points = sorted(rows, key=lambda row: int(row[0]), reverse=True)[:n]
+        latest = int(points[0][0])
+        if not 0 <= now_ms-latest <= 7200000:
+            return []
+        for index, row in enumerate(points):
+            if int(row[0]) != latest-3600000*index or len(row) < 3:
+                return []
+            if any(isinstance(v, bool) or not 0 <= float(v) < math.inf for v in row[1:3]):
+                return []
+        return points
+    except (IndexError, TypeError, ValueError, KeyError, OverflowError):
+        return []
+
+
 def fetch_okx_oi_and_change(symbol: str, timeout: int = 5) -> tuple[float | None, float | None]:
     """Return (current_oi_usd, oi_4h_change_pct) from OKX public rubik API."""
     ccy = _base_ccy(symbol)
@@ -461,17 +480,13 @@ def fetch_okx_oi_and_change(symbol: str, timeout: int = 5) -> tuple[float | None
         )
         if r.status_code != 200:
             return None, None
-        rows = r.json().get("data") or []
+        rows = _recent_hourly(r.json().get("data"), 5, datetime.now(timezone.utc).timestamp()*1000)
         if not rows:
             return None, None
-        # Rows are newest-first: [ts, oiUsd, volUsd]
-        cur_oi = float(rows[0][1])
-        oi_4h_pct = None
-        if len(rows) >= 5:
-            prev_oi = float(rows[4][1])
-            if prev_oi > 0:
-                oi_4h_pct = round(((cur_oi - prev_oi) / prev_oi) * 100.0, 2)
-        return cur_oi, oi_4h_pct
+        cur, prev = float(rows[0][1]), float(rows[4][1])
+        if min(cur, prev) <= 0 or not math.isfinite(100*cur/prev):
+            return None, None
+        return cur, round(100*(cur/prev-1), 2)
     except Exception as exc:
         logger.debug("OKX OI fetch failed for %s: %s", symbol, exc)
         return None, None
@@ -513,13 +528,13 @@ def fetch_okx_taker_buy_pct(symbol: str, buckets: int = 4, timeout: int = 5) -> 
         )
         if r.status_code != 200:
             return None
-        rows = (r.json().get("data") or [])[:buckets]
+        rows = _recent_hourly(r.json().get("data"), buckets, datetime.now(timezone.utc).timestamp()*1000)
         if not rows:
             return None
         sell_sum = sum(float(row[1]) for row in rows)
         buy_sum = sum(float(row[2]) for row in rows)
         total = buy_sum + sell_sum
-        if total <= 0:
+        if not 0 < total < math.inf:
             return None
         return round((buy_sum / total) * 100.0, 1)
     except Exception as exc:
@@ -950,9 +965,15 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
                 bids = data[0].get("bids") or []
                 asks = data[0].get("asks") or []
                 if bids and asks:
+                    for levels, side in ((bids, -1), (asks, 1)):
+                        if any(not (0 < float(x[0]) < math.inf and 0 < float(x[1]) < math.inf)
+                               for x in levels):
+                            return None, None
+                        if any(side*(float(b[0])-float(a[0])) <= 0 for a,b in zip(levels, levels[1:])):
+                            return None, None
                     best_bid = float(bids[0][0])
                     best_ask = float(asks[0][0])
-                    if not 0 < best_bid <= best_ask < float("inf"):
+                    if not 0 < best_bid < best_ask < float("inf"):
                         return None, None
                     mid = (best_bid + best_ask) / 2.0
                     spread_bps = ((best_ask - best_bid) / mid * 10000.0) if mid > 0 else 0.0
@@ -1171,11 +1192,8 @@ def analyze_derivative_warnings(direction: str, cd: CoinDerivatives) -> list[str
         elif direction == "SHORT" and cd.ls_ratio <= 0.7 and cd.top_pos_ls >= 1.25:
             notes.append(f"Top traders net long ({cd.top_pos_ls:.2f}) vs retail ({cd.ls_ratio:.2f})")
 
-    if cd.oi_4h_pct is not None:
-        if direction == "LONG" and cd.oi_4h_pct <= -1.0:
-            notes.append(f"OI falling ({cd.oi_4h_pct:+.2f}%) — short covering")
-        elif direction == "SHORT" and cd.oi_4h_pct <= -1.0:
-            notes.append(f"OI falling ({cd.oi_4h_pct:+.2f}%) — long flush")
+    if cd.oi_4h_pct is not None and cd.oi_4h_pct <= -1.0:
+        notes.append(f"OKX open interest down {abs(cd.oi_4h_pct):.2f}% in USD over 4h")
 
     return notes
 
@@ -1376,6 +1394,8 @@ def format_derivatives_block(cd: CoinDerivatives, macro: MacroIntel | None) -> s
         smart_parts.append(f"OKX book <code>{cd.book_imbalance * 100:+.0f}%</code>")
     if cd.basis_bps is not None:
         smart_parts.append(f"Basis <code>{cd.basis_bps:+.0f}bp</code>")
+    if cd.spread_bps is not None:
+        smart_parts.append(f"OKX spread <code>{cd.spread_bps:.1f}bp</code>")
     if smart_parts:
         lines.append("🐳 " + " · ".join(smart_parts))
 

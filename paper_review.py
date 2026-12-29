@@ -15,7 +15,8 @@ CONTROL = "__paper_champion_15_v1__"
 XGB = "__paper_xgb_12_v1__"
 MATCH = (CONTROL, XGB)
 MAE_MATCH = ("__paper_mae_12_v1__", "__paper_xgb_vs_mae_12_v1__")
-BOOKS = (KEY, LIQUID_KEY, *MATCH, *MAE_MATCH, chart_read.BOOK)
+CONTEXT_MATCH = ("__paper_context_control_v1__", "__paper_context_rank_v1__")
+BOOKS = (*CONTEXT_MATCH, KEY, LIQUID_KEY, *MATCH, *MAE_MATCH, chart_read.BOOK)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
 
@@ -70,7 +71,7 @@ def summary(rows, now):
                 daily_r=daily, dd_pct=100 * (1 - equity / peak))
 
 
-def _eligible(candidates, now, delay, first=FIRST, slot=None):
+def _eligible(candidates, now, delay, first=FIRST, slot=None, *, context_rank=False):
     by_symbol = {}
     for r in candidates:
         preds = r.get("model_preds", {})
@@ -101,6 +102,8 @@ def _eligible(candidates, now, delay, first=FIRST, slot=None):
         row = {k:r[k] for k in keep}
         if slot == chart_read.BOOK:
             row.update(strength=r["strength"], level=r["level"])
+        if context_rank:
+            row["confirmations"] = r["confirmations"]
         if "liquidity_rank" in r:
             row.update(liquidity_rank=r["liquidity_rank"], liquidity_week=r["liquidity_week"])
         row.update(status="OPEN", limit_entry=True, filled=False, sent_at=math.ceil(now / 60) * 60,
@@ -112,18 +115,24 @@ def _eligible(candidates, now, delay, first=FIRST, slot=None):
             row.update(light=light, ridge=ridge)
         by_symbol.setdefault(row["sym"], []).append(row)
     rank = "strength" if slot == chart_read.BOOK else "edge"
+    def sort_key(row):
+        if context_rank:
+            from decision_review import priority
+            return (*priority(row["edge"], row["confirmations"]), row["score"])
+        return row[rank], row["score"]
+
     choices = []
     for group in by_symbol.values():
         if len(group) > 1 and len({r["dir"] for r in group}) == 1:
             winner = next(r for r in group if r["tf"] == "1h")
             winner["tf"] = "1h+4h"
         else:
-            winner = max(group, key=lambda r: (r[rank], r["score"]))
+            winner = max(group, key=sort_key)
         choices.append(winner)
-    return sorted(choices, key=lambda r: (-r[rank], -r["score"], r["sym"]))
+    return sorted(choices, key=lambda r: (*(-v for v in sort_key(r)), r["sym"]))
 
 
-def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=None, first=FIRST, slot=None):
+def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=None, first=FIRST, slot=None, context_rank=False):
     """Advance a separate ledger. Halt admissions on a data gap or a model change."""
     rows = [dict(r) for r in book.get("rows", [])]
     gap = False
@@ -147,7 +156,7 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
         seen = {(r["sym"], r["decision"]) for r in rows}
         active = [r for r in rows if r["status"] == "OPEN"]
         admitted = 0
-        for row in _eligible(candidates, max(now, observed_at or now), delay, first, slot):
+        for row in _eligible(candidates, max(now, observed_at or now), delay, first, slot, context_rank=context_rank):
             if slot and admitted >= MAX_ALERTS_PER_SCAN:
                 break
             if len(rows) >= LIMIT:
@@ -170,7 +179,8 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
 
 def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, cfg, delay, observed_at, *, match=MATCH):
     """Same observed opportunities, separate exposure, targets and completed-minute exits."""
-    if match not in (MATCH, MAE_MATCH) or (match == MAE_MATCH) != (slot == "mae"):
+    is_context = match == CONTEXT_MATCH
+    if match not in (MATCH, MAE_MATCH, CONTEXT_MATCH) or (match != MATCH) != (slot == "mae"):
         raise ValueError("Unexpected paper policy pair")
     control, rival = match
     ids = [slot, fingerprints.get(slot), fingerprints.get("xgb"), threshold]
@@ -188,7 +198,9 @@ def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, 
                     or not all(fp.get(k) == fingerprints[k] and finite_real(preds.get(k))
                                for k in (slot, "xgb"))):
                 continue
-            if match == MAE_MATCH:
+            if is_context and (type(r.get("confirmations")) is not int or not -1 <= r["confirmations"] <= 4):
+                continue
+            if match != MATCH:
                 from production_policy import mae_pass
                 if preds["mae"] != preds["xgb"] or (r.get("setup") == "Volume Breakout"
                                                     and not finite_real(r.get("mae_r"))):
@@ -200,11 +212,13 @@ def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, 
 
     def replay(ideas):
         out = {}
-        for key, name, first in ((control, slot, 1.2 if match == MAE_MATCH else 1.5), (rival, "xgb", 1.2)):
-            eligible = [r for r in ideas if r["model_preds"][name] >= (threshold if key == control else MIN_ENTRY_R)
+        for key, name, first in ((control, slot, 1.5 if match == MATCH else 1.2),
+                                 (rival, slot if is_context else "xgb", 1.2)):
+            eligible = [r for r in ideas if r["model_preds"][name] >= (threshold if key == control or is_context else MIN_ENTRY_R)
                         and (name != "mae" or r["model_gates"]["mae"])]
             book = advance(state.get(key, {}), eligible, frames, now, ids if valid else None,
-                           cfg, delay, observed_at=observed_at, first=first, slot=name)
+                           cfg, delay, observed_at=observed_at, first=first, slot=name,
+                           context_rank=is_context and key == rival)
             if book:
                 out[key] = book
         return out

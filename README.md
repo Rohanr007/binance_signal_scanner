@@ -27,6 +27,14 @@
 - Adverse Movement AI screens 1H and 4H breakouts alongside XGBoost entry scoring.
 - Closed-candle signals, confirmed delivery and minute replay.
 
+### What informs a decision
+
+- **Price action.** The 1H and 4H scanner uses completed bars, higher-timeframe bias, swing structure, volume, volatility, momentum, market breadth and relative strength. The thesis distinguishes price distance in ATR units from a statistical z-score.
+- **Participation.** Spot taker flow is compared over one and five bars. The OKX reference uses consecutive hourly buckets for taker volume and USD open interest. Falling open interest alone cannot identify who closed.
+- **Execution.** The scanner distinguishes settled funding from the preview. A spread at least one tenth of stop distance caps suggested leverage at 3×. The same cap applies if adverse funding is elevated by at least 1.5 standard deviations, four-hour USD open interest grows at least 1%, and the opposing side accounts for at least 55% of taker volume. The cap cannot increase the wallet risk budget. The reference venue may differ from the user's venue.
+- **Fundamentals.** A single [CoinGecko market snapshot](https://docs.coingecko.com/demo/reference/coins-markets) supplies market cap, fully diluted valuation relative to cap, and 24-hour volume relative to cap when available. The scanner checks both provider ID and ticker and excludes snapshots over 30 minutes old. These ratios provide context only. They cannot establish token unlock dates or intrinsic value.
+- **Evidence.** The terminal's last entry scan explains the latest completed checks, even when no setup clears the rules. Open the panel for the breakdown. Missing optional data remains unavailable and cannot generate a positive vote.
+
 ### Quantitative research terminal
 - Virtual $10,000 starting portfolio, equity curve, trade history and active positions.
 - Real Telegram-delivered setups only; live OKX spot reference prices.
@@ -95,7 +103,7 @@ On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving average
 
 ## Forward model comparisons
 
-The terminal defaults to XGBoost and compares seven challengers on setups scored by both sides with the same frozen weights for each model throughout a matchup. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
+The terminal shows Adverse Movement AI as Champion and XGBoost as the primary Challenger. Matched comparisons use setups scored by both models with frozen weights. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
@@ -228,3 +236,16 @@ On contiguous closed candles the scanner marks swing highs and lows after two ba
 The **paper retest study** checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. It simulates a resting limit near the level with a stop beyond the retest, then tracks fills and outcomes on completed minutes. This study has its own risk budget and no alert or promotion path. Its ranking uses relative volume. It has no validated return estimate.
 
 Look for `Entry decisions` in each scan log. The private ledger retains 48 recent entry-window summaries. A half-hour monitoring run is generally outside the ten-minute entry window. Early rule rejections, missing inputs, model vetoes, missed limits and portfolio restrictions have separate counters. A retest count records patterns before funding and simulated admission checks.
+
+### Entry selection review · 29 December 2026
+
+[Matched replay and cost sensitivity](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52507866587) used 30 spot markets with historical funding from 25 October 2025 through 28 November 2026. The model weights and 1.2R first target stayed fixed. These observed windows are exploratory. They differ from the perpetual-candle comparison above.
+
+| Selection | Filled | Win rate | Average R | Profit factor | Modeled return | Max drawdown | Return with extra 0.05R per fill |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Existing ranking | 945 | 53.23% | 0.1220 | 1.251 | 41.68% | 11.33% | 14.51% |
+| Reconsider near-threshold pullbacks using limit room | 957 | 52.87% | 0.1135 | 1.231 | 38.46% | 11.33% | 11.91% |
+| Rank similar scores by context | 840 | 53.69% | 0.1443 | 1.299 | 45.91% | 11.33% | 8.73% |
+| Both changes | 935 | 52.73% | 0.1076 | 1.229 | 33.37% | 11.33% | 6.26% |
+
+Risk controls run again after costs, so the set of fills can change. In the later window from May 2026, the existing and context rankings both lost money under stress (−1.53% and −1.21%). The existing score floor and primary ranking remain active. On a tie in score prediction and chart structure, trend, taker flow, breadth, relative strength and adverse funding inform the next comparison. A separate paper pair checks the broader 0.02R ranking bands against unmodified model order using the same eligible signals, separate risk budgets and completed minutes. Neither book sends trades or promotes itself.

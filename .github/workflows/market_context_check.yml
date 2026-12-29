@@ -1,0 +1,36 @@
+name: Market context check (read only)
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'market_context.py'
+      - 'market_intel.py'
+      - '.github/workflows/market_context_check.yml'
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'Rohanr007/binance_signal_scanner' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Measure public provider coverage
+        run: |
+          python - <<'PY'
+          from market_context import fetch_valuations
+          from market_intel import fetch_okx_oi_and_change, fetch_okx_taker_buy_pct, fetch_orderbook_imbalance, fetch_funding_history_and_z
+          print("Matched valuation records",len(fetch_valuations()))
+          symbol = "BTCUSDT"
+          print("Reference availability", dict(oi=fetch_okx_oi_and_change(symbol)[1] is not None,
+              flow=fetch_okx_taker_buy_pct(symbol) is not None, spread=fetch_orderbook_imbalance(symbol)[1] is not None,
+              funding=fetch_funding_history_and_z(symbol)[0] is not None))
+          PY
+      - name: Evaluate completed candles without delivery or production state
+        run: python signal_bot.py --no-telegram --allow-stale-bar --state-file "$RUNNER_TEMP/context.dry.json"
