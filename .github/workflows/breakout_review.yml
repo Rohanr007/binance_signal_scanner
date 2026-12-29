@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'breakout_review.py'
+      - 'breakout_context.py'
       - 'tests/test_breakout_review.py'
       - '.github/workflows/breakout_review.yml'
 permissions:
@@ -24,8 +25,12 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r requirements-ml.txt pytest
       - run: python -m pytest -q tests/test_breakout_review.py
-      - run: python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 12 --no-rest-tail
-      - run: python data_lake.py --market futures --years 6 --backfill --timeframes 1h 4h --concurrency 12 --no-rest-tail
+      - name: Prepare independent spot and futures archives
+        run: |
+          python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 12 --no-rest-tail &
+          spot_pid=$!
+          python data_lake.py --market futures --lake-dir futures_archive --years 6 --backfill --timeframes 1h 4h --concurrency 8 --no-rest-tail
+          wait "$spot_pid"
       - run: python breakout_review.py
       - uses: actions/upload-artifact@v4
         with:

@@ -40,3 +40,19 @@ class TestBreakout(unittest.TestCase):
         self.assertEqual(before["early"],after["early"])
         self.assertGreater(after["mae"],before["mae"])
         self.assertEqual(adverse(-1, 100, 5, [109], [93]), 1.)
+
+class TestContext(unittest.TestCase):
+    def test_touch_precedes_deterioration(self):
+        from breakout_context import pending, FIVE
+        row = dict(dir="LONG", tf="1h", entry_ts=0, limit=100., channel=102., filled=True)
+        self.assertIs(pending(row,{0:(103,99,101)}),False)
+        self.assertEqual(pending(row,{0:(103,101,101),FIVE:(102,99,100)}),FIVE)
+        self.assertIsNone(pending(row,{FIVE:(103,101,101)}))
+
+    def test_missing_peer_abstains(self):
+        from breakout_context import relative
+        values = dict(UNIUSDT=.03,BTCUSDT=.02,ETHUSDT=.01,AAVEUSDT=.02)
+        self.assertIsNone(relative("UNIUSDT",1,values))
+        values["INJUSDT"] = .03
+        self.assertTrue(relative("UNIUSDT",1,values))
+        self.assertFalse(relative("UNIUSDT",-1,values))

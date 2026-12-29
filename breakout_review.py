@@ -169,6 +169,12 @@ def summary(rows, stress):
     fills = [r for r in run["taken"] if r["filled"]]
     stats = {k:m.get(k) for k in ("portfolio_return_pct", "portfolio_max_dd_pct",
                                   "filled_win_rate_pct", "profit_factor", "avg_r_per_filled")}
+    # Pair returns by calendar month of exit, retaining flat months in the comparison.
+    monthly = defaultdict(float)
+    for r in fills:
+        month = str(pd.Timestamp(r["exit_ts"], unit="ns"))[:7]
+        monthly[month] += float(np.log(max(1e-8, 1+r["r"]*r["eff_risk_pct"]/100)))
+    stats["monthly"] = dict(monthly)
     stats.update(fills=len(fills), losses=sum(r["r"] < 0 for r in fills),
                  stops=sum(r["status"] == "LOSS" for r in fills),
                  breakout_fills=sum(r["setup"] == BREAKOUT for r in fills),
@@ -195,7 +201,7 @@ def main():
         r["edge"] = float(score)
     pool = [r for r in records if (r["entry_ts"] < end-192*HOUR and r["setup"] == BREAKOUT)
             or (r["entry_ts"] >= cutoff and r["edge"] >= MIN_ENTRY_R)]
-    pairs = paired(pool, BinanceVisionDataLake(market="futures", use_rest_tail=False),
+    pairs = paired(pool, BinanceVisionDataLake(lake_dir=Path("futures_archive"), market="futures", use_rest_tail=False),
                    BinanceVisionDataLake(market="spot", use_rest_tail=False))
     dev = [p for p in pairs if p[0]["entry_ts"] < end-192*HOUR]
     test = [p for p in pairs if p[0]["entry_ts"] >= cutoff]
@@ -209,8 +215,24 @@ def main():
                     spot_only=sum(s["filled"] and not n["filled"] for s,n,_,_ in test))
     print("COVERAGE", json.dumps(coverage), flush=True)
     report = dict(coverage=coverage, promotion=False, policies={})
-    for name, rows in plans(dev, test).items():
+    from breakout_context import context
+    policies = plans(dev, test)
+    counts, extra = context(test, BinanceVisionDataLake(market="spot", use_rest_tail=False))
+    report["context"] = counts
+    print("CONTEXT", json.dumps(counts), flush=True)
+    policies.update(extra)
+    reference = {k:summary(policies["perp_control"], flag)["monthly"]
+                 for k,flag in (("base", False), ("stress", True))}
+    calendar = pd.period_range(coverage["first"], coverage["last"], freq="M").astype(str).tolist()
+    for name, rows in policies.items():
         stats = {key:summary(rows, stress) for key, stress in (("base",False),("stress",True))}
+        for key, result in stats.items():
+            monthly = result.pop("monthly")
+            months = sorted(set(calendar) | set(monthly) | set(reference[key]))
+            delta = [monthly.get(m,0.)-reference[key].get(m,0.) for m in months]
+            result["months_ahead"] = sum(v > 1e-10 for v in delta)
+            result["months_behind"] = sum(v < -1e-10 for v in delta)
+            result["months"] = len(months)
         report["policies"][name] = stats
         print("POLICY", name, json.dumps(stats, allow_nan=False), flush=True)
     Path("breakout_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
