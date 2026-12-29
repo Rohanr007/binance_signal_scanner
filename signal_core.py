@@ -761,6 +761,7 @@ def evaluate_bar_signal(
     use_structural_stop: bool = True,
     apply_live_filters: bool = True,
     decisions=None,
+    retest=None,
 ) -> dict[str, Any] | None:
     """Single canonical entry/confluence/filter/stop/target evaluation for bar `i`.
 
@@ -814,7 +815,7 @@ def evaluate_bar_signal(
     body_ratio = abs(c - o) / candle_range
 
     triggers = detect_raw_triggers(ind, i)
-    if not any(triggers[k] for k in ("pb_long", "pb_short", "bo_long", "bo_short", "sw_long", "sw_short")):
+    if retest is None and not any(triggers[k] for k in ("pb_long", "pb_short", "bo_long", "bo_short", "sw_long", "sw_short")):
         return declined("no_trigger")
 
     # Symmetric confluence score LONG
@@ -916,6 +917,10 @@ def evaluate_bar_signal(
         direction, setup_type, score = "LONG", "Liquidity Sweep", l_score
     elif triggers["sw_short"] and s_score >= min_pullback_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Liquidity Sweep", s_score
+    elif retest and retest["dir"] == "LONG" and l_score >= min_breakout_score and l_score >= s_score:
+        direction, setup_type, score = "LONG", "Breakout Retest", l_score
+    elif retest and retest["dir"] == "SHORT" and s_score >= min_breakout_score and s_score > l_score:
+        direction, setup_type, score = "SHORT", "Breakout Retest", s_score
     else:
         return declined("score_or_direction")
 
@@ -940,6 +945,18 @@ def evaluate_bar_signal(
         use_structural_stop=use_structural_stop,
     )
     notes: list[str] = []
+    if setup_type == "Breakout Retest":
+        # The defended level defines the limit. Keep the original invalidation price.
+        d = 1 if direction == "LONG" else -1
+        entry, sl = float(retest["entry"]), float(retest["sl"])
+        stop_dist = d * (entry - sl)
+        if not (0 < entry and d * (c - entry) > 0 and
+                MIN_STOP_PCT * entry <= stop_dist <= MAX_STOP_PCT * entry):
+            return declined("invalid_retest")
+        tp1, tp2, tp3 = (entry + d * stop_dist * r for r in (tp1_r, tp2_r, tp3_r))
+        room = res_60 - entry if d == 1 else entry - sup_60
+        sr_room_r = max(0., room / stop_dist)
+        notes.append(f"Defended level {retest['level']:.7g}")
     if setup_type == "Trend Pullback" and sr_room_r < 1.1:
         score -= 8
         notes.append(f"Tight S/R room ({sr_room_r:.1f}R to 60-bar level)")

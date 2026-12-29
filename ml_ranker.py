@@ -151,7 +151,7 @@ def extract_feature_vector(
     log_vr = float(np.log(max(vol_ratio, 0.1)))
     theta = 2.0 * np.pi * (float(utc_hour) / 24.0)
 
-    is_breakout = 1.0 if setup_type in ("Volume Breakout", "Squeeze Release") else 0.0
+    is_breakout = 1.0 if setup_type in ("Volume Breakout", "Breakout Retest", "Squeeze Release") else 0.0
     is_reversal = 1.0 if setup_type == "Liquidity Sweep" else 0.0
     breadth_aligned = d * (float(mkt_breadth) - 0.5) * 2.0
     vwap_z = (d * (close - vwap_val) / safe_atr) if (vwap_val is not None and vwap_val > 0) else 0.0

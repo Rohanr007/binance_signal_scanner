@@ -80,6 +80,8 @@ def thesis(sig, cd):
     reasons = []
     if sig.setup_type == "Volume Breakout":
         reasons.append(f"20-bar range break on {sig.vol_ratio:.2f}× volume")
+    elif sig.setup_type == "Breakout Retest":
+        reasons.append(f"First defended retest on {sig.vol_ratio:.2f}× volume")
     elif sig.setup_type == "Liquidity Sweep":
         reasons.append("Reclaimed a prior low" if d == 1 else "Rejected a prior high")
     else:

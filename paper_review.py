@@ -202,7 +202,7 @@ def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, 
                 continue
             if match != MATCH:
                 from production_policy import mae_pass
-                if preds["mae"] != preds["xgb"] or (r.get("setup") == "Volume Breakout"
+                if preds["mae"] != preds["xgb"] or (r.get("setup") in ("Volume Breakout", "Breakout Retest")
                                                     and not finite_real(r.get("mae_r"))):
                     continue
                 expected = preds["mae"] >= threshold and mae_pass(r.get("setup"), r.get("mae_r"))

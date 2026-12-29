@@ -24,7 +24,7 @@
 **[VECTOR's live public terminal](https://vectorobserves.pages.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
 ### VECTOR Confluence · Decision engine
-- Adverse Movement AI screens 1H and 4H breakouts alongside XGBoost entry scoring.
+- Adverse Movement AI screens 1H and 4H breakouts and first retests alongside XGBoost entry scoring.
 - Closed-candle signals, confirmed delivery and minute replay.
 
 ### What informs a decision
@@ -234,9 +234,9 @@ Coverage varies with listing dates. Check dates, funding source, costs, fill cou
 
 On contiguous closed candles the scanner marks swing highs and lows after two bars of confirmation on each side. It projects unbroken rising support and falling resistance through the two most recent pivots. Alert cards show the swing direction and, when available, the trendline and nearest opposing pivot in units of initial risk. When model scores tie, aligned structure ranks ahead of mixed or opposing structure. Grade, expected return, breakout risk, freshness and portfolio limits still apply.
 
-The **paper retest study** checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. It simulates a resting limit near the level with a stop beyond the retest, then tracks fills and outcomes on completed minutes. This study has its own risk budget and no alert or promotion path. Its ranking uses relative volume. It has no validated return estimate.
+The **Breakout Retest** signal checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. When no standard trigger wins the score comparison, a retest can enter the live shortlist at the breakout score floor. The limit sits 0.1 ATR inside the breakout side and the stop extends 0.4 ATR beyond the level or retest extreme. The signal shares the portfolio limits, funding checks, grade floor and breakout model gates. The frozen models use the breakout feature for retests. Their performance on retests is unvalidated. The independent simulation still records raw opportunities and cannot send alerts. Historical results below predate this combination.
 
-Look for `Entry decisions` in each scan log. The private ledger retains 48 recent entry-window summaries. A half-hour monitoring run is generally outside the ten-minute entry window. Early rule rejections, missing inputs, model vetoes, missed limits and portfolio restrictions have separate counters. A retest count records patterns before funding and simulated admission checks.
+Look for `Entry decisions` in each scan log. The private ledger retains 48 recent entry-window summaries. A half-hour monitoring run is generally outside the ten-minute entry window. Early rule rejections, missing inputs, model vetoes, missed limits and portfolio restrictions have separate counters. A retest count records patterns before funding and portfolio checks.
 
 ### Entry selection review · 29 December 2026
 
@@ -249,4 +249,4 @@ Look for `Entry decisions` in each scan log. The private ledger retains 48 recen
 | Rank similar scores by context | 840 | 53.69% | 0.1443 | 1.299 | 45.91% | 11.33% | 8.73% |
 | Both changes | 935 | 52.73% | 0.1076 | 1.229 | 33.37% | 11.33% | 6.26% |
 
-Risk controls run again after costs, so the set of fills can change. In the later window from May 2026, the existing and context rankings both lost money under stress (−1.53% and −1.21%). The existing score floor and primary ranking remain active. On a tie in score prediction and chart structure, trend, taker flow, breadth, relative strength and adverse funding inform the next comparison. A separate paper pair checks the broader 0.02R ranking bands against unmodified model order using the same eligible signals, separate risk budgets and completed minutes. Neither book sends trades or promotes itself.
+Risk controls run again after costs, so the set of fills can change. In the later window from May 2026, the existing and context rankings both lost money under stress (−1.53% and −1.21%). The live scanner keeps the grade and model floors. Within each 0.02R band it prioritizes trend, taker flow, breadth, relative strength and funding confirmations, then exact predicted return and swing alignment. The context ranking had a lower stressed return over the full window. Below-grade pullbacks remain excluded. A separate paper pair checks the broader 0.02R ranking bands against unmodified model order using the same eligible signals, separate risk budgets and completed minutes. Neither book sends trades or promotes itself.
