@@ -18,4 +18,4 @@ The terminal is read-only and cannot send Telegram alerts, dispatch scans, place
 
 ### Last entry scan
 
-The terminal shows the latest published entry window, including scans with zero alerts. Expand it to see why checks stopped. One symbol can contribute a 1H and a 4H check. The public projection includes aggregate counts and scan time only. Paper retests never appear as delivered trades. The public build uses the fixture adapter. Production coin artwork and the private ledger adapter remain on the edge.
+The terminal shows the latest published entry window, including scans with zero alerts. Expand it to see why checks stopped. One symbol can contribute a 1H and a 4H check. The public projection includes aggregate counts and scan time only. Eligible first retests can reach Telegram. Separate paper observations never count as delivered trades. The public build uses the fixture adapter. Production coin artwork and the private ledger adapter remain on the edge.
