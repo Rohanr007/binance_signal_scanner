@@ -1,3 +1,4 @@
+import importlib.util
 import unittest
 import numpy as np
 from breakout_review import HOUR, adverse, path, retest, touched
@@ -56,3 +57,14 @@ class TestContext(unittest.TestCase):
         values["INJUSDT"] = .03
         self.assertTrue(relative("UNIUSDT",1,values))
         self.assertFalse(relative("UNIUSDT",-1,values))
+
+class TestTraining(unittest.TestCase):
+    @unittest.skipUnless(importlib.util.find_spec("xgboost"),
+                         "XGBoost is installed in the replay job")
+    def test_train_both_objectives(self):
+        from breakout_review import predict
+        rows = [dict(feat=[i%5], state=[i%3], value=i%2) for i in range(120)]
+        for binary in (True, False):
+            output = predict(rows, rows[:2], lambda r:r["value"], binary=binary, state=not binary)
+            self.assertEqual(len(output),2)
+            self.assertTrue(np.isfinite(output).all())

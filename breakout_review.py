@@ -102,7 +102,7 @@ def paired(records, lake, spot):
 
 
 def predict(train, test, target, *, binary=False, state=False):
-    from xgboost import XGBClassifier, XGBRegressor
+    import xgboost as xgb
 
     def matrix(rows):
         return np.asarray([list(r["feat"]) + (r["state"] if state else []) for r in rows], float)
@@ -110,12 +110,10 @@ def predict(train, test, target, *, binary=False, state=False):
     y = np.array([target(r) for r in train], float)
     if len(y) < 100 or not np.isfinite(y).all() or np.unique(y).size < 2:
         raise ValueError("Insufficient development labels")
-    cls = XGBClassifier if binary else XGBRegressor
-    model = cls(n_estimators=80, max_depth=3, learning_rate=.05, min_child_weight=12,
-                n_jobs=2, random_state=29)
-    model.fit(matrix(train), y)
-    x = matrix(test)
-    out = model.predict_proba(x)[:, 1] if binary else model.predict(x)
+    params = dict(objective="binary:logistic" if binary else "reg:squarederror",
+                  max_depth=3, eta=.05, min_child_weight=12, nthread=2, seed=29)
+    model = xgb.train(params, xgb.DMatrix(matrix(train), label=y), num_boost_round=80)
+    out = model.predict(xgb.DMatrix(matrix(test)))
     if not np.isfinite(out).all():
         raise ValueError("Invalid challenger output")
     return out
