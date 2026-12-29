@@ -854,7 +854,7 @@ def format_signal_card(s: TradeSignal) -> str:
               f"Est. liquidation <code>{_fmt_price(s.approx_liq_price, dec)}</code>")
     if intel_section:
         detail += "\n" + intel_section.strip()
-    footer = f"\n📅 {date_str} · {session_str} · Check venue price"
+    footer = f"\n📅 {date_str} · {session_str}"
     # Keep markup balanced. Drop optional context as a unit on oversized inputs.
     card = head + "\n" + detail + footer
     return card if len(card.encode("utf-16-le")) <= 7800 else head + footer
