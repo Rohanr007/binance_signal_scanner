@@ -14,6 +14,14 @@ HOUR = 3600 * 10**9
 BREAKOUT = "Volume Breakout"
 
 
+def encode(data, **options):
+    def scalar(value):
+        if isinstance(value, np.generic):
+            return value.item()
+        raise TypeError(type(value).__name__)
+    return json.dumps(data, default=scalar, allow_nan=False, **options)
+
+
 def touched(direction, limit, high, low):
     return bool(low <= limit if direction == 1 else high >= limit)
 
@@ -173,7 +181,7 @@ def summary(rows, stress):
         month = str(pd.Timestamp(r["exit_ts"], unit="ns"))[:7]
         monthly[month] += float(np.log(max(1e-8, 1+r["r"]*r["eff_risk_pct"]/100)))
     stats["monthly"] = dict(monthly)
-    stats.update(fills=len(fills), losses=sum(r["r"] < 0 for r in fills),
+    stats.update(fills=len(fills), losses=sum(bool(r["r"] < 0) for r in fills),
                  stops=sum(r["status"] == "LOSS" for r in fills),
                  breakout_fills=sum(r["setup"] == BREAKOUT for r in fills),
                  within_cap=bool(fills and m["portfolio_dd_unrounded_pct"] <= 12))
@@ -232,8 +240,8 @@ def main():
             result["months_behind"] = sum(v < -1e-10 for v in delta)
             result["months"] = len(months)
         report["policies"][name] = stats
-        print("POLICY", name, json.dumps(stats, allow_nan=False), flush=True)
-    Path("breakout_report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+        print("POLICY", name, encode(stats), flush=True)
+    Path("breakout_report.json").write_text(encode(report, indent=2))
 
 
 if __name__ == "__main__":

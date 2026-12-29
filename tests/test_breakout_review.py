@@ -68,3 +68,12 @@ class TestTraining(unittest.TestCase):
             output = predict(rows, rows[:2], lambda r:r["value"], binary=binary, state=not binary)
             self.assertEqual(len(output),2)
             self.assertTrue(np.isfinite(output).all())
+
+class TestExport(unittest.TestCase):
+    def test_numpy_metrics_are_strict_json(self):
+        import json
+        from breakout_review import encode
+        report = dict(losses=np.int64(12), cap=np.bool_(True), edge=np.float32(.25))
+        self.assertEqual(json.loads(encode(report)), dict(losses=12, cap=True, edge=.25))
+        with self.assertRaises(ValueError):
+            encode({"metric":np.float32("nan")})
