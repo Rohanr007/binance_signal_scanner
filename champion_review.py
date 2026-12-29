@@ -92,6 +92,8 @@ def main():
     seq = np.array([t["seq"] for t in valid])
     preds = champion.predict_all_models_batch(x, S=seq)
     live = MLMetaRanker.load()
+    from decision_review import review
+    review(legacy, live, summarize)
     fingerprints = live.model_fingerprints()
     eligible = champion.model_fingerprints()
     policies = {"rules_only":(None,0.),"incumbent":(champion.predict_expected_r_batch(x,S=seq),
