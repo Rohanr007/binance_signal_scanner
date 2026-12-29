@@ -109,7 +109,7 @@ def paired(records, lake, spot):
     return sorted(pairs, key=lambda p: p[0]["entry_ts"])
 
 
-def predict(train, test, target, *, binary=False, state=False):
+def predict(train, test, target, *, binary=False, state=False, freeze=False):
     import xgboost as xgb
 
     def matrix(rows):
@@ -122,6 +122,9 @@ def predict(train, test, target, *, binary=False, state=False):
                   max_depth=3, eta=.05, min_child_weight=12, nthread=2, seed=29)
     model = xgb.train(params, xgb.DMatrix(matrix(train), label=y), num_boost_round=80)
     out = model.predict(xgb.DMatrix(matrix(test)))
+    if freeze:
+        from excursion_model import export
+        export(model, matrix(test), out, len(train))
     if not np.isfinite(out).all():
         raise ValueError("Invalid challenger output")
     return out
@@ -135,7 +138,7 @@ def plans(dev, test):
                   for _, n, w, _ in dev if n["setup"] == BREAKOUT]
     now = [p[1] for p in test]
     fail = predict(filled, now, lambda n: n["status"] == "LOSS", binary=True)
-    mae = predict(filled, now, lambda n: n["mae"])
+    mae = predict(filled, now, lambda n: n["mae"], freeze=True)
     delay = predict(train_wait, now, lambda n: n["delta"])
     exit_rows = [r for r in now if r["setup"] == BREAKOUT and "state" in r]
     exit_edge = predict(active, exit_rows, lambda n: n["early"]-n["r"], state=True)
