@@ -36,7 +36,7 @@ def review(legacy, live, summarize):
         if not np.isfinite(edge) or edge < MIN_ENTRY_R:
             continue
         x = r["feat"]
-        mae = estimate_mae(model, x) if r["setup"] == "Volume Breakout" else None
+        mae = estimate_mae(model, x) if r["setup"] in ("Volume Breakout", "Breakout Retest") else None
         if not mae_pass(r["setup"], mae):
             continue
         f = dict(zip(FEATURE_NAMES, x, strict=True))

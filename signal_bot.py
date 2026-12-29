@@ -28,7 +28,7 @@ import ridge_shadow
 import paper_review
 import chart_read
 import market_context
-from decision_review import evidence
+from decision_review import evidence, priority as context_priority
 from collections import Counter
 from types import SimpleNamespace
 from setup_watch import notify_updates
@@ -498,6 +498,7 @@ def evaluate_symbol_timeframe(
     now_ts: float | None = None,
     apply_live_filters: bool = False,
     decisions=None,
+    retest=None,
     precomputed: tuple[pd.DataFrame, dict[str, Any]] | None = None,
 ) -> TradeSignal | None:
     """Score the latest CLOSED candle using canonical `signal_core.evaluate_bar_signal`."""
@@ -548,6 +549,7 @@ def evaluate_symbol_timeframe(
         use_structural_stop=True,
         apply_live_filters=apply_live_filters,
         decisions=decisions,
+        retest=retest,
     )
     if raw is None:
         return None
@@ -570,7 +572,8 @@ def evaluate_symbol_timeframe(
     market_ref = raw["entry"]
     d = raw["d_sign"]
     atr_v = raw["atr"]
-    entry = market_ref - d * atr_v * DEFAULT_LIMIT_ENTRY_ATR_OFFSET
+    entry = (market_ref if raw["setup_type"] == "Breakout Retest"
+             else market_ref - d * atr_v * DEFAULT_LIMIT_ENTRY_ATR_OFFSET)
     if entry <= 0:
         return None
     stop_dist = raw["stop_dist"]
@@ -854,13 +857,15 @@ def format_signal_card(s: TradeSignal) -> str:
     htf_lbl = "1D" if tf_lo == "4h" else "4H"
     stop_distance = abs(s.entry - s.stop_loss)
     pullback_sign = "-" if s.direction == "LONG" else "+"
+    limit_note = ("Defended level · forward test" if s.setup_type == "Breakout Retest"
+                  else f"{pullback_sign}{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback")
     def target_r(target: float) -> str:
         if not math.isfinite(stop_distance) or stop_distance <= 0 or not math.isfinite(target):
             return "—"
         return f"{(target - s.entry) * (1 if s.direction == 'LONG' else -1) / stop_distance:.2f}".rstrip("0").rstrip(".") + "R"
     head = (f"{emoji} <b>{s.direction} · {_html_escape(s.symbol)} · {tf_badge}</b>\n"
             f"{_html_escape(s.setup_type)}{regime_part} · {_html_escape(s.grade)} {s.score} · {s.leverage}x isolated\n\n"
-            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  ({pullback_sign}{DEFAULT_LIMIT_ENTRY_ATR_OFFSET:.2f} ATR pullback)\n"
+            f"📍 <b>LIMIT</b>  <code>{_fmt_price(s.entry, dec)}</code>  ({limit_note})\n"
             f"Band  <code>{_fmt_price(s.entry_low, dec)} – {_fmt_price(s.entry_high, dec)}</code>\n"
             f"🛑 <b>STOP</b>  <code>{_fmt_price(s.stop_loss, dec)}</code>  (−{s.stop_pct:.2f}%)\n"
             f"Margin ≤{s.suggested_wallet_margin_pct:.2f}% ({_risk_label(s.risk_pct)}% risk)\n"
@@ -1461,9 +1466,10 @@ def _entry_veto(sig: TradeSignal, threshold: float) -> str:
 
 
 def _priority(sig):
-    # Break identical model scores with structure, keeping the edge floor intact.
-    return (sig.conviction_score, sig.ml_prob, getattr(sig, "_structure", 0),
-            getattr(sig, "confirmations", None) or 0, sig.score)
+    # Only rank admitted signals. Keep the model estimate and risk budget intact.
+    edge = getattr(sig, "expected_r", sig.ml_prob)
+    confirmations = getattr(sig, "confirmations", None) or 0
+    return (*context_priority(edge, confirmations), getattr(sig, "_structure", 0), sig.score)
 
 
 def _resolve_cross_tf_candidates(
@@ -1738,22 +1744,27 @@ def scan_market_once(
                     btc_bias_tf = btc_4h_bias
                 br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
                 chart = None
+                live_retest = None
                 try:
                     i = len(closed)-1
                     step = pd.Timedelta(tf)
                     stamps = pd.DatetimeIndex(closed["timestamp"].tail(61))
                     if stamps.equals(pd.date_range(end=stamps[-1], periods=61, freq=step)):
                         chart = chart_read.read(pre[1], i)
-                        if claims is not None and chart:
+                        if chart:
                             idea = chart_read.retest(pre[1], i, chart, htf_bias, btc_bias_tf,
                                                      sym, tf, stamps[-1])
                             if idea and _untouched_limit(SimpleNamespace(
                                     entry=idea["entry"], direction=idea["dir"],
                                     timeframe=tf, bar_ts=idea["bar_ts"]), df, wall_start):
-                                retests.append(idea)
+                                if claims is not None:
+                                    retests.append(idea)
+                                if LIVE_POLICY == MAE_POLICY:
+                                    live_retest = idea
                 except Exception:
                     logger.warning("Chart review unavailable", exc_info=True)
                 sig = evaluate_symbol_timeframe(
+                    retest=live_retest,
                     decisions=decisions,
                     symbol=sym,
                     timeframe=tf,

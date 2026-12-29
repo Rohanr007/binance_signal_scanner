@@ -69,7 +69,7 @@ def read(ind, i):
 
 
 def retest(ind, i, chart, htf, btc, symbol, tf, stamp):
-    """Study only. Buy/sell the first defended retest of a prior 20-bar break."""
+    """Buy/sell the first defended retest of a prior 20-bar break."""
     if not chart or not chart.trend or chart.trend != htf or chart.trend*btc < 0:
         return None
     d = chart.trend
@@ -79,6 +79,8 @@ def retest(ind, i, chart, htf, btc, symbol, tf, stamp):
     if not (0 < atr < math.inf and d*(c[i]-o[i]) > 0 and h[i] > l[i]
             and d*(ind["e20"][i]-ind["e50"][i]) > 0 and 0 < avg[i] <= vol[i]
             and d*(c[i]-(h[i]+l[i])/2) >= .15*(h[i]-l[i])):
+        return None
+    if not all(np.all(np.isfinite(x[i-5:i+1])) for x in (vol, c, avg)):
         return None
     extreme, touch = (h, l) if d == 1 else (l, h)
     for j in range(i-1, i-6, -1):

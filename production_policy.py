@@ -69,7 +69,7 @@ def load_excursion():
 
 
 def mae_pass(setup, estimate):
-    if setup == "Volume Breakout":
+    if setup in ("Volume Breakout", "Breakout Retest"):
         return finite_real(estimate) and estimate < MAE_LIMIT
     return setup in ("Trend Pullback", "Liquidity Sweep") and estimate is None
 
@@ -80,7 +80,7 @@ def score_policy(sig, model, features):
         return
     sig.model_label = "Adverse Movement AI"
     sig.mae_r = None
-    if sig.setup_type == "Volume Breakout":
+    if sig.setup_type in ("Volume Breakout", "Breakout Retest"):
         try:
             sig.mae_r = estimate_mae(model.excursion, features)
         except (TypeError, ValueError, IndexError, ArithmeticError, AttributeError):

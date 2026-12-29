@@ -544,7 +544,7 @@ def paired_shadow_scoreboard(state, incumbent, challenger):
                 eligible = bool(allowed_entry(score) and score >= threshold)
                 if slot == "mae":
                     from production_policy import mae_pass
-                    if score != scores.get("xgb") or (r.get("setup") == "Volume Breakout"
+                    if score != scores.get("xgb") or (r.get("setup") in ("Volume Breakout", "Breakout Retest")
                                                       and not finite_real(r.get("mae_r"))):
                         break
                     eligible = eligible and mae_pass(r.get("setup"), r.get("mae_r"))

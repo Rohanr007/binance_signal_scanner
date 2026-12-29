@@ -87,7 +87,7 @@ def test_rank_and_rejections():
     assert counts == {"history": 1}
 
 
-def test_scan_keeps_retest_out_of_delivery(tmp_path, monkeypatch):
+def test_scan_keeps_unscored_retest_out_of_delivery(tmp_path, monkeypatch):
     bot = signal_bot
     now = stamp.timestamp()+3615
     state = {"__ledger_version__": bot.LEDGER_SCHEMA_VERSION, "__ledger__": []}
@@ -109,11 +109,52 @@ def test_scan_keeps_retest_out_of_delivery(tmp_path, monkeypatch):
     monkeypatch.setattr(bot, "fetch_funding_history_and_z", lambda *a, **kw: (.0001, .2, "test"))
     monkeypatch.setattr(bot, "compute_indicator_frame", lambda df: {
         k:np.r_[np.zeros(200), v] for k,v in ind.items()})
-    monkeypatch.setattr(bot, "evaluate_symbol_timeframe", lambda **kw: None)
+    candidates = []
+    monkeypatch.setattr(bot, "evaluate_symbol_timeframe", lambda **kw: candidates.append(kw.get("retest")))
     monkeypatch.setattr(bot, "send_telegram_alert", lambda *a, **kw: pytest.fail("unexpected alert"))
     monkeypatch.setattr(bot.time, "time", lambda: now)
     assert not bot.scan_market_once(symbols=["BTCUSDT"], state_path=tmp_path/"state.json",
                                     token="", chat_id="", send_telegram=True)
     assert state["__entry_decisions_v1__"][-1]["retests"] == 1
+    assert any(row and row["level"] == 100 for row in candidates)
     assert state[cr.BOOK]["stats"]["open"] == 1
     assert state["__ledger__"] == []
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_live_retest_plan_and_model_gate(side):
+    bot = signal_bot
+    base = candles(side)
+    closed = pd.DataFrame({k: np.r_[np.full(200, v[0]), v] for k, v in base.items()})
+    closed["timestamp"] = pd.date_range(end=stamp, periods=len(closed), freq="1h")
+    ind = bot.compute_indicator_frame(closed)
+    ind.update({k: closed[k].to_numpy() for k in base})
+    i = len(closed)-1
+    for k, v in dict(adx=33, pdi=25+side*10, mdi=25-side*10, rsi=50+side*5,
+                     e200=100-side*5, td1=side*.2, vwap=100, mh=side*2).items():
+        ind[k][i] = v
+    row = cr.retest(ind, i, cr.read(ind, i), side, side, "TEST", "1h", stamp)
+    kwargs = dict(symbol="TEST", timeframe="1h", df=closed, htf_bias=side,
+                  btc_bias=side, precomputed=(closed, ind), apply_live_filters=True)
+    assert bot.evaluate_symbol_timeframe(**kwargs) is None
+    sig = bot.evaluate_symbol_timeframe(**kwargs, retest=row)
+    assert sig.setup_type == "Breakout Retest"
+    assert sig.entry == row["entry"]
+    assert sig.stop_loss == pytest.approx(row["sl"])
+    assert sig.tp2 == pytest.approx(row["tp2"])
+    assert "forward test" in bot.format_signal_card(sig)
+    assert bot.evaluate_symbol_timeframe(**kwargs, retest=row, min_breakout_score=101) is None
+    sig.model_version = bot.MAE_VERSION
+    sig.ml_active, sig.ml_task = True, "regression"
+    sig.expected_r = sig.ml_prob = .03
+    sig.model_preds = {"mae": .03, "xgb": .03}
+    for estimate, expected in ((None,False), (.75,False), (.74,True)):
+        sig.mae_r = estimate
+        assert bot._passes_stage2_quality_gate(sig, min_ml_prob=.01)[0] is expected
+
+
+def test_live_context_order():
+    def rank(edge, count):
+        return signal_bot._priority(SimpleNamespace(ml_prob=edge, expected_r=edge,
+                                                     confirmations=count, score=88))
+    assert rank(.041, 4) > rank(.042, 0) > rank(.039, 4)
