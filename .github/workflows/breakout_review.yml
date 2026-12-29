@@ -1,0 +1,35 @@
+name: Breakout risk replay
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'breakout_review.py'
+      - 'tests/test_breakout_review.py'
+      - '.github/workflows/breakout_review.yml'
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-ml.txt pytest
+      - run: python -m pytest -q tests/test_breakout_review.py
+      - run: python data_lake.py --market spot --years 10 --backfill --timeframes 1h 4h --concurrency 12 --no-rest-tail
+      - run: python data_lake.py --market futures --years 6 --backfill --timeframes 1h 4h --concurrency 12 --no-rest-tail
+      - run: python breakout_review.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: breakout-review
+          path: breakout_report.json
+          if-no-files-found: error
+          retention-days: 30
