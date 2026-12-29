@@ -110,3 +110,22 @@ def test_paired_models_can_decline_but_both_must_score():
     assert not match({},[paired_idea(model_fingerprints={"ensemble":"old","xgb":"x"})])
     single = paired_idea(model_preds={"ensemble":-.05,"xgb":.03})
     assert set(match({},[single])) == {paper.XGB}
+
+
+def test_matched_context_changes_rank_only_and_cannot_waive_mae():
+    cfg = PortfolioRiskConfig(max_total_open_risk_pct=.005)
+    def row(symbol, edge, count, blocked=False):
+        return dict(idea(symbol), grade="A", setup="Volume Breakout", confirmations=count,
+                    model_preds={"mae":edge,"xgb":edge}, model_gates={"mae":not blocked},
+                    model_fingerprints={"mae":"v","xgb":"x"}, mae_r=.85 if blocked else .3)
+    ideas = [row("A",.039,0),row("B",.031,4),row("C",.2,4,True),row("D",.005,4)]
+    def pair(state, ideas):
+        return paper.paired_books(state, ideas, {}, T, {"mae":"v","xgb":"x"}, "mae", .01,
+                                  cfg, 600, T, match=paper.CONTEXT_MATCH)
+    control, rival = paper.CONTEXT_MATCH
+    books = pair({}, ideas)
+    assert [r["sym"] for r in books[control]["rows"]] == ["A"]
+    assert [r["sym"] for r in books[rival]["rows"]] == ["B"]
+    assert books[rival]["rows"][0]["edge"] == .031
+    assert pair({}, [dict(ideas[0],confirmations=None)]) == {}
+    assert pair(books, ideas) == books

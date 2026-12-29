@@ -27,6 +27,8 @@ import arena
 import ridge_shadow
 import paper_review
 import chart_read
+import market_context
+from decision_review import evidence
 from collections import Counter
 from types import SimpleNamespace
 from setup_watch import notify_updates
@@ -263,6 +265,8 @@ class TradeSignal:
     _btc_bias_int: int = 0
     _merged_4h_bar_ts: str | None = None
     _context: dict | None = None
+    _valuation: dict | None = None
+    confirmations: int | None = None
     mae_r: float | None = None
     _ridge_observation: tuple[str, float, bool] | None = None
 
@@ -1083,6 +1087,10 @@ def _finalize_margin(sig: TradeSignal, cd: CoinDerivatives) -> None:
                  and finite_real(cd.spread_bps) and 0 <= cd.spread_bps <= 2
                  and context.get("fed") is False and context.get("news_seen") and not context.get("tags"))
     cap = min(sig.leverage, 10 if allow_ten else 5)
+    caution = market_context.execution_caution(sig, cd)
+    if caution:
+        cap = min(cap, 3)
+        sig.notes.insert(0, caution + " · leverage capped at 3×")
     lev = next(v for v in (10, 5, 3, 2, 1) if v <= cap and (stop + cost)*v <= MAX_MARGIN_RISK_PCT)
     sig.leverage = lev
     sig.margin_risk_pct = stop * lev
@@ -1321,6 +1329,10 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "hit_tp1": False,
         "r": 0.0,
     }
+    if getattr(sig, "confirmations", None) is not None:
+        rec["confirmations"] = sig.confirmations
+    if getattr(sig, "_valuation", None):
+        rec["valuation_v1"] = sig._valuation
     if sig.model_version == MAE_VERSION and finite_real(sig.mae_r):
         rec["mae_r"] = sig.mae_r
     if getattr(sig, "_context", None):
@@ -1376,7 +1388,7 @@ def _build_ai_thesis(sig: TradeSignal, pros: list[str], cons: list[str]) -> str:
         d = 1.0 if sig.direction == "LONG" else -1.0
         parts.append(f"{'RS' if sig.rs_btc_24 * d > 0 else 'Lag'} {sig.rs_btc_24:+.1f}% vs BTC")
     if sig.vwap_z >= 0.25:
-        parts.append(f"VWAP +{sig.vwap_z:.1f}σ")
+        parts.append(f"VWAP distance {sig.vwap_z:.1f} ATR")
     if sig.sr_room_r >= 2.2:
         parts.append(f"Room {sig.sr_room_r:.1f}R")
     for p in pros:
@@ -1449,7 +1461,8 @@ def _entry_veto(sig: TradeSignal, threshold: float) -> str:
 
 def _priority(sig):
     # Break identical model scores with structure, keeping the edge floor intact.
-    return sig.conviction_score, sig.ml_prob, getattr(sig, "_structure", 0), sig.score
+    return (sig.conviction_score, sig.ml_prob, getattr(sig, "_structure", 0),
+            getattr(sig, "confirmations", None) or 0, sig.score)
 
 
 def _resolve_cross_tf_candidates(
@@ -1820,8 +1833,10 @@ def scan_market_once(
     # Stage 2: Fetch LIVE funding_rate + funding_z ONCE per shortlisted symbol (re-scores ALL models!)
     coin_intel_map: dict[str, CoinDerivatives] = {}
     funding_map: dict[str, tuple[float | None, float | None, str]] = {}
+    snapshots = {}
     if shortlist_syms:
-        with ThreadPoolExecutor(max_workers=min(len(shortlist_syms) * 2, 16)) as pool:
+        with ThreadPoolExecutor(max_workers=min(len(shortlist_syms) * 2 + 1, 17)) as pool:
+            valuation_job = pool.submit(market_context.fetch_valuations)
             f_intel = {pool.submit(fetch_coin_derivatives, sym, macro): sym for sym in shortlist_syms}
             f_fund = {pool.submit(fetch_funding_history_and_z, sym): sym for sym in shortlist_syms}
             for fut in as_completed(f_intel):
@@ -1837,6 +1852,10 @@ def scan_market_once(
                 except Exception as exc:
                     logger.warning("Funding history fetch warning for %s: %s", sk, exc)
 
+            try:
+                snapshots = valuation_job.result()
+            except Exception:
+                logger.warning("Optional valuation snapshot unavailable")
         missing_fund = sum(1 for sym in shortlist_syms if funding_map.get(sym, (None, None, "none"))[0] is None)
         if missing_fund > len(shortlist_syms) * 0.5:
             degraded_reasons.append(f"Funding history missing for {missing_fund}/{len(shortlist_syms)} shortlisted pairs")
@@ -1908,6 +1927,7 @@ def scan_market_once(
                         sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int,
                         btc_bias_int=sig._btc_bias_int, funding_rate_8h=fr_dec, funding_z=sig.funding_z)
                 score_policy(sig, ml_model, feat)
+                sig.confirmations = evidence(feat)
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
                 if not profiles:
@@ -1946,11 +1966,14 @@ def scan_market_once(
         sig.conviction_score = round((sig.ml_prob * 100.0) if sig.ml_active else float(sig.score), 2)
         sig.notes.extend(analyze_derivative_warnings(sig.direction, cd))
         sig.notes.extend(analyze_headline_warnings(sig.direction, cd.matched_headlines))
-        sig.ai_thesis = _build_ai_thesis(sig, [], [])
+        sig.ai_thesis = market_context.thesis(sig, cd) or _build_ai_thesis(sig, [], [])
+        sig._valuation = snapshots.get(sig.symbol)
         sig.derivatives_block = format_derivatives_block(cd, macro)
         if sig.funding_rate_pct is not None:
             venue = {"okx_swap_ref": "OKX", "binance_fapi": "Binance"}.get(sig.funding_source, "Unknown")
             sig.derivatives_block += f"\n{venue} funding · settled <code>{sig.funding_rate_pct:+.4f}%</code> · z {sig.funding_z:+.2f}"
+        if sig._valuation:
+            sig.derivatives_block += "\n" + market_context.valuation_line(sig._valuation)
         sig.validation_label = proof["label"] if proof["is_proven"] else "VALIDATION PHASE"
         sig.proof_closed_n = int(proof["n"])
 
@@ -2067,6 +2090,10 @@ def scan_market_once(
     logger.info("Entry decisions | %s | shortlisted=%d retests=%d sent=%d",
                 dict(decisions), len(shortlist), len(retests), sent_count)
     if claims is not None and in_fresh_window:
+        decisions["valuation_coverage"] = len(shortlist_syms.intersection(snapshots))
+        decisions["funding_coverage"] = sum(finite_real(v[0]) and finite_real(v[1]) for v in funding_map.values())
+        decisions["oi_coverage"] = sum(finite_real(v.oi_4h_pct) for v in coin_intel_map.values())
+        decisions["spread_coverage"] = sum(finite_real(v.spread_bps) for v in coin_intel_map.values())
         key = "__entry_decisions_v1__"
         history = state.get(key, [])
         report = dict(at=wall_start, counts=dict(decisions), shortlisted=len(shortlist),
@@ -2103,6 +2130,22 @@ def scan_market_once(
                 logger.info("Paper retests | gap=%s stats=%s", book["gap"], book["stats"])
         except Exception:
             logger.warning("Retest study unavailable. Retained checkpoint.", exc_info=True)
+
+    if claims is not None and (slot == "mae" or any(k in state for k in paper_review.CONTEXT_MATCH)):
+        try:
+            comparisons = paper_review.paired_books(
+                state, paper_candidates, bars_1m, wall_start, model_fingerprints,
+                "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
+                time.time(), match=paper_review.CONTEXT_MATCH)
+            json.dumps(comparisons, allow_nan=False)
+            for key, book in comparisons.items():
+                if book != state.get(key):
+                    state[key] = book
+                    state_changed = True
+            if comparisons:
+                logger.info("Context ranking | %s", {k:v["stats"] for k,v in comparisons.items()})
+        except Exception:
+            logger.warning("Context review unavailable. Retained checkpoint.", exc_info=True)
 
     # Independent paper results never enter alert gating, live proof or promotion.
     if claims is not None:
@@ -2220,6 +2263,10 @@ def scan_market_once(
             ist_now=date_footer,
             live_record=live_record,
         )
+        if in_fresh_window:
+            msg += (f"\n🔎 {decisions['evaluated']} checks · {len(shortlist)} shortlisted"
+                    f" · {decisions['no_trigger']} without a trigger"
+                    f" · {decisions['score_or_direction']} below score or misaligned")
         _local_preview(msg, send_telegram)
         if send_telegram:
             send_telegram_alert(token, chat_id, msg)
