@@ -1,4 +1,4 @@
-"""AI/ML Confluence Signal Engine v6 — Dual-Timeframe (1H + 4H), Binance Spot Parity & 1m Tracking.
+"""VECTOR Confluence — Dual-Timeframe (1H + 4H), Binance Spot Parity & 1m Tracking.
 
 Key guarantees:
 - Live and training use the exact same Binance Spot market data (`data-api.binance.vision`
@@ -119,6 +119,7 @@ from signal_core import (
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
 STATE_FILE = BASE_DIR / "signal_state.json"
+ENGINE_NAME = "VECTOR Confluence"
 LEDGER_SCHEMA_VERSION = 2
 IST = timezone(timedelta(hours=5, minutes=30))
 __all__ = ["SIGNAL_SYMBOLS", "ACTIVE_TIMEFRAMES", "TradeSignal", "scan_market_once"]
@@ -875,7 +876,7 @@ def format_signal_card(s: TradeSignal) -> str:
               f"Est. liquidation <code>{_fmt_price(s.approx_liq_price, dec)}</code>")
     if intel_section:
         detail += "\n" + intel_section.strip()
-    footer = f"\n📅 {date_str} · {session_str}"
+    footer = f"\n<b>{ENGINE_NAME}</b>\n📅 {date_str} · {session_str}"
     # Keep markup balanced. Drop optional context as a unit on oversized inputs.
     card = head + "\n" + detail + footer
     return card if len(card.encode("utf-16-le")) <= 7800 else head + footer
@@ -2260,7 +2261,7 @@ def scan_market_once(
             scanned_pairs=len(symbols),
             elapsed_s=elapsed_ms / 1000.0,
             min_score=MIN_PULLBACK_SCORE,
-            ist_now=date_footer,
+            ist_now=f"{date_footer}\n<b>{ENGINE_NAME}</b>",
             live_record=live_record,
         )
         if in_fresh_window:
@@ -2358,7 +2359,7 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Confluence Signal Scanner v6")
+    parser = argparse.ArgumentParser(description=ENGINE_NAME)
     parser.add_argument("--symbols", nargs="+", default=SIGNAL_SYMBOLS)
     parser.add_argument("--timeframes", nargs="+", default=ACTIVE_TIMEFRAMES)
     parser.add_argument("--heartbeat", action="store_true", help="Send short status ping if 0 setups found")
