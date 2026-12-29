@@ -10,7 +10,7 @@ const sessionRequest=async(path="/api/snapshot",init={})=>{
  return req(path,{...init,headers:{Cookie:cookie,"Sec-Fetch-Site":"same-origin","Sec-Fetch-Mode":"cors","Sec-Fetch-Dest":"empty",...init.headers}});
 };
 test("anonymous cookie is signed, scoped, expires, rejects tampering, duplicates and UA mismatch",async()=>{
- const now=1798470000,cookie=await newSession(req(),secret,now);assert.match(cookie,/^__Host-vector_session=v1\./);assert.match(cookie,/Secure; HttpOnly; SameSite=Strict/);
+ const now=1798470000,cookie=await newSession(req(),secret,now);assert.match(cookie,/^__Host-vector_session=v2\./);assert.match(cookie,/Secure; HttpOnly; SameSite=Strict/);
  const value=cookie.split(";")[0],r=req("/",{headers:{Cookie:value}});assert.ok(await readSession(r,secret,now+20));
  assert.equal(await readSession(r,secret,now+SESSION_TTL+1),null);
  assert.equal(await readSession(req("/",{headers:{Cookie:value.slice(0,-1)+(value.endsWith("a")?"b":"a")}}),secret,now+20),null);
@@ -67,4 +67,12 @@ test("live policy and ensemble comparison survive the mirror without arbitrary l
  assert.deepEqual(publicArena(report),{policy:"xgb-12-v1",pairs,matured:null});
  assert.equal(publicArena({policy:"<script>",pairs}).policy,undefined);
  assert.equal(publicArena({policy:"registered",pairs}).policy,"registered");
+});
+
+
+test("MAE champion and XGB challenger remain separate from private estimates",async()=>{
+ const {publicArena}=await import("../src/security.mjs");
+ const pair={live:{fills:1,wins:1,mean:1.1},candidate:{fills:2,wins:1,mean:.04}};
+ const report={policy:"mae-12-v1",pairs:{xgb:pair},mae_r:.55};
+ assert.deepEqual(publicArena(publicArena(report)),{policy:report.policy,pairs:{xgb:pair},matured:null});
 });

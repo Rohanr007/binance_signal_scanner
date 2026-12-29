@@ -1,4 +1,3 @@
-// All visitor state is anonymous and short lived. Never log raw IPs, cookies or keys.
 export const SITE_ORIGIN="https://rohan-aditya-vector.ndtjv86c8s.workers.dev";
 export const SESSION_COOKIE="__Host-vector_session";
 export const SESSION_TTL=21600;
@@ -12,8 +11,8 @@ async function sessionKey(secret){
 }
 export async function newSession(req,secret,now=Math.floor(Date.now()/1000)){
  const id=hex(crypto.getRandomValues(new Uint8Array(18)));
- const payload=`v1.${now+SESSION_TTL}.${id}`;
- const sig=await crypto.subtle.sign("HMAC",await sessionKey(secret),encoder.encode(payload+"\n"+ua(req)));
+ const payload=`v2.${now+SESSION_TTL}.${id}`;
+ const sig=await crypto.subtle.sign("HMAC",await sessionKey(secret),encoder.encode(payload+"\n"+ua(req)+"\n"+visitorKey(req)));
  return `${SESSION_COOKIE}=${payload}.${hex(new Uint8Array(sig))}; Max-Age=${SESSION_TTL}; Path=/; Secure; HttpOnly; SameSite=Strict`;
 }
 export async function readSession(req,secret,now=Math.floor(Date.now()/1000)){
@@ -23,16 +22,16 @@ export async function readSession(req,secret,now=Math.floor(Date.now()/1000)){
  const candidates=raw.split(";").map(s=>s.trim()).filter(s=>s.startsWith(prefix));
  if(candidates.length!==1)return null;
  const value=candidates[0].slice(prefix.length);
- const m=/^(v1\.([0-9]{10})\.([0-9a-f]{36}))\.([0-9a-f]{64})$/.exec(value);
+ const m=/^(v2\.([0-9]{10})\.([0-9a-f]{36}))\.([0-9a-f]{64})$/.exec(value);
  if(!m)return null;
  const expires=Number(m[2]);
  if(expires<=now||expires>now+SESSION_TTL+30)return null;
- const valid=await crypto.subtle.verify("HMAC",await sessionKey(secret),decodeHex(m[4]),encoder.encode(m[1]+"\n"+ua(req)));
+ const valid=await crypto.subtle.verify("HMAC",await sessionKey(secret),decodeHex(m[4]),encoder.encode(m[1]+"\n"+ua(req)+"\n"+visitorKey(req)));
  return valid?m[3]:null;
 }
 export function apiContextAllowed(req){
  const site=req.headers.get("sec-fetch-site"),mode=req.headers.get("sec-fetch-mode"),dest=req.headers.get("sec-fetch-dest"),origin=req.headers.get("origin");
- return (!site||site==="same-origin"||site==="none")&&(!mode||mode==="cors"||mode==="same-origin")&&(!dest||dest==="empty")&&(!origin||origin===SITE_ORIGIN);
+ return (!site||site==="same-origin")&&(!mode||mode==="cors"||mode==="same-origin")&&(!dest||dest==="empty")&&(!origin||origin===SITE_ORIGIN);
 }
 export function obviousAutomation(req){
  const agent=ua(req);
@@ -77,6 +76,6 @@ export function publicArena(report){
  if(!Object.keys(pairs).length)return null;
  const count=report?.context?.matured??report?.matured;
  const result={pairs,matured:validCount(count)?count:null};
- if(["xgb-12-v1","registered"].includes(report?.policy))result.policy=report.policy;
+ if(["mae-12-v1","xgb-12-v1","registered"].includes(report?.policy))result.policy=report.policy;
  return result;
 }

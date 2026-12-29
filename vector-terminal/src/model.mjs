@@ -1,5 +1,4 @@
 export const ACCOUNT_START=10000;
-export const SOURCE="https://github.com/Rohanr007/binance_signal_scanner/releases/download/signal-ledger/signal_state.json";
 const STATUSES=new Set(["OPEN","WIN1","WIN2","LOSS","UNFILLED","EXPIRED","INVALIDATED"]);
 const SCOPES=new Set(["1h","4h","1h+4h"]);
 const number=v=>typeof v==="number"&&Number.isFinite(v)?v:null;
@@ -49,3 +48,4 @@ export function performance(rows,start=ACCOUNT_START){
  closed:settled.length,wins,losses:settled.filter(r=>r.netR<0).length,breakeven:settled.filter(r=>r.netR===0).length,winRate:settled.length?100*wins/settled.length:null,netR:valid?totalR:null,expectancy:valid&&settled.length?totalR/settled.length:null,pf:lossSum>0?winSum/lossSum:null,pfUnbounded:lossSum===0&&winSum>0,
  open:open.length,pending:pending.length,unfilled:rows.filter(r=>!r.filled&&r.status!=="OPEN").length,total:rows.length,reservedRisk:active.reduce((s,r)=>s+r.riskPct,0),points:valid?points:[]};
 }
+

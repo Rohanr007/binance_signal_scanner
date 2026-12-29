@@ -1,4 +1,5 @@
 "use strict";
+const MAE_VERSION="v20261229-mae12";
 const XGB_VERSION="v20261225_0929-xgb12";
 const $=id=>document.getElementById(id);
 const nf=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",minimumFractionDigits:2,maximumFractionDigits:2});
@@ -64,20 +65,20 @@ async function refresh(manual=false){
 function render(){
  if(!data)return;const a=data.account,rows=data.trades,latest=rows[0];
  put("balance",money(a.equity));put("returnPct",plus(a.returnPct,2,"%"),cls(a.returnPct));put("dollars",Number.isFinite(a.equity)?plus(a.equity-a.starting,2," USD")+" from $10,000 virtual start":"Illustrative $10,000 starting equity");put("netR",plus(a.netR,3,"R"),cls(a.netR));
- put("netRSub",a.closed+" closed filled trades");put("winRate",fmt(a.winRate,2)+(a.winRate===null?"":"%"),a.winRate===null?"neutral":"");put("winRateSub",a.wins+" wins · "+a.losses+" losses"+(a.breakeven?" · "+a.breakeven+" flat":""));
+ put("netRSub",a.closed+(a.closed===1?" closed filled trade":" closed filled trades"));put("winRate",fmt(a.winRate,2)+(a.winRate===null?"":"%"),a.winRate===null?"neutral":"");put("winRateSub",a.wins+(a.wins===1?" win":" wins")+" · "+a.losses+(a.losses===1?" loss":" losses")+(a.breakeven?" · "+a.breakeven+" flat":""));
  put("pf",a.pfUnbounded?"∞":fmt(a.pf,3)+"",a.pf===null?"neutral":a.pf>=1?"green":"red");put("expectancy",plus(a.expectancy,4,"R"),cls(a.expectancy));put("activeCount",a.open+" / "+a.pending);put("activeSub",a.open+" modeled positions · "+a.pending+" limit orders");
  put("deliveredCount",String(a.total));put("deliverySub",a.unfilled+" unfilled or cancelled");
  put("drawdown",fmt(a.dd,3)+(a.dd===null?"":"%"),Number.isFinite(a.dd)&&a.dd>12?"red":"");$("drawbar").style.width=Number.isFinite(a.dd)?Math.min(100,Math.max(0,a.dd/12*100))+"%":"0%";
  put("reservedRisk",fmt(a.reservedRisk,2)+"%");
- const policy=data.arena?.policy, xgb=policy==="xgb-12-v1", registered=policy==="registered";
- const current=xgb?rows.find(r=>r.version===XGB_VERSION):registered?rows.find(r=>r.model==="LGB+XGB"):latest;
- const model=xgb?"XGBoost":registered||current?.model==="LGB+XGB"?"LightGBM + XGBoost":current?.model||"—";
+ const policy=data.arena?.policy, mae=policy==="mae-12-v1", xgb=policy==="xgb-12-v1", registered=policy==="registered";
+ const current=mae?rows.find(r=>r.version===MAE_VERSION):xgb?rows.find(r=>r.version===XGB_VERSION):registered?rows.find(r=>r.model==="LGB+XGB"):latest;
+ const model=mae?"Adverse Movement AI":xgb?"XGBoost":registered||current?.model==="LGB+XGB"?"LightGBM + XGBoost":current?.model||"—";
  put("modelLabel",model);
  put("engineModel",xgb?"XGBoost · 1.2R":model);
- put("modelVersion",xgb?XGB_VERSION:current?.version||"No model evidence");
+ put("modelVersion",mae?MAE_VERSION:xgb?XGB_VERSION:current?.version||"No model evidence");
  put("forecast",plus(current?.expectedR,3,"R"),cls(current?.expectedR));
- put("policyNote",xgb?"B or better · 50% at 1.2R and 50% at 2.5R. The score ranks entries. Portfolio totals include earlier models.":"New signals require A+, A, B+ or B. Earlier grades remain in history.");
- put("engineMessage",a.open?"Monitoring "+a.open+" open paper position"+(a.open===1?"":"s"):a.pending?"Waiting for limit entry":"Awaiting next delivered signal");
+ put("policyNote",mae?"Breakouts require a predicted adverse move below 0.75R. Targets remain 1.2R and 2.5R. Portfolio totals include earlier models.":xgb?"B or better · 50% at 1.2R and 50% at 2.5R. The score ranks entries. Portfolio totals include earlier models.":"New signals require A+, A, B+ or B. Earlier grades remain in history.");
+ put("engineMessage",a.open?"Monitoring "+a.open+" open modeled position"+(a.open===1?"":"s"):a.pending?"Waiting for limit entry":"Awaiting next delivered signal");
  put("positionCount",String(a.open+a.pending));put("cAll",String(a.total));put("cOpen",String(a.open+a.pending));put("cClosed",String(a.closed));put("cUnfilled",String(a.unfilled));put("dataDetails","Archive: "+data.archiveTotal+" delivered setups. Current source retains "+(data.feed?.deliveredRows??"—")+" validated setups. Synchronized "+(data.feed?.lastSuccess?dtime(data.feed.lastSuccess/1000):"—")+".");
  renderChart();renderPositions();renderActivity();renderHistory();configureMarket();
  if(dialogId&&getRow(dialogId))renderDialog(getRow(dialogId));
@@ -126,7 +127,7 @@ function updateQuotes(){
  for(const r of active){
   const q=viewMark(r),e=$("mark-"+r.id),p=$("pnl-"+r.id),alert=$("alert-"+r.id),marker=$("marker-"+r.id);if(!e)continue;
   if(q){e.textContent=price(q.price);e.classList.remove("quote-stale");const pnl=gross(r,q.price);p.textContent=pnl?plus(pnl.r,3,"R")+" · "+(pnl.usd>=0?"+":"")+money(pnl.usd):"—";p.className=pnl?cls(pnl.r):"neutral";const dir=r.side==="LONG"?1:-1;const frac=(q.price-r.stop)*dir/((r.tp2-r.stop)*dir);marker.style.left=(Math.max(0,Math.min(1,frac))*100)+"%";marker.classList.remove("hidden");
-   let msg=r.filled?"Indicative mark only · awaiting scanner settlement":"Paper limit pending · scanner confirms completed minute";
+   let msg=r.filled?"Indicative mark only · awaiting scanner settlement":"Modeled limit pending · scanner confirms completed minute";
    if(r.filled&&((r.side==="LONG"&&q.price<=r.stop)||(r.side==="SHORT"&&q.price>=r.stop)))msg="Reference mark crossed original stop · awaiting scanner verification";
    else if(r.filled&&((r.side==="LONG"&&q.price>=r.tp2)||(r.side==="SHORT"&&q.price<=r.tp2)))msg="Reference mark reached TP2 · awaiting scanner verification";
    else if(!r.filled&&((r.side==="LONG"&&q.price<=r.entry)||(r.side==="SHORT"&&q.price>=r.entry)))msg="Reference mark touched limit · fill not confirmed";
@@ -172,7 +173,7 @@ function renderHistory(){
 }
 function renderDialog(r){
  const st=status(r);put("dialogTitle",r.symbol+" · "+r.side+" "+r.tf.toUpperCase());const risk=equityAt(r.sentAt)*r.riskPct/100,qty=risk/Math.abs(r.entry-r.stop),events=eventRows().filter(x=>x.r.id===r.id).reverse();
- const facts=[["Recorded status",st[0]],["Signal model",r.version===XGB_VERSION?"XGBoost · 1.2R":r.model||"—"],["Entry score",plus(r.expectedR,3,"R")],["Net modeled result",plus(r.netR,3,"R")],["Limit entry",price(r.entry)],["Original stop",price(r.stop)],["Target 1 · 50%",price(r.tp1)],["Target 2 · 50%",price(r.tp2)],["Modeled risk",fmt(r.riskPct,2)+"%"],["Illustrative risk budget",money(risk)],["Illustrative qty",fmt(qty,4)+" "+symbol(r)],["Estimated expiry",r.expiry?dtime(r.sentAt+r.expiry):"—"],["Final modeled exit price",price(r.exitPrice)]];
+ const facts=[["Recorded status",st[0]],["Signal model",r.version===MAE_VERSION?"Adverse Movement AI · 1.2R":r.version===XGB_VERSION?"XGBoost · 1.2R":r.model||"—"],["Entry score",plus(r.expectedR,3,"R")],["Net modeled result",plus(r.netR,3,"R")],["Limit entry",price(r.entry)],["Original stop",price(r.stop)],["Target 1 · 50%",price(r.tp1)],["Target 2 · 50%",price(r.tp2)],["Modeled risk",fmt(r.riskPct,2)+"%"],["Modeled risk allocation",money(risk)],["Illustrative position size",fmt(qty,4)+" "+symbol(r)],["Estimated expiry",r.expiry?dtime(r.sentAt+r.expiry):"—"],["Final modeled exit price",price(r.exitPrice)]];
  $("dialogContent").innerHTML='<div>'+tag(st[0],st[1])+' '+tag(r.side,r.side.toLowerCase())+' '+tag(r.grade||"Grade unknown")+'</div><div class="dialog-grid">'+facts.map(([l,v])=>'<div><small>'+esc(l)+'</small><b>'+esc(v)+'</b></div>').join("")+'</div><h3>Lifecycle evidence</h3><div class="life">'+events.map(e=>'<div><b>'+esc(e.title)+'</b><small>'+esc(dtime(e.time)+" · "+e.text)+'</small></div>').join("")+'</div><div class="detail-note"><b>Model:</b> '+esc(r.model+" · "+r.version)+' · '+esc(r.setup)+'</div><p class="detail-note">This is a modeled setup from the Telegram-delivery ledger. Illustrative quantity assumes the virtual equity at delivery; it is not an actual exchange order. Live reference prices cannot verify fills, slippage, or funding.</p>';
 }
 function openTrade(id){const r=getRow(id);if(!r)return;dialogId=id;renderDialog(r);$("tradeDialog").showModal()}
@@ -187,18 +188,19 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket(
 if("ResizeObserver" in window){let chartWidth=0;new ResizeObserver(()=>{const w=$("equityChart").clientWidth;if(w!==chartWidth){chartWidth=w;renderChart()}}).observe($("equityChart"))}else window.addEventListener("resize",renderChart);
 refresh();updateClock();setInterval(updateClock,1000);setInterval(()=>{if(!document.hidden)refresh()},15000);
 
-const modelNames={ensemble:"LGB + XGB",lgbm:"LightGBM",xgb:"XGBoost",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
+const modelNames={xgb:"XGBoost",ensemble:"LGB + XGB",lgbm:"LightGBM",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
 function renderArena(){
  const a=data?.arena, pick=$("opponent"), keys=Object.keys(modelNames).filter(k=>a?.pairs?.[k]);
- const active=a?.policy==="xgb-12-v1";
+ const mae=a?.policy==="mae-12-v1", active=mae||a?.policy==="xgb-12-v1";
  $("policyStats").classList.toggle("hidden",!active);
  if(active){
-  const closed=data.trades.filter(r=>r.version===XGB_VERSION&&r.filled&&r.status!=="OPEN"&&Number.isFinite(r.netR));
+  const closed=data.trades.filter(r=>r.version===(mae?MAE_VERSION:XGB_VERSION)&&r.filled&&r.status!=="OPEN"&&Number.isFinite(r.netR));
   const n=closed.length, wins=closed.filter(r=>r.netR>0).length;
   const summary=n?n+" closed fills · "+fmt(wins*100/n,1)+"% wins · "+plus(closed.reduce((sum,r)=>sum+r.netR,0),3,"R")+" net":"Awaiting the first closed fill";
-  put("policyStats","XGBoost was selected manually for forward validation. Delivered XGBoost signals only · "+summary+(data.archiveTotal>data.trades.length?" (latest 1,000 setups)":""));
+  put("policyStats",(mae?"Adverse Movement AI · Delivered signals · ":"XGBoost · Delivered signals · ")+summary+(data.archiveTotal>data.trades.length?" (latest 1,000 setups)":""));
  }
- const previous=pick.value;
+ const previous=pick.dataset.policy===a?.policy?pick.value:"";
+ pick.dataset.policy=a?.policy||"";
  if(pick.dataset.keys!==keys.join()){
   pick.dataset.keys=keys.join();
   pick.replaceChildren(...keys.map(k=>new Option(modelNames[k],k)));
@@ -211,7 +213,7 @@ function renderArena(){
  if(!keys.length)return;
  const pair=a.pairs[pick.value];
  const xgb=a.policy==="xgb-12-v1";
- put("incumbent",xgb?"XGBoost · 1.2R":"Active model");
+ put("incumbent",mae?"Adverse Movement AI":xgb?"XGBoost · 1.2R":"Active model");
  put("contender",modelNames[pick.value]);
  function stats(id,s){
   const items=[["Fills",fmt(s.fills,0)],["Win rate",s.fills?fmt(100*s.wins/s.fills,1)+"%":"—"],["Mean net R",plus(s.mean,3,"R")]];
