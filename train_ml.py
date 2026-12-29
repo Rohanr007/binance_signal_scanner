@@ -388,6 +388,7 @@ def build_dataset_for_pair(
     stop_atr_mult: float = DEFAULT_STOP_ATR_MULT,
     tp1_r: float = DEFAULT_TP1_R,
     research_targets: tuple[float, ...] = (),
+    research_levels: bool = False,
     research_score_floor: int = MIN_PULLBACK_SCORE,
     tp2_r: float = DEFAULT_TP2_R,
     tp3_r: float = DEFAULT_TP3_R,
@@ -582,6 +583,10 @@ def build_dataset_for_pair(
                 "month": str(df["timestamp"].iloc[i + 1])[:7],
             }
         )
+        if research_levels:
+            channel = ind["dc_u" if d == 1 else "dc_l"][i]
+            records[-1].update(limit=float(entry_px), distance=float(raw_ev["stop_dist"]),
+                               channel=float(channel))
         # Optional exit-only sensitivity study. No re-fit, label or feature changes.
         if research_targets:
             variants = {}
