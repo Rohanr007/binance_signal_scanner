@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import chart_read
 import numpy as np
 from entry_policy import MIN_ENTRY_R, finite_real
 import pandas as pd
@@ -388,6 +389,7 @@ def build_dataset_for_pair(
     stop_atr_mult: float = DEFAULT_STOP_ATR_MULT,
     tp1_r: float = DEFAULT_TP1_R,
     research_targets: tuple[float, ...] = (),
+    include_retests: bool = False,
     research_levels: bool = False,
     research_score_floor: int = MIN_PULLBACK_SCORE,
     tp2_r: float = DEFAULT_TP2_R,
@@ -442,6 +444,12 @@ def build_dataset_for_pair(
         funding_hours = ordered.funding_interval_hours.to_numpy(float)
     coverage = _outcome_coverage(ts_ns, tf_ns, max_hold, fund_ts if include_funding_features else None,
                                  funding_hours)
+    # Training opts in. Keep historical comparison universes reproducible.
+    if include_retests and limit_entry:
+        gaps = np.r_[0, np.cumsum(np.diff(ts_ns) != tf_ns)]
+        breaks = ((ind["close"] > ind["dc_u"]) | (ind["close"] < ind["dc_l"])) & (
+            ind["volume"] >= 1.25 * ind["vol_avg"])
+        prior = np.r_[0, np.cumsum(breaks)]
     while i + max_hold < n:
         if not coverage[i]:
             i += 1
@@ -455,7 +463,13 @@ def build_dataset_for_pair(
         if raw_open_next <= 0 or not np.isfinite(anchor) or anchor <= 0:
             i += 1
             continue
+        retest = None
+        if (include_retests and limit_entry and htf_bias[i] and gaps[i] == gaps[i-60]
+                and prior[i] > prior[i-5] and ind["volume"][i] >= ind["vol_avg"][i]):
+            retest = chart_read.retest(ind, i, chart_read.read(ind, i), int(htf_bias[i]),
+                                       int(btc_bias[i]), symbol, timeframe, df["timestamp"].iloc[i])
         raw_ev = evaluate_bar_signal(
+            retest=retest,
             ind=ind,
             i=i,
             symbol=symbol,
@@ -481,6 +495,8 @@ def build_dataset_for_pair(
 
         d = int(raw_ev["d_sign"])
         entry_px = anchor - d * limit_offset_atr * raw_ev["atr"] if limit_entry else raw_open_next
+        if raw_ev["setup_type"] == "Breakout Retest":
+            entry_px = raw_ev["entry"]
         if entry_px <= 0:
             i += 1
             continue
@@ -1405,6 +1421,7 @@ def train_and_validate(
         sync_lake=sync_lake,
         use_rest_tail=use_rest_tail,
         apply_live_filters=True,
+        include_retests=True,
     )
     if len(all_records) < 120:
         raise RuntimeError(f"Insufficient training samples ({len(all_records)}) from Spot lake.")

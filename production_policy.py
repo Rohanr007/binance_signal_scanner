@@ -12,6 +12,9 @@ from entry_policy import MIN_ENTRY_R, finite_real
 from signal_core import DEFAULT_TP1_R
 
 # Rollback is one reviewed change to "xgb-12-v1". Never rewrite open rows.
+ENGINE_RELEASE = "VECTOR Confluence 1.1"
+MAE_NAME = "VECTOR Guard"
+XGB_NAME = "VECTOR Edge"
 MAE_POLICY = "mae-12-v1"
 MAE_VERSION = "v20261229-mae12"
 MAE_SHA = "68368450a2d048a54c1ed7edb20a545a8c1ec0ea89ea74a8727b0795145c1914"
@@ -78,7 +81,7 @@ def score_policy(sig, model, features):
     """Retain the unmodified XGB score for the challenger and drift reference."""
     if sig.model_version != MAE_VERSION:
         return
-    sig.model_label = "Adverse Movement AI"
+    sig.model_label = MAE_NAME
     sig.mae_r = None
     if sig.setup_type in ("Volume Breakout", "Breakout Retest"):
         try:

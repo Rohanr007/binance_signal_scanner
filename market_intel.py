@@ -1470,7 +1470,7 @@ def format_macro_heartbeat(
     fr_str = f"<code>{macro.btc_funding_pct:+.3f}%</code>" if macro.btc_funding_pct is not None else "N/A"
 
     lines = [
-        "🧭 <b>MARKET PULSE</b> · No Setup Right Now",
+        "🧭 <b>VECTOR Pulse</b> · No Setup Right Now",
         "━━━━━━━━━━━━━━━━━━━━",
         f"₿ <b>BTC</b> {btc_px_str}{btc_chg_str}",
         f"📊 4H <b>{btc_4h_bias}</b> · 1H <b>{btc_1h_bias}</b>"

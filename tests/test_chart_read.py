@@ -158,3 +158,37 @@ def test_live_context_order():
         return signal_bot._priority(SimpleNamespace(ml_prob=edge, expected_r=edge,
                                                      confirmations=count, score=88))
     assert rank(.041, 4) > rank(.042, 0) > rank(.039, 4)
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_training_replays_defended_price(monkeypatch, side):
+    import train_ml as trainer
+    base = candles(side)
+    df = pd.DataFrame({k: np.r_[np.full(200, v[0]), v, np.full(12, v[-1])]
+                       for k,v in base.items()})
+    df["timestamp"] = pd.date_range(start=stamp, periods=len(df), freq="1h")
+    ind = trainer.compute_indicator_frame(df)
+    ind.update({k: df[k].to_numpy() for k in base})
+    i = 260
+    for k, v in dict(adx=33, pdi=25+side*10, mdi=25-side*10, rsi=50+side*5,
+                     e200=100-side*5, td1=side*.2, vwap=100, mh=side*2).items():
+        ind[k][i] = v
+    monkeypatch.setattr(trainer, "compute_indicator_frame", lambda _: ind)
+    monkeypatch.setattr(trainer, "_align_bias", lambda *a, **kw: np.full(len(df), side))
+    prices = []
+    replay = trainer.simulate_trade_path
+    def capture(*args, **kw):
+        if kw["start_idx"] == i+1:
+            prices.append(kw["entry"])
+        return replay(*args, **kw)
+    monkeypatch.setattr(trainer, "simulate_trade_path", capture)
+    def dataset():
+        return trainer.build_dataset_for_pair("BTCUSDT", "1h", df, None, None, None, None,
+                                              include_retests=True, include_funding_features=False,
+                                              max_hold=8)
+    assert any(r["setup"] == "Breakout Retest" for r in dataset())
+    assert prices == pytest.approx([idea(base, side)["entry"]])
+    df.loc[:230, "timestamp"] -= pd.Timedelta(hours=1)
+    prices.clear()
+    dataset()
+    assert not prices
