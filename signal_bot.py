@@ -82,6 +82,7 @@ from ml_ranker import (
 from drift_monitor import observe_candidate, frozen_reference
 from model_registry import check_live_drawdown_rollback, target_cohort
 from production_policy import MAE_FP, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
+from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -119,7 +120,7 @@ from signal_core import (
 logger = logging.getLogger("binance_futures_bot.signal_bot")
 
 STATE_FILE = BASE_DIR / "signal_state.json"
-ENGINE_NAME = "VECTOR Confluence"
+ENGINE_NAME = ENGINE_RELEASE
 LEDGER_SCHEMA_VERSION = 2
 IST = timezone(timedelta(hours=5, minutes=30))
 __all__ = ["SIGNAL_SYMBOLS", "ACTIVE_TIMEFRAMES", "TradeSignal", "scan_market_once"]
@@ -438,7 +439,7 @@ def _score_all_ml_models(
     preds = ml_model.predict_all_models(feat_vec, seq=seq_feats)
     meta = ml_model.metadata or {}
     ver = str(meta.get("model_version") or "untrained")
-    label = ml_model.active_components_label()
+    label = {MAE_VERSION: MAE_NAME, XGB_VERSION: XGB_NAME}.get(ver) or ml_model.active_components_label()
     raw_gate = meta.get("eval_threshold", 0.0 if ml_model.is_regression else DEFAULT_MIN_ML_PROB)
     default_th = float(raw_gate) if finite_real(raw_gate) else math.nan
     gates: dict[str, bool] = {}
@@ -767,9 +768,9 @@ def _ml_status_badge(s: TradeSignal) -> str:
     if s.model_version == MAE_VERSION:
         risk = getattr(s, "mae_r", None)
         detail = f" · Est. adverse move {risk:.3f}R" if finite_real(risk) else ""
-        return f"Adverse Movement AI · entry score <code>{_html_escape(edge_display)}</code>{detail} · TP1 {s.tp1_r:g}R"
+        return f"{MAE_NAME} · entry score <code>{_html_escape(edge_display)}</code>{detail} · TP1 {s.tp1_r:g}R"
     if s.model_version == XGB_VERSION:
-        return f"XGBoost · entry score <code>{_html_escape(edge_display)}</code> · TP1 {s.tp1_r:g}R"
+        return f"{XGB_NAME} · entry score <code>{_html_escape(edge_display)}</code> · TP1 {s.tp1_r:g}R"
     conv = _ml_conviction_label(s)
     ver_part = f"<code>{_html_escape(s.model_version)}</code> · " if s.model_version else ""
     lbl = _html_escape(s.model_label) if s.model_label else "LGB+XGB"
@@ -1308,6 +1309,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "ml_prob": float(sig.ml_prob) if math.isfinite(sig.ml_prob) else None,
         "expected_r": float(sig.expected_r) if sig.ml_active and math.isfinite(sig.expected_r) else None,
         "ml_active": sig.ml_active,
+        "engine_release": ENGINE_RELEASE,
         "model_version": sig.model_version,
         "model_fingerprints": dict(sig.model_fingerprints or {}),
         "active_model": sig.model_label,
@@ -1659,8 +1661,9 @@ def scan_market_once(
         model_fingerprints = ml_model.model_fingerprints()
         if LIVE_POLICY == MAE_POLICY and (ml_model.metadata or {}).get("ml_enabled") is True:
             model_fingerprints["mae"] = MAE_FP
-            logger.info("Champion Adverse Movement AI %s | Challenger XGBoost %s | policy %s",
-                        MAE_FP[:12], model_fingerprints["xgb"][:12], LIVE_POLICY)
+            logger.info("%s | Champion %s %s | Challenger %s %s | policy %s",
+                        ENGINE_RELEASE, MAE_NAME, MAE_FP[:12], XGB_NAME,
+                        model_fingerprints["xgb"][:12], LIVE_POLICY)
         ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         raw_gate = (ml_model.metadata or {}).get(
@@ -2293,7 +2296,7 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
     ml_is_reg = ml_enabled and ml_model.is_regression
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
-    lbl = "Adverse Movement AI" if ver == MAE_VERSION else ml_model.active_components_label() if ml_enabled else "OFF"
+    lbl = MAE_NAME if ver == MAE_VERSION else ml_model.active_components_label() if ml_enabled else "OFF"
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
     if ml_is_reg:
         eval_th = max(MIN_ENTRY_R, eval_th)

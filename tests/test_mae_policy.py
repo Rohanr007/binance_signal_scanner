@@ -30,7 +30,8 @@ def test_snapshot_and_original_entry_scorer():
     prod.score_policy(sig, model, x)
     assert np.isfinite(sig.mae_r)
     assert sig.model_gates["mae"] == (sig.mae_r < .75)
-    assert "Adverse Movement AI" in bot._ml_status_badge(sig)
+    assert sig.model_label == "VECTOR Guard"
+    assert "VECTOR Guard" in bot._ml_status_badge(sig)
     assert "Est. adverse move" in bot._ml_status_badge(sig)
     assert prod.MAE_FP != prod.XGB_FP
 

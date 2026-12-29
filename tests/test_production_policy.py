@@ -57,7 +57,7 @@ def test_only_xgb_can_clear_the_entry_floor(monkeypatch, xgb, blend, accept):
     assert (not bot._entry_veto(sig, .01)) == accept
     if accept:
         assert sig.ml_prob == sig.expected_r == .01
-        assert "XGBoost · entry score" in bot._ml_status_badge(sig)
+        assert "VECTOR Edge · entry score" in bot._ml_status_badge(sig)
 
 
 @pytest.mark.parametrize("direction,sign", [("LONG", 1), ("SHORT", -1)])
