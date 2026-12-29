@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 
+import chart_read
 from entry_policy import MIN_ENTRY_R, allowed_entry, finite_real
 from live_safety import close_time, completed_minutes
 from signal_core import MAX_ALERTS_PER_SCAN, check_portfolio_risk_gate, replay_open_signal_bars
@@ -14,7 +15,7 @@ CONTROL = "__paper_champion_15_v1__"
 XGB = "__paper_xgb_12_v1__"
 MATCH = (CONTROL, XGB)
 MAE_MATCH = ("__paper_mae_12_v1__", "__paper_xgb_vs_mae_12_v1__")
-BOOKS = (KEY, LIQUID_KEY, *MATCH, *MAE_MATCH)
+BOOKS = (KEY, LIQUID_KEY, *MATCH, *MAE_MATCH, chart_read.BOOK)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
 
@@ -72,12 +73,18 @@ def summary(rows, now):
 def _eligible(candidates, now, delay, first=FIRST, slot=None):
     by_symbol = {}
     for r in candidates:
-        light, ridge = r["model_preds"].get("lgbm"), r["model_preds"].get("ridge_refit")
-        if slot:
-            edge = r["model_preds"].get(slot)
+        preds = r.get("model_preds", {})
+        light, ridge = preds.get("lgbm"), preds.get("ridge_refit")
+        if slot == chart_read.BOOK:
+            # Rank this isolated rule study by relative volume, never predicted R.
+            edge = None
+            if not finite_real(r.get("strength")) or r["strength"] < 1:
+                continue
+        elif slot:
+            edge = preds.get(slot)
         else:
             edge = min(light, ridge) if allowed_entry(light) and allowed_entry(ridge) else None
-        if not allowed_entry(edge):
+        if slot != chart_read.BOOK and not allowed_entry(edge):
             continue
         close = close_time(r["bar_ts"], r["tf"])
         if not 0 <= now - close <= delay:
@@ -92,6 +99,8 @@ def _eligible(candidates, now, delay, first=FIRST, slot=None):
         keep = ("sym", "tf", "dir", "entry", "sl", "tp2", "expiry_s", "fill_window_s",
                 "funding_rate_8h", "score")
         row = {k:r[k] for k in keep}
+        if slot == chart_read.BOOK:
+            row.update(strength=r["strength"], level=r["level"])
         if "liquidity_rank" in r:
             row.update(liquidity_rank=r["liquidity_rank"], liquidity_week=r["liquidity_week"])
         row.update(status="OPEN", limit_entry=True, filled=False, sent_at=math.ceil(now / 60) * 60,
@@ -102,15 +111,16 @@ def _eligible(candidates, now, delay, first=FIRST, slot=None):
         else:
             row.update(light=light, ridge=ridge)
         by_symbol.setdefault(row["sym"], []).append(row)
+    rank = "strength" if slot == chart_read.BOOK else "edge"
     choices = []
     for group in by_symbol.values():
         if len(group) > 1 and len({r["dir"] for r in group}) == 1:
             winner = next(r for r in group if r["tf"] == "1h")
             winner["tf"] = "1h+4h"
         else:
-            winner = max(group, key=lambda r: (r["edge"], r["score"]))
+            winner = max(group, key=lambda r: (r[rank], r["score"]))
         choices.append(winner)
-    return sorted(choices, key=lambda r: (-r["edge"], -r["score"], r["sym"]))
+    return sorted(choices, key=lambda r: (-r[rank], -r["score"], r["sym"]))
 
 
 def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=None, first=FIRST, slot=None):

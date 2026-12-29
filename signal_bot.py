@@ -26,6 +26,9 @@ import math
 import arena
 import ridge_shadow
 import paper_review
+import chart_read
+from collections import Counter
+from types import SimpleNamespace
 from setup_watch import notify_updates
 from live_safety import completed_minutes, delivery_store, send_once, setup_key, timely
 from entry_policy import MIN_ENTRY_R, entry_veto, finite_real
@@ -489,6 +492,7 @@ def evaluate_symbol_timeframe(
     max_entry_delay_s: int | None = None,
     now_ts: float | None = None,
     apply_live_filters: bool = False,
+    decisions=None,
     precomputed: tuple[pd.DataFrame, dict[str, Any]] | None = None,
 ) -> TradeSignal | None:
     """Score the latest CLOSED candle using canonical `signal_core.evaluate_bar_signal`."""
@@ -538,6 +542,7 @@ def evaluate_symbol_timeframe(
         tp3_r=DEFAULT_TP3_R,
         use_structural_stop=True,
         apply_live_filters=apply_live_filters,
+        decisions=decisions,
     )
     if raw is None:
         return None
@@ -547,6 +552,8 @@ def evaluate_symbol_timeframe(
     chase_pct = abs(live_price - c) / c * 100.0
     max_chase_pct = max(0.4, min(1.5, raw["atr_pct"] * 0.75))
     if not math.isfinite(live_price) or live_price <= 0 or chase_pct > max_chase_pct:
+        if decisions is not None:
+            decisions["chase"] += 1
         logger.debug("Candidate exceeded the chase cap")
         return None
 
@@ -570,6 +577,8 @@ def evaluate_symbol_timeframe(
             leverage = lower_lev
             margin_risk_pct = stop_pct * leverage
     if margin_risk_pct > MAX_MARGIN_RISK_PCT:
+        if decisions is not None:
+            decisions["margin"] += 1
         logger.debug("Candidate exceeded the margin cap")
         return None
 
@@ -810,6 +819,8 @@ def format_signal_card(s: TradeSignal) -> str:
     session_str = _active_session_label()
     def _fmt_note(n: str) -> str:
         low = n.lower()
+        if low.startswith("chart ·"):
+            return f"📐 {_html_escape(n)}"
         if low.startswith("4h confluence"):
             return f"🔗 {_html_escape(n)}"
         return f"⚠️ {_html_escape(n)}"
@@ -1436,6 +1447,11 @@ def _entry_veto(sig: TradeSignal, threshold: float) -> str:
     return entry_veto(sig.ml_prob, sig.expected_r, threshold)
 
 
+def _priority(sig):
+    # Break identical model scores with structure, keeping the edge floor intact.
+    return sig.conviction_score, sig.ml_prob, getattr(sig, "_structure", 0), sig.score
+
+
 def _resolve_cross_tf_candidates(
     passed_stage2: list[TradeSignal],
 ) -> tuple[list[TradeSignal], list[tuple[TradeSignal, str]]]:
@@ -1450,7 +1466,7 @@ def _resolve_cross_tf_candidates(
             resolved.append(sigs[0])
             continue
         dirs = {s.direction for s in sigs}
-        sigs_sorted = sorted(sigs, key=lambda s: (s.conviction_score, s.ml_prob, s.score), reverse=True)
+        sigs_sorted = sorted(sigs, key=_priority, reverse=True)
         if len(dirs) == 1:
             s1 = next((s for s in sigs if s.timeframe.lower() == "1h"), sigs_sorted[0])
             s4 = next((s for s in sigs if s.timeframe.lower() == "4h"), None)
@@ -1542,6 +1558,8 @@ def scan_market_once(
         # Outside the entry window only monitoring, replay and BTC health need candles.
         needed_pairs = _monitor_pairs(monitor_symbols)
     paper_candidates = []
+    retests = []
+    decisions = Counter()
     for book_key in (paper_review.BOOKS if claims is not None else ()):
         try:
             for sym, since in paper_review.pending(state.get(book_key, {})).items():
@@ -1691,6 +1709,7 @@ def scan_market_once(
                             continue
                     else:
                         continue
+                decisions["evaluated"] += 1
                 pre = (closed, compute_indicator_frame(closed))
                 htf_name = HTF_MAP.get(tf)
                 if tf == "4h":
@@ -1704,7 +1723,24 @@ def scan_market_once(
                         htf_bias_map[(sym, htf_name)] = htf_bias
                     btc_bias_tf = btc_4h_bias
                 br6, br24 = btc_ret_map.get(tf, (0.0, 0.0))
+                chart = None
+                try:
+                    i = len(closed)-1
+                    step = pd.Timedelta(tf)
+                    stamps = pd.DatetimeIndex(closed["timestamp"].tail(61))
+                    if stamps.equals(pd.date_range(end=stamps[-1], periods=61, freq=step)):
+                        chart = chart_read.read(pre[1], i)
+                        if claims is not None and chart:
+                            idea = chart_read.retest(pre[1], i, chart, htf_bias, btc_bias_tf,
+                                                     sym, tf, stamps[-1])
+                            if idea and _untouched_limit(SimpleNamespace(
+                                    entry=idea["entry"], direction=idea["dir"],
+                                    timeframe=tf, bar_ts=idea["bar_ts"]), df, wall_start):
+                                retests.append(idea)
+                except Exception:
+                    logger.warning("Chart review unavailable", exc_info=True)
                 sig = evaluate_symbol_timeframe(
+                    decisions=decisions,
                     symbol=sym,
                     timeframe=tf,
                     df=df,
@@ -1740,11 +1776,16 @@ def scan_market_once(
                             sh_sig.rule_vetoed = True
                             rule_vetoed_shadow.append(sh_sig)
                     continue
+                if chart:
+                    side = 1 if sig.direction == "LONG" else -1
+                    sig._structure = side * chart.trend
+                    sig.notes.insert(0, "Chart · " + chart.note(side, sig.entry, sig.stop_loss))
                 if not prev_open:
                     tf_cd_key = f"{sym}:{tf}"
                     if _is_on_cooldown(state, tf_cd_key, sig.bar_ts, sig.direction, tf, wall_start) or (
                         tf == "1h" and _is_on_cooldown(state, sym, sig.bar_ts, sig.direction, tf, wall_start)
                     ):
+                        decisions["cooldown"] += 1
                         continue
                 sig.btc_1h_bias = _bias_label(btc_4h_bias if tf == "4h" else btc_1h_bias)
                 stage1_candidates.append(sig)
@@ -1822,6 +1863,7 @@ def scan_market_once(
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
         fr_dec, fz_val, f_src = funding_map.get(sig.symbol, (None, None, "none"))
         if not all(finite_real(v) for v in (fr_dec, fz_val)) or sig._raw_eval is None or not ml_enabled:
+            decisions["missing_funding_or_model"] += 1
             sig.ml_active = False
             sig.ml_prob = float("nan")
             sig.expected_r = float("nan")
@@ -1914,14 +1956,16 @@ def scan_market_once(
 
         passed, veto_reason = _passes_stage2_quality_gate(sig, min_ml_prob=champ_eval_th)
         if not passed:
-            logger.info("Candidate filtered by the entry gate")
+            decisions[veto_reason.split(":")[0]] += 1
             if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
                 state_changed = True
             continue
         if send_telegram and not _untouched_limit(sig, data_cache.get((sig.symbol, sig.timeframe)), wall_start):
+            decisions["missed_limit_or_price"] += 1
             logger.info("Entry skipped: missing fresh price or limit already touched")
             continue
         if sig.symbol.upper() in locked_symbols:
+            decisions["active_position"] += 1
             if _record_shadow_entry(state, sig, wall_start, "active_position"):
                 state_changed = True
             continue
@@ -1932,7 +1976,7 @@ def scan_market_once(
     for conf_sig, conf_reason in suppressed_conflicts:
         if _record_shadow_entry(state, conf_sig, wall_start, conf_reason):
             state_changed = True
-    ranked_stage2.sort(key=lambda s: (s.conviction_score, s.ml_prob, s.score), reverse=True)
+    ranked_stage2.sort(key=_priority, reverse=True)
 
     # Apply portfolio risk controls (0.50% 1H/1H+4H, 0.25% 4H SWING, open/correlated caps, -3R daily stop, DD throttle)
     selected: list[TradeSignal] = []
@@ -1951,6 +1995,7 @@ def scan_market_once(
             open_pre_tp1_risks=reserved_risks,
         )
         if not ok_risk:
+            decisions["portfolio_risk"] += 1
             logger.info("Candidate filtered by risk controls: %s", risk_reason)
             if _record_shadow_entry(state, sig, wall_start, f"risk_gate:{risk_reason}"):
                 state_changed = True
@@ -2018,6 +2063,46 @@ def scan_market_once(
             lambda message: send_telegram_alert(token, chat_id, message), claims=claims,
         )
         state_changed |= updates_sent
+
+    logger.info("Entry decisions | %s | shortlisted=%d retests=%d sent=%d",
+                dict(decisions), len(shortlist), len(retests), sent_count)
+    if claims is not None and in_fresh_window:
+        key = "__entry_decisions_v1__"
+        history = state.get(key, [])
+        report = dict(at=wall_start, counts=dict(decisions), shortlisted=len(shortlist),
+                      retests=len(retests), sent=sent_count, degraded=bool(degraded_reasons))
+        state[key] = (history[-47:] if isinstance(history, list) else []) + [report]
+        state_changed = True
+    if claims is not None and (retests or chart_read.BOOK in state):
+        try:
+            study = []
+            # Fetch any additional funding only after delivery. Never feed ideas to live ML.
+            missing = sorted({idea["sym"] for idea in retests} - funding_map.keys())
+            if missing:
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    jobs = {pool.submit(fetch_funding_history_and_z, sym, timeout=3): sym
+                            for sym in missing}
+                    for job in as_completed(jobs):
+                        try:
+                            funding_map[jobs[job]] = job.result()
+                        except Exception:
+                            logger.warning("Retest funding unavailable")
+            for idea in retests:
+                rate, z, _ = funding_map.get(idea["sym"], (None, None, None))
+                if finite_real(rate) and finite_real(z):
+                    study.append(dict(idea, funding_rate_8h=rate, funding_z=z, score=0))
+            prior = state.get(chart_read.BOOK, {})
+            book = paper_review.advance(prior, study, bars_1m, wall_start, "retest-v1",
+                                        PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
+                                        observed_at=time.time(), first=1.2, slot=chart_read.BOOK)
+            if book and book != prior:
+                json.dumps(book, allow_nan=False)
+                state[chart_read.BOOK] = book
+                state_changed = True
+            if book:
+                logger.info("Paper retests | gap=%s stats=%s", book["gap"], book["stats"])
+        except Exception:
+            logger.warning("Retest study unavailable. Retained checkpoint.", exc_info=True)
 
     # Independent paper results never enter alert gating, live proof or promotion.
     if claims is not None:

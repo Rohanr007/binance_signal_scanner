@@ -220,3 +220,11 @@ Coverage varies with listing dates. Check dates, funding source, costs, fill cou
 - Preserve the private durable ledger and `signal-delivery-claims` branch in the public scanner. The scanner restores and writes raw state through an identity-restricted storage service; the public terminal serves only a minimized, modeled view. Missing state requires investigation; never initialize an empty live ledger.
 - Keep the active `ml_weights.json`, the [registry](models/registry.json) and versioned evaluation snapshots together. Verify active model predictions after a rollback.
 - Keep credentials in the deployment secret store. Local ledgers, caches and generated research outputs stay out of commits.
+
+### Reading the chart
+
+On contiguous closed candles the scanner marks swing highs and lows after two bars of confirmation on each side. It projects unbroken rising support and falling resistance through the two most recent pivots. Alert cards show the swing direction and, when available, the trendline and nearest opposing pivot in units of initial risk. When model scores tie, aligned structure ranks ahead of mixed or opposing structure. Grade, expected return, breakout risk, freshness and portfolio limits still apply.
+
+The **paper retest study** checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. It simulates a resting limit near the level with a stop beyond the retest, then tracks fills and outcomes on completed minutes. This study has its own risk budget and no alert or promotion path. Its ranking uses relative volume. It has no validated return estimate.
+
+Look for `Entry decisions` in each scan log. The private ledger retains 48 recent entry-window summaries. A half-hour monitoring run is generally outside the ten-minute entry window. Early rule rejections, missing inputs, model vetoes, missed limits and portfolio restrictions have separate counters. A retest count records patterns before funding and simulated admission checks.

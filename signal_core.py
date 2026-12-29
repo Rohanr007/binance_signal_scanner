@@ -760,14 +760,20 @@ def evaluate_bar_signal(
     tp3_r: float = DEFAULT_TP3_R,
     use_structural_stop: bool = True,
     apply_live_filters: bool = True,
+    decisions=None,
 ) -> dict[str, Any] | None:
     """Single canonical entry/confluence/filter/stop/target evaluation for bar `i`.
 
     Used identically by `train_ml.py`, `profit_experiments.py`, and `signal_bot.py`
     so live and training share exact decision boundaries with zero drift.
     """
-    if i < 200 or i >= len(ind["close"]):
+    def declined(reason):
+        if decisions is not None:
+            decisions[reason] += 1
         return None
+
+    if i < 200 or i >= len(ind["close"]):
+        return declined("history")
     c = float(ind["close"][i])
     o = float(ind["open"][i])
     h = float(ind["high"][i])
@@ -786,7 +792,7 @@ def evaluate_bar_signal(
     mh_v = float(ind["mh"][i])
     mh_prev = float(ind["mh"][i - 1])
     if any(not np.isfinite(x) for x in (c, o, h, lo, e20_v, e50_v, e200_v, adx_v, pdi_v, mdi_v, atr_v, rsi_v, mh_v, mh_prev)) or atr_v <= 0 or c <= 0:
-        return None
+        return declined("indicators")
 
     v_avg = float(ind["vol_avg"][i]) if np.isfinite(ind["vol_avg"][i]) else 0.0
     vol_ratio = (v / v_avg) if v_avg > 0 else 1.0
@@ -809,7 +815,7 @@ def evaluate_bar_signal(
 
     triggers = detect_raw_triggers(ind, i)
     if not any(triggers[k] for k in ("pb_long", "pb_short", "bo_long", "bo_short", "sw_long", "sw_short")):
-        return None
+        return declined("no_trigger")
 
     # Symmetric confluence score LONG
     l_score = 0
@@ -911,7 +917,7 @@ def evaluate_bar_signal(
     elif triggers["sw_short"] and s_score >= min_pullback_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Liquidity Sweep", s_score
     else:
-        return None
+        return declined("score_or_direction")
 
     entry = float(entry_price if (entry_price is not None and entry_price > 0) else c)
     swing_low = float(np.min(ind["low"][max(0, i - 10):i]))
@@ -939,20 +945,20 @@ def evaluate_bar_signal(
         notes.append(f"Tight S/R room ({sr_room_r:.1f}R to 60-bar level)")
     score = int(min(100, max(0, score)))
     if score < min_pullback_score:
-        return None
+        return declined("tight_room_score")
 
     atr_pct = (atr_v / entry) * 100.0
     if apply_live_filters:
         if direction == "LONG" and htf_bias < 0 and btc_bias < 0:
-            return None
+            return declined("against_bias")
         if direction == "SHORT" and htf_bias > 0 and btc_bias > 0:
-            return None
+            return declined("against_bias")
         if setup_type != "Volume Breakout" and sr_room_r < min_sr_room_r:
-            return None
+            return declined("room")
         if vol_ratio < min_volume_ratio:
-            return None
+            return declined("volume")
         if atr_pct > max_atr_pct:
-            return None
+            return declined("volatility")
 
     d_sign = 1 if direction == "LONG" else -1
     sweep_detected = bool(triggers["long_sweep"] if d_sign == 1 else triggers["short_sweep"])
