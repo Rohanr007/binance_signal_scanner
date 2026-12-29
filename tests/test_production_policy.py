@@ -26,7 +26,7 @@ def test_frozen_component_and_rollback():
     x = np.zeros(len(FEATURE_NAMES))
     assert live.predict_expected_r(x) == base.predict_all_models(x)["xgb"]
     assert (select_model(base).active_model_name, LIVE_TP1_R) == {
-        "xgb-12-v1": ("xgb", 1.2), "registered": ("ensemble", 1.5)}[LIVE_POLICY]
+        "mae-12-v1": ("xgb", 1.2), "xgb-12-v1": ("xgb", 1.2), "registered": ("ensemble", 1.5)}[LIVE_POLICY]
 
 
 @pytest.mark.parametrize("damage", ["version", "weights", "absent", "disabled"])
@@ -83,3 +83,4 @@ def test_open_rows_settle_on_original_terms(direction, sign):
     replay(120, 1.)
     assert old["status"] == "WIN1"
     assert old["r"] - new["r"] == pytest.approx(.15)
+

@@ -76,6 +76,7 @@ from ml_ranker import (
 )
 from drift_monitor import observe_candidate, frozen_reference
 from model_registry import check_live_drawdown_rollback, target_cohort
+from production_policy import MAE_FP, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -259,6 +260,7 @@ class TradeSignal:
     _btc_bias_int: int = 0
     _merged_4h_bar_ts: str | None = None
     _context: dict | None = None
+    mae_r: float | None = None
     _ridge_observation: tuple[str, float, bool] | None = None
 
 
@@ -745,6 +747,10 @@ def _ml_status_badge(s: TradeSignal) -> str:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
     edge_display = "<0.001R" if 0.0 < s.expected_r < 0.0005 else f"{clean_r:+.3f}R"
+    if s.model_version == MAE_VERSION:
+        risk = getattr(s, "mae_r", None)
+        detail = f" · Est. adverse move {risk:.3f}R" if finite_real(risk) else ""
+        return f"Adverse Movement AI · entry score <code>{_html_escape(edge_display)}</code>{detail} · TP1 {s.tp1_r:g}R"
     if s.model_version == XGB_VERSION:
         return f"XGBoost · entry score <code>{_html_escape(edge_display)}</code> · TP1 {s.tp1_r:g}R"
     conv = _ml_conviction_label(s)
@@ -1304,6 +1310,8 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         "hit_tp1": False,
         "r": 0.0,
     }
+    if sig.model_version == MAE_VERSION and finite_real(sig.mae_r):
+        rec["mae_r"] = sig.mae_r
     if getattr(sig, "_context", None):
         rec[arena.CONTEXT] = sig._context
     if sig._ridge_observation is not None:
@@ -1420,6 +1428,11 @@ def _entry_veto(sig: TradeSignal, threshold: float) -> str:
         return "invalid_entry_grade"
     if not sig.ml_active or sig.ml_task != "regression":
         return "ml_unavailable_or_not_net_r"
+    if getattr(sig, "model_version", None) == MAE_VERSION:
+        if not mae_pass(sig.setup_type, sig.mae_r):
+            return "adverse_move" if finite_real(sig.mae_r) else "missing_mae"
+        if (sig.model_preds or {}).get("mae") != sig.expected_r:
+            return "missing_policy_score"
     return entry_veto(sig.ml_prob, sig.expected_r, threshold)
 
 
@@ -1606,6 +1619,10 @@ def scan_market_once(
 
         ml_model = select_model(MLMetaRanker.load())
         model_fingerprints = ml_model.model_fingerprints()
+        if LIVE_POLICY == MAE_POLICY and (ml_model.metadata or {}).get("ml_enabled") is True:
+            model_fingerprints["mae"] = MAE_FP
+            logger.info("Champion Adverse Movement AI %s | Challenger XGBoost %s | policy %s",
+                        MAE_FP[:12], model_fingerprints["xgb"][:12], LIVE_POLICY)
         ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         raw_gate = (ml_model.metadata or {}).get(
@@ -1786,12 +1803,16 @@ def scan_market_once(
 
     # Evaluate evidence separately. Portfolio risk below retains ALL history and open positions.
     cohort_state = target_cohort(state, LIVE_TP1_R)
+    if LIVE_POLICY == MAE_POLICY:
+        for key in ("__ledger__", "__shadow_ledger__"):
+            cohort_state[key] = [r for r in cohort_state[key]
+                                 if (r.get("model_fingerprints") or {}).get("mae") == MAE_FP]
     proof = evaluate_live_proof(extract_closed_r_from_ledger(cohort_state["__ledger__"]))
     daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
 
     # Re-score ALL active + shadow models with real live funding_rate & funding_z
     passed_stage2: list[TradeSignal] = []
-    slot = ml_model.active_model_name if ml_enabled else ""
+    slot = ("mae" if LIVE_POLICY == MAE_POLICY else ml_model.active_model_name) if ml_enabled else ""
     try:
         matured = list(arena.matured(cohort_state, wall_start, slot, model_fingerprints.get(slot)))
     except (TypeError, ValueError, KeyError, AttributeError):
@@ -1844,6 +1865,7 @@ def scan_market_once(
                     feat = _build_ml_features_from_eval(
                         sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int,
                         btc_bias_int=sig._btc_bias_int, funding_rate_8h=fr_dec, funding_z=sig.funding_z)
+                score_policy(sig, ml_model, feat)
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
                 if not profiles:
@@ -2002,8 +2024,13 @@ def scan_market_once(
         try:
             paired = paper_review.paired_books(
                 state, paper_candidates, bars_1m, wall_start, model_fingerprints,
-                "ensemble" if LIVE_POLICY == "xgb-12-v1" and slot else slot,
+                "ensemble" if slot in ("xgb", "mae") else slot,
                 champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, time.time())
+            if slot == "mae" or any(k in state for k in paper_review.MAE_MATCH):
+                paired.update(paper_review.paired_books(
+                    state, paper_candidates, bars_1m, wall_start, model_fingerprints,
+                    "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
+                    time.time(), match=paper_review.MAE_MATCH))
             json.dumps(paired, allow_nan=False)
             for key, book in paired.items():
                 if book != state.get(key):
@@ -2043,6 +2070,9 @@ def scan_market_once(
         try:
             rivals = [(k, model_fingerprints.get(k), ml_model.model_thresholds.get(k, champ_eval_th))
                       for k in (*BASE_MODEL_ORDER, "ensemble") if k != slot]
+            if slot == "mae":
+                rivals = [("xgb", model_fingerprints["xgb"], MIN_ENTRY_R)] + [
+                    item for item in rivals if item[0] != "xgb"]
             if ridge_snapshot:
                 rivals.append((ridge_shadow.NAME, ridge_snapshot[1], MIN_ENTRY_R))
             pairs = arena.scoreboard(cohort_state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
@@ -2074,7 +2104,7 @@ def scan_market_once(
     if ml_enabled and ml_model.is_regression:
         avail_tag = ",".join(k for k in model_fingerprints if k != slot)
         ver_tag = str((ml_model.metadata or {}).get("model_version") or "?")
-        ml_tag = f"ENTRY({ver_tag},tp1={LIVE_TP1_R:g}R,active={ml_model.active_components_label()},shadow={avail_tag},gate={champ_eval_th:+.3f}R)"
+        ml_tag = f"ENTRY({ver_tag},tp1={LIVE_TP1_R:g}R,active={slot},shadow={avail_tag},gate={champ_eval_th:+.3f}R)"
     elif ml_enabled:
         ml_tag = f"ENS(lr={ml_model.lr_weight:.2f},lgb={ml_model.gbdt_weight:.2f},xgb={ml_model.xgb_weight:.2f},th={champ_eval_th:.3f})"
     else:
@@ -2119,7 +2149,7 @@ def build_verification_test_card() -> tuple[str, dict[str, Any]]:
     ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
     ml_is_reg = ml_enabled and ml_model.is_regression
     ver = str((ml_model.metadata or {}).get("model_version") or "untrained")
-    lbl = ml_model.active_components_label() if ml_enabled else "OFF"
+    lbl = "Adverse Movement AI" if ver == MAE_VERSION else ml_model.active_components_label() if ml_enabled else "OFF"
     eval_th = float((ml_model.metadata or {}).get("eval_threshold", DEFAULT_MIN_ML_PROB))
     if ml_is_reg:
         eval_th = max(MIN_ENTRY_R, eval_th)
