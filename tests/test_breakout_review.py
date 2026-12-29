@@ -1,0 +1,42 @@
+import unittest
+import numpy as np
+from breakout_review import HOUR, adverse, path, retest, touched
+
+
+class TestBreakout(unittest.TestCase):
+    def setUp(self):
+        self.row = dict(dir="LONG", tf="1h", limit=100., channel=101., distance=5.)
+        self.bars = (np.full(48, 102.), np.full(48, 103.), np.full(48, 99.),
+                     np.full(48, 102.), np.arange(48)*HOUR)
+        self.fund = (np.array([], dtype=int), np.array([0.]))
+
+    def test_cross_venue(self):
+        self.assertFalse(touched(1, 100, 103, 101))
+        self.assertTrue(touched(1, 100, 103, 100))
+        self.assertFalse(touched(-1, 100, 99, 98))
+
+    def test_reclaim_and_stop(self):
+        self.assertTrue(retest(-1, 99, 100, 5, 101, 95, 98))
+        self.assertFalse(retest(-1, 99, 100, 5, 105, 95, 98))
+        self.assertFalse(retest(1, 101, 100, 5, 103, 99, 100))
+        self.bars[2][0] = 95
+        self.assertIsNone(path(self.row,self.bars,0,self.fund,True))
+        now = path(self.row,self.bars,0,self.fund)
+        self.assertEqual(now["status"], "LOSS")
+        self.assertNotIn("state",now)
+
+    def test_no_retroactive_fill(self):
+        self.bars[2][1] = 101
+        later = path(self.row,self.bars,0,self.fund,True)
+        self.assertEqual(later["entry_ts"], HOUR)
+        self.assertFalse(later["filled"])
+        self.assertEqual(later["exit_ts"], 2*HOUR)
+
+    def test_future_bar_only_changes_label(self):
+        before = path(self.row,self.bars,0,self.fund)
+        self.bars[2][2] = 94
+        after = path(self.row,self.bars,0,self.fund)
+        self.assertEqual(before["state"],after["state"])
+        self.assertEqual(before["early"],after["early"])
+        self.assertGreater(after["mae"],before["mae"])
+        self.assertEqual(adverse(-1, 100, 5, [109], [93]), 1.)
