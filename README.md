@@ -24,7 +24,7 @@
 **[VECTOR's live public terminal](https://vectorobserves.pages.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
 ### Signal intelligence
-- XGBoost entry scoring with 1H and 4H analysis.
+- Adverse Movement AI screens 1H and 4H breakouts alongside XGBoost entry scoring.
 - Closed-candle signals, confirmed delivery and minute replay.
 
 ### Quantitative research terminal
@@ -69,7 +69,8 @@ The public scanner is the only production Telegram sender. The terminal never di
 | Path | Current status |
 | --- | --- |
 | **Alerts** | LONG and SHORT with spot-reference candles, funding source shown on the card |
-| **Live signals** | XGBoost · `v20261225_0929-xgb12` · operator selection under forward validation |
+| **Live Champion** | Adverse Movement AI · `v20261229-mae12` · operator selection under forward validation |
+| **Primary Challenger** | XGBoost · `v20261225_0929-xgb12` · independent paper tracking only |
 | **Registered comparison** | `v20261225_0929` · LightGBM and XGBoost ensemble · 1.5R first target |
 | **Monitoring** | One-minute candle replay, setup warnings and persistent delivery receipts |
 | **Research only** | Independent spot BUY and SELL exits, native USD-M LONG and SHORT models |
@@ -94,11 +95,24 @@ On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving average
 
 ## Forward model comparisons
 
-The terminal compares six challengers on setups scored by both sides with the same frozen weights for each model throughout a matchup. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
+The terminal defaults to XGBoost and compares seven challengers on setups scored by both sides with the same frozen weights for each model throughout a matchup. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
-### Replay behind the production selection
+### Adverse Movement AI
+
+The Champion retains the frozen XGBoost entry score and the +0.010R floor. For volume breakouts it also predicts the maximum adverse price move in units of initial stop risk, capped at 1R in training. A forecast of **0.75R or higher** blocks entry. Missing breakout estimates block entry. Other setups keep the previous entry rules. The threshold is a forecast filter, not a new stop or an exit instruction.
+
+The [paired replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52471063591) compared 6,127 eligible signals from 25 October 2025 through 28 November 2026 on historical USD-M perpetual candles. Each policy applied its own portfolio limits and an additional 0.05R per fill in the stress test.
+
+| Policy | Fills | Win rate | Mean net R | Profit factor | Return | Max drawdown | Stressed return |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Adverse Movement AI | 883 | 53.79% | +0.1130 | 1.235 | +29.12% | 11.22% | +12.92% |
+| XGBoost | 1,029 | 52.87% | +0.0925 | 1.189 | +23.51% | 11.17% | +4.63% |
+
+This operator selection used previously examined history. The normal drawdown increased by 0.05 percentage points. Stressed drawdown was 11.54% versus 11.97%. These are simulated outcomes. Live monitoring still uses spot-reference candles. The scanner cannot confirm exchange fills. [Portable model verification](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52473459910) compares the frozen model with native predictions.
+
+### Earlier spot-reference replay
 
 A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52369235158) compared the same entry window from October 2025 through November 2026. Results below are cumulative portfolio simulations at standard risk. Stress charges another 0.05R per fill and reruns the exposure decisions.
 
@@ -108,13 +122,13 @@ A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/a
 | Registered ensemble, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
 | XGBoost, B or better, first target at 1.2R | 1,067 | 52.48% | +0.1033 | 1.210 | +41.51% | 11.10% | +22.31% |
 
-The operator selected XGBoost after comparing multiple variations on the same history. This change did not pass through automatic promotion. Forward profitability remains unproven.
+The former XGBoost Champion now runs as the primary Challenger. Forward profitability remains unproven.
 
 **New signals** take 50% at 1.2R and 50% at 2.5R. The stop moves to entry on the bar after the first target. The 3.5R level is a reference only. Each row keeps its own first target through final settlement. Earlier positions keep 1.5R. All open exposure and historical drawdown still count.
 
-The terminal compares entry models on the new 1.2R exits. A separate simulation study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
+The terminal compares matched forecasts under the current policy fingerprint. Adverse Movement AI and XGBoost also maintain independent simulation books with 1.2R first targets. Existing open trades retain their original terms and stay in portfolio totals. A separate simulation study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
 
-**Rollback** requires changing `LIVE_POLICY` in `production_policy.py` to `"registered"` and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
+**Rollback** requires changing `LIVE_POLICY` in `production_policy.py` to `"xgb-12-v1"` for the previous Champion or `"registered"` for the original ensemble and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
 
 ### Context study
 

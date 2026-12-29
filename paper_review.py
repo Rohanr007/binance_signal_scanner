@@ -13,7 +13,8 @@ LIQUID_KEY = "__paper_top5_v1__"
 CONTROL = "__paper_champion_15_v1__"
 XGB = "__paper_xgb_12_v1__"
 MATCH = (CONTROL, XGB)
-BOOKS = (KEY, LIQUID_KEY, *MATCH)
+MAE_MATCH = ("__paper_mae_12_v1__", "__paper_xgb_vs_mae_12_v1__")
+BOOKS = (KEY, LIQUID_KEY, *MATCH, *MAE_MATCH)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
 
@@ -157,15 +158,18 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
                 stats=summary(rows, now))
 
 
-def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, cfg, delay, observed_at):
+def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, cfg, delay, observed_at, *, match=MATCH):
     """Same observed opportunities, separate exposure, targets and completed-minute exits."""
+    if match not in (MATCH, MAE_MATCH) or (match == MAE_MATCH) != (slot == "mae"):
+        raise ValueError("Unexpected paper policy pair")
+    control, rival = match
     ids = [slot, fingerprints.get(slot), fingerprints.get("xgb"), threshold]
-    frozen = next((state[k]["identity"] for k in MATCH if state.get(k)), ids)
-    aligned = all(state[k].get("identity") == frozen for k in MATCH if state.get(k))
+    frozen = next((state[k]["identity"] for k in match if state.get(k)), ids)
+    aligned = all(state[k].get("identity") == frozen for k in match if state.get(k))
     valid = (aligned and frozen == ids and all(ids[:3]) and slot != "xgb"
              and finite_real(threshold) and threshold >= MIN_ENTRY_R)
     common = []
-    if valid and all(len(state.get(k, {}).get("rows", [])) < LIMIT for k in MATCH):
+    if valid and all(len(state.get(k, {}).get("rows", [])) < LIMIT for k in match):
         for r in candidates:
             preds = r.get("model_preds", {})
             fp = r.get("model_fingerprints", {})
@@ -174,12 +178,21 @@ def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, 
                     or not all(fp.get(k) == fingerprints[k] and finite_real(preds.get(k))
                                for k in (slot, "xgb"))):
                 continue
+            if match == MAE_MATCH:
+                from production_policy import mae_pass
+                if preds["mae"] != preds["xgb"] or (r.get("setup") == "Volume Breakout"
+                                                    and not finite_real(r.get("mae_r"))):
+                    continue
+                expected = preds["mae"] >= threshold and mae_pass(r.get("setup"), r.get("mae_r"))
+                if (r.get("model_gates") or {}).get("mae") is not expected:
+                    continue
             common.append(r)
 
     def replay(ideas):
         out = {}
-        for key, name, first in ((CONTROL, slot, 1.5), (XGB, "xgb", 1.2)):
-            eligible = [r for r in ideas if r["model_preds"][name] >= (threshold if key == CONTROL else MIN_ENTRY_R)]
+        for key, name, first in ((control, slot, 1.2 if match == MAE_MATCH else 1.5), (rival, "xgb", 1.2)):
+            eligible = [r for r in ideas if r["model_preds"][name] >= (threshold if key == control else MIN_ENTRY_R)
+                        and (name != "mae" or r["model_gates"]["mae"])]
             book = advance(state.get(key, {}), eligible, frames, now, ids if valid else None,
                            cfg, delay, observed_at=observed_at, first=first, slot=name)
             if book:
