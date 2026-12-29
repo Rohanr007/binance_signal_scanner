@@ -221,3 +221,5 @@ body{background:var(--bg) radial-gradient(ellipse 68% 320px at 84% 0,#10272d,tra
  .scan-date{font-size:11px;max-width:105px;text-align:right}
  .scan-detail{padding:12px 14px}
 }
+
+@media(max-width:390px){.engine-title h2{font-size:clamp(19px,6vw,23px)}}

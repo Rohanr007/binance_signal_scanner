@@ -1,8 +1,10 @@
 # VECTOR · by Rohan Aditya
 
+**Markets move. VECTOR observes. Confluence decides.**
+
 [Open the live terminal](https://vectorobserves.pages.dev) · [Signal scanner](https://github.com/Rohanr007/binance_signal_scanner)
 
-The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. Adverse Movement AI is the selected Champion. XGBoost is the primary Challenger. New volume breakouts require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
+VECTOR Confluence is the decision engine. The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. Adverse Movement AI is the selected Champion. XGBoost is the primary Challenger. New volume breakouts require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
 
 ## Reading the comparison
 
