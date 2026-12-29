@@ -2,7 +2,7 @@
   <img src="docs/vector-mark.svg" width="88" height="88" alt="VECTOR mark">
 </p>
 <h1 align="center">VECTOR</h1>
-<h3 align="center">Markets move. VECTOR observes.</h3>
+<h3 align="center">Markets move. VECTOR observes. Confluence decides.</h3>
 <p align="center"><strong>By Rohan Aditya</strong></p>
 <p align="center">AI/ML signal intelligence · quantitative research · live model portfolio analytics</p>
 
@@ -23,7 +23,7 @@
 
 **[VECTOR's live public terminal](https://vectorobserves.pages.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
 
-### Signal intelligence
+### VECTOR Confluence · Decision engine
 - Adverse Movement AI screens 1H and 4H breakouts alongside XGBoost entry scoring.
 - Closed-candle signals, confirmed delivery and minute replay.
 
@@ -63,7 +63,7 @@ Private source, credentials and unpublished research are not exposed by this rep
 
 ```mermaid
 flowchart TD
-  A["Market data"] --> B["ML signal scanner"]
+  A["Market data"] --> B["VECTOR Confluence"]
   B --> C["Risk & delivery gates"]
   C --> D["Telegram alerts"]
   C --> E["Modeled signal ledger"]
@@ -77,6 +77,7 @@ The public scanner is the only production Telegram sender. The terminal never di
 | Path | Current status |
 | --- | --- |
 | **Alerts** | LONG and SHORT with spot-reference candles, funding source shown on the card |
+| **Decision engine** | VECTOR Confluence |
 | **Live Champion** | Adverse Movement AI · `v20261229-mae12` · operator selection under forward validation |
 | **Primary Challenger** | XGBoost · `v20261225_0929-xgb12` · independent paper tracking only |
 | **Registered comparison** | `v20261225_0929` · LightGBM and XGBoost ensemble · 1.5R first target |
