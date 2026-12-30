@@ -82,7 +82,7 @@ from ml_ranker import (
 )
 from drift_monitor import observe_candidate, frozen_reference
 from model_registry import check_live_drawdown_rollback, target_cohort
-from production_policy import MAE_FP, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
+from production_policy import MAE_FP, MAE_LIMIT, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
 from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from signal_core import (
@@ -97,6 +97,7 @@ from signal_core import (
     ENTRY_MAKER_COST,
     ENTRY_TAKER_COST,
     EXPIRY_TAKER_COST,  # Re-exported for existing ledger consumers.
+    MAX_ATR_PCT_BY_TF,
     MIN_BREAKOUT_SCORE,
     MIN_PULLBACK_SCORE,
     MIN_SR_ROOM_R_PULLBACK,
@@ -334,13 +335,32 @@ def compute_ema_bias(
     if df is None or len(df) < 55:
         return 0
     closed = resolve_closed_frame(df, timeframe, now_ts=now_ts)
+    return _closed_bias(closed)
+
+
+def _closed_bias(closed):
+    """Input already closed, in particular the UTC days built from six 4H candles."""
     if closed is None or len(closed) < 50:
         return 0
     e20 = ema(closed["close"], 20).iloc[-1]
     e50 = ema(closed["close"], 50).iloc[-1]
-    if pd.isna(e20) or pd.isna(e50):
+    if not finite_real(e20) or not finite_real(e50):
         return 0
     return 1 if e20 > e50 else (-1 if e20 < e50 else 0)
+
+
+def _daily_bias(days, now):
+    if days is None or len(days) < 55:
+        return 0
+    expected = int(now // 86400)*86400 - 86400
+    if pd.Timestamp(days["timestamp"].iloc[-1]).timestamp() != expected:
+        return 0
+    return _closed_bias(days)
+
+
+def _breadth(biases):
+    # Equal EMAs give each side half a vote, matching the training representation.
+    return sum((b+1)*.5 for b in biases)/len(biases) if biases else .5
 
 
 def recommend_leverage(
@@ -543,7 +563,7 @@ def evaluate_symbol_timeframe(
         min_breakout_score=min_breakout_score,
         min_volume_ratio=MIN_VOLUME_RATIO,
         min_sr_room_r=MIN_SR_ROOM_R_PULLBACK,
-        max_atr_pct=HIGH_VOL_ATR_PCT_CAP.get(timeframe, 1.9) * 1.4,
+        max_atr_pct=MAX_ATR_PCT_BY_TF.get(timeframe, 2.66),
         stop_atr_mult=DEFAULT_STOP_ATR_MULT,
         tp1_r=LIVE_TP1_R,
         tp2_r=DEFAULT_TP2_R,
@@ -1449,8 +1469,9 @@ def _passes_stage2_quality_gate(
         return False, f"insufficient S/R room ({sig.sr_room_r:.2f}R < {MIN_SR_ROOM_R_PULLBACK:.1f}R)"
     if sig.vol_ratio < MIN_VOLUME_RATIO:
         return False, f"thin volume ({sig.vol_ratio:.2f}x < {MIN_VOLUME_RATIO:.2f}x)"
-    atr_cap = HIGH_VOL_ATR_PCT_CAP.get(sig.timeframe, 2.0) * 1.4
-    if sig.atr_pct > atr_cap:
+    atr_cap = MAX_ATR_PCT_BY_TF.get(sig.timeframe, 2.66)
+    atr = (getattr(sig, "_raw_eval", None) or {}).get("atr_pct", sig.atr_pct)
+    if not finite_real(atr) or atr <= 0 or atr > atr_cap:
         return False, f"extreme ATR volatility ({sig.atr_pct:.2f}% > {atr_cap:.2f}%)"
     veto = _entry_veto(sig, min_ml_prob)
     return not veto, veto
@@ -1503,12 +1524,29 @@ def _resolve_cross_tf_candidates(
             resolved.append(s1)
         else:
             winner = sigs_sorted[0]
+            if any(s.direction != winner.direction and _priority(s) == _priority(winner)
+                   for s in sigs_sorted[1:]):
+                suppressed.extend((s, "tf_deadlock") for s in sigs_sorted)
+                continue
             for loser in sigs_sorted[1:]:
                 tf_lbl = "4H SWING" if loser.timeframe.lower() == "4h" else loser.timeframe.upper()
                 winner.notes.append(f"Suppressed opposing {tf_lbl} {loser.direction} ({loser.grade} {loser.score})")
                 suppressed.append((loser, "tf_conflict"))
             resolved.append(winner)
     return resolved, suppressed
+
+
+def _swing_alternative(merged, swings, directions, risks, daily, dd):
+    if merged.timeframe != "1h+4h":
+        return None
+    swing = swings.get((merged.symbol, merged.direction))
+    if (swing is None or swing.timeframe != "4h"
+            or swing.bar_ts != merged._merged_4h_bar_ts):
+        return None
+    ok, _, _ = check_portfolio_risk_gate(
+        swing.direction, directions, daily, dd, cfg=PORTFOLIO_RISK_CFG,
+        timeframe="4h", open_pre_tp1_risks=risks)
+    return swing if ok else None
 
 
 def _flag_ledger_upload_if_needed() -> None:
@@ -1681,7 +1719,7 @@ def scan_market_once(
         btc_4h_bias = compute_ema_bias(btc_4h_df, "4h", now_ts=wall_start)
         btc_1h_bias = compute_ema_bias(btc_1h_df, "1h", now_ts=wall_start)
         btc_1d_df = resample_closed_1d_from_4h(btc_4h_df, now_ts=wall_start) if "4h" in timeframes else pd.DataFrame()
-        btc_1d_bias = compute_ema_bias(btc_1d_df, "1d", now_ts=wall_start) if not btc_1d_df.empty else 0
+        btc_1d_bias = _daily_bias(btc_1d_df, wall_start)
         btc_price: float | None = None
         btc_24h_pct: float | None = None
         if btc_1h_df is not None and len(btc_1h_df) >= 25:
@@ -1691,16 +1729,16 @@ def scan_market_once(
                 btc_24h_pct = ((btc_price - prev_24h) / prev_24h) * 100.0
 
         htf_bias_map: dict[tuple[str, str], int] = {}
-        bull_4h = total_4h = 0
+        breadth_votes = []
         for sym in symbols:
             h_df = data_cache.get((sym, "4h"))
             if h_df is not None and len(h_df) >= 55:
-                b = compute_ema_bias(h_df, "4h", now_ts=wall_start)
+                fresh = _fresh_context(h_df, "4h", wall_start)
+                b = compute_ema_bias(h_df, "4h", now_ts=wall_start) if fresh else 0
                 htf_bias_map[(sym, "4h")] = b
-                total_4h += 1
-                if b > 0:
-                    bull_4h += 1
-        mkt_breadth = (bull_4h / total_4h) if total_4h > 0 else 0.5
+                if fresh:
+                    breadth_votes.append(b)
+        mkt_breadth = _breadth(breadth_votes)
         btc_ret_map = {
             tf: _compute_btc_returns(data_cache.get(("BTCUSDT", tf)), tf, now_ts=wall_start)
             for tf in timeframes
@@ -1740,7 +1778,7 @@ def scan_market_once(
                 htf_name = HTF_MAP.get(tf)
                 if tf == "4h":
                     d1_df = resample_closed_1d_from_4h(data_cache.get((sym, "4h")), now_ts=wall_start)
-                    htf_bias = compute_ema_bias(d1_df, "1d", now_ts=wall_start) if not d1_df.empty else 0
+                    htf_bias = _daily_bias(d1_df, wall_start)
                     btc_bias_tf = btc_1d_bias
                 else:
                     htf_bias = htf_bias_map.get((sym, htf_name), 0) if htf_name else 0
@@ -1997,6 +2035,11 @@ def scan_market_once(
         sig.proof_closed_n = int(proof["n"])
 
         passed, veto_reason = _passes_stage2_quality_gate(sig, min_ml_prob=champ_eval_th)
+        if sig.model_version == MAE_VERSION and sig.setup_type in ("Volume Breakout", "Breakout Retest"):
+            # Count only the marginal vetoes that would pass the entry scorer.
+            if not entry_veto(sig.ml_prob, sig.expected_r, champ_eval_th):
+                if veto_reason == "adverse_move" and MAE_LIMIT <= sig.mae_r < .80:
+                    decisions["guard_band_" + sig.direction.lower()] += 1
         if not passed:
             decisions[veto_reason.split(":")[0]] += 1
             if _record_shadow_entry(state, sig, wall_start, f"ml_gate:{veto_reason}"):
@@ -2014,8 +2057,11 @@ def scan_market_once(
         passed_stage2.append(sig)
 
     # Merge aligned same-symbol 1h+4h into single 1H+4H card; suppress opposing weaker setup
+    # Retain independently qualified 4H plans before the aligned 1H plan is merged.
+    swings = {(s.symbol, s.direction): s for s in passed_stage2 if s.timeframe == "4h"}
     ranked_stage2, suppressed_conflicts = _resolve_cross_tf_candidates(passed_stage2)
     for conf_sig, conf_reason in suppressed_conflicts:
+        decisions[conf_reason] += 1
         if _record_shadow_entry(state, conf_sig, wall_start, conf_reason):
             state_changed = True
     ranked_stage2.sort(key=_priority, reverse=True)
@@ -2050,6 +2096,14 @@ def scan_market_once(
             open_pre_tp1_risks=reserved_risks,
         )
         if not ok_risk:
+            # Requeue only a separately approved, aligned 4H plan. The loop runs
+            # all portfolio checks again, including intervening reservations.
+            swing = _swing_alternative(sig, swings, reserved_dirs, reserved_risks,
+                                       daily_r, current_dd_pct)
+            if swing is not None:
+                pending.append(swing)
+                decisions["independent_4h_review"] += 1
+                continue
             decisions["portfolio_risk"] += 1
             logger.info("Candidate filtered by risk controls: %s", risk_reason)
             if _record_shadow_entry(state, sig, wall_start, f"risk_gate:{risk_reason}"):

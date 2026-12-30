@@ -205,7 +205,7 @@ def test_quant_scan_to_mock_delivery(side, tmp_path, monkeypatch):
                                         periods=len(df),freq=tf)
         df.loc[261,["low","high","close"]] = 100+side*.9
         frames["TEST",tf] = frames["BTCUSDT",tf] = df
-        frames["OTHER",tf] = df.iloc[:200].copy()
+        frames["OTHER",tf] = df.tail(200).copy()  # Keep the reference breadth vote fresh.
         frames["OTHER",tf].attrs["other"] = True
     original = bot.compute_indicator_frame
     def compute(df):

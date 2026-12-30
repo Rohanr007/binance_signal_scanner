@@ -57,8 +57,8 @@ MIN_PULLBACK_SCORE: int = 70
 MIN_BREAKOUT_SCORE: int = 80
 MIN_VOLUME_RATIO: float = 0.85
 MIN_SR_ROOM_R_PULLBACK: float = 0.90
-MAX_ATR_PCT_1H: float = 1.9 * 1.4  # 2.66% cap on 1h
-MAX_ATR_PCT_4H: float = 3.5 * 1.4  # 4.90% cap on 4h
+MAX_ATR_PCT_1H: float = 2.66  # 2.66% cap on 1h
+MAX_ATR_PCT_4H: float = 4.90  # 4.90% cap on 4h
 MAX_ATR_PCT_BY_TF: dict[str, float] = {
     "15m": 0.9 * 1.4,
     "30m": 1.4 * 1.4,
@@ -905,19 +905,19 @@ def evaluate_bar_signal(
     if triggers["sw_short"] and htf_bias <= 0:
         s_score += 10
 
-    if triggers["pb_long"] and l_score >= min_pullback_score and l_score >= s_score:
+    if triggers["pb_long"] and l_score >= min_pullback_score and l_score > s_score:
         direction, setup_type, score = "LONG", "Trend Pullback", l_score
     elif triggers["pb_short"] and s_score >= min_pullback_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Trend Pullback", s_score
-    elif triggers["bo_long"] and l_score >= min_breakout_score and l_score >= s_score:
+    elif triggers["bo_long"] and l_score >= min_breakout_score and l_score > s_score:
         direction, setup_type, score = "LONG", "Volume Breakout", l_score
     elif triggers["bo_short"] and s_score >= min_breakout_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Volume Breakout", s_score
-    elif triggers["sw_long"] and l_score >= min_pullback_score and l_score >= s_score:
+    elif triggers["sw_long"] and l_score >= min_pullback_score and l_score > s_score:
         direction, setup_type, score = "LONG", "Liquidity Sweep", l_score
     elif triggers["sw_short"] and s_score >= min_pullback_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Liquidity Sweep", s_score
-    elif retest and retest["dir"] == "LONG" and l_score >= min_breakout_score and l_score >= s_score:
+    elif retest and retest["dir"] == "LONG" and l_score >= min_breakout_score and l_score > s_score:
         direction, setup_type, score = "LONG", "Breakout Retest", l_score
     elif retest and retest["dir"] == "SHORT" and s_score >= min_breakout_score and s_score > l_score:
         direction, setup_type, score = "SHORT", "Breakout Retest", s_score
