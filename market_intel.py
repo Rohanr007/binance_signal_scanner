@@ -211,6 +211,7 @@ class MacroIntel:
     btc_basis_bps: float | None = None
     btc_book_imbalance: float | None = None
     btc_spread_bps: float | None = None
+    btc_micro_bps: float | None = None
     btc_liq_longs_usd: float | None = None
     btc_liq_shorts_usd: float | None = None
     cme_btc_oi_usd: float | None = None
@@ -240,6 +241,7 @@ class CoinDerivatives:
     basis_bps: float | None = None
     book_imbalance: float | None = None
     spread_bps: float | None = None
+    micro_bps: float | None = None
     liq_longs_usd: float | None = None
     liq_shorts_usd: float | None = None
     matched_headlines: list[str] = field(default_factory=list)
@@ -943,6 +945,10 @@ def fetch_okx_basis_bps(symbol: str, timeout: int = 4) -> float | None:
 
 
 def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
+    return _depth_snapshot(symbol, timeout)[:2]
+
+
+def _depth_snapshot(symbol: str, timeout: int = 4):
     """Fetch top-50 orderbook bid/ask USD imbalance in [-1, +1] and spread in bps.
 
     Only OKX swap depth belongs in this panel.
@@ -961,20 +967,20 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
             if data:
                 age = datetime.now(timezone.utc).timestamp() - int(data[0]["ts"]) / 1000
                 if not -2 <= age <= 30:
-                    return None, None
+                    return None, None, None
                 bids = data[0].get("bids") or []
                 asks = data[0].get("asks") or []
                 if bids and asks:
                     for levels, side in ((bids, -1), (asks, 1)):
                         if any(not (0 < float(x[0]) < math.inf and 0 < float(x[1]) < math.inf)
                                for x in levels):
-                            return None, None
+                            return None, None, None
                         if any(side*(float(b[0])-float(a[0])) <= 0 for a,b in zip(levels, levels[1:])):
-                            return None, None
+                            return None, None, None
                     best_bid = float(bids[0][0])
                     best_ask = float(asks[0][0])
                     if not 0 < best_bid < best_ask < float("inf"):
-                        return None, None
+                        return None, None, None
                     mid = (best_bid + best_ask) / 2.0
                     spread_bps = ((best_ask - best_bid) / mid * 10000.0) if mid > 0 else 0.0
                     ct_mult = OKX_CT_VAL.get(ccy, 1.0)
@@ -982,13 +988,15 @@ def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | No
                     ask_usd = sum(float(a[0]) * float(a[1]) * ct_mult for a in asks)
                     tot = bid_usd + ask_usd
                     if not 0 < min(bid_usd, ask_usd) <= tot < float("inf"):
-                        return None, None
+                        return None, None, None
                     imb = (bid_usd - ask_usd) / tot
-                    return round(imb, 3), round(spread_bps, 2)
+                    bid_qty, ask_qty = float(bids[0][1]), float(asks[0][1])
+                    micro = spread_bps * .5 * (bid_qty-ask_qty)/(bid_qty+ask_qty)
+                    return round(imb, 3), round(spread_bps, 2), round(micro, 4)
     except Exception as exc:
         logger.debug("OKX orderbook failed (%s): %s", symbol, exc)
 
-    return None, None
+    return None, None, None
 
 
 def fetch_yahoo_quote(ticker: str, timeout: int = 4) -> tuple[float | None, float | None]:
@@ -1085,7 +1093,7 @@ def fetch_macro_intel() -> MacroIntel:
         f_fr = pool.submit(fetch_funding_rate_pct, "BTCUSDT")
         f_bm = pool.submit(_fetch_okx_px, "BTCUSDT", _OKX_MARK_URL, {"instType": "SWAP", "instId": "BTC-USDT-SWAP"}, "markPx")
         f_bi = pool.submit(_fetch_okx_px, "BTCUSDT", _OKX_INDEX_URL, {"instId": "BTC-USDT"}, "idxPx")
-        f_ob = pool.submit(fetch_orderbook_imbalance, "BTCUSDT")
+        f_ob = pool.submit(_depth_snapshot, "BTCUSDT")
         f_lq = pool.submit(fetch_okx_liquidations, "BTCUSDT")
         f_cm = pool.submit(fetch_coinglass_cme_btc_oi)
         f_dx = pool.submit(fetch_yahoo_quote, "DX-Y.NYB")
@@ -1103,7 +1111,7 @@ def fetch_macro_intel() -> MacroIntel:
         intel.btc_taker_buy_pct = f_tk.result()
         intel.btc_funding_pct = f_fr.result()
         intel.btc_basis_bps = _basis_bps_from_px(f_bm.result(), f_bi.result())
-        intel.btc_book_imbalance, intel.btc_spread_bps = f_ob.result()
+        intel.btc_book_imbalance, intel.btc_spread_bps, intel.btc_micro_bps = f_ob.result()
         intel.btc_liq_longs_usd, intel.btc_liq_shorts_usd = f_lq.result()
         intel.cme_btc_oi_usd = f_cm.result()
         intel.dxy_price, intel.dxy_chg_pct = f_dx.result()
@@ -1134,6 +1142,7 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
             basis_bps=macro.btc_basis_bps,
             book_imbalance=macro.btc_book_imbalance,
             spread_bps=macro.btc_spread_bps,
+            micro_bps=macro.btc_micro_bps,
             liq_longs_usd=macro.btc_liq_longs_usd,
             liq_shorts_usd=macro.btc_liq_shorts_usd,
             matched_headlines=btc_news,
@@ -1150,7 +1159,7 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
         f_fr = pool.submit(fetch_funding_rate_pct, symbol)
         f_bm = pool.submit(_fetch_okx_px, symbol, _OKX_MARK_URL, {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"}, "markPx")
         f_bi = pool.submit(_fetch_okx_px, symbol, _OKX_INDEX_URL, {"instId": f"{ccy}-USDT"}, "idxPx")
-        f_ob = pool.submit(fetch_orderbook_imbalance, symbol)
+        f_ob = pool.submit(_depth_snapshot, symbol)
         f_lq = pool.submit(fetch_okx_liquidations, symbol)
         f_x = pool.submit(fetch_coin_x_news, symbol, 1)
         f_nw = pool.submit(fetch_coin_news, symbol, 1)
@@ -1161,7 +1170,7 @@ def fetch_coin_derivatives(symbol: str, macro: MacroIntel | None = None) -> Coin
         cd.taker_buy_pct = f_tk.result()
         cd.funding_pct = f_fr.result()
         cd.basis_bps = _basis_bps_from_px(f_bm.result(), f_bi.result())
-        cd.book_imbalance, cd.spread_bps = f_ob.result()
+        cd.book_imbalance, cd.spread_bps, cd.micro_bps = f_ob.result()
         cd.liq_longs_usd, cd.liq_shorts_usd = f_lq.result()
         coin_news = f_x.result() or f_nw.result()
 

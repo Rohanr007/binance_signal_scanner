@@ -12,7 +12,7 @@ from entry_policy import MIN_ENTRY_R, finite_real
 from signal_core import DEFAULT_TP1_R
 
 # Rollback is one reviewed change to "xgb-12-v1". Never rewrite open rows.
-ENGINE_RELEASE = "VECTOR Confluence 1.1"
+ENGINE_RELEASE = "VECTOR Confluence 1.2"
 MAE_NAME = "VECTOR Guard"
 XGB_NAME = "VECTOR Edge"
 MAE_POLICY = "mae-12-v1"

@@ -108,6 +108,16 @@ The terminal shows VECTOR Guard as Champion and VECTOR Edge as the primary Chall
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
+### VECTOR Confluence 1.2 · Quantitative ranking
+
+For candidates in the same 0.02R score band with equal confirmations, VECTOR first prefers a setup whose signed hourly returns have less than 0.80 correlation with every reserved position. It then compares predicted R after an additional half-spread stress using OKX swap quotes. Both comparisons require data for all peers. Missing observations disable that comparison. Selection updates after each reservation. Original model scores, grade gates and wallet limits remain unchanged.
+
+The scanner uses 168 contiguous closed hourly returns. Alert diagnostics include the average of the nine worst directional hourly losses (ES95), a two-state volatility filter with fixed transition assumptions, signed exposure correlation and the best-size weighted quote midpoint relative to mid. The ledger records lag-one autocorrelation. High-volatility probabilities describe the filter state, not the chance of winning. Spread stress is a scenario, not an exchange fill.
+
+VECTOR Arena records daily realized modeled P&L sensitivity to 5, 20 and 50 hypothetical independent trials after 60 days with 30 active settlement days. These deflated Sharpe estimates assume independent days and null Sharpe dispersion of 1/√(n−1). They cannot promote a model. Earlier results predate this release. No new ranking performance is claimed.
+
+Method reference · [Quant Trading Math](https://github.com/51bodila/quant-trading-math), levels 3, 8, 9 and 10. Calculations run locally using existing scanner dependencies.
+
 ### VECTOR Guard
 
 VECTOR Guard combines the VECTOR Edge XGBoost score with an adverse movement filter. VECTOR Confluence 1.1 adds first retests and context ranking. Its release number tracks the decision rules separately from the model weights. Future training includes eligible retests using their defended limit. Historical comparison datasets keep their original scope.

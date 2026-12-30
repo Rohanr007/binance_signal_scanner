@@ -192,3 +192,47 @@ def test_training_replays_defended_price(monkeypatch, side):
     prices.clear()
     dataset()
     assert not prices
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_quant_scan_to_mock_delivery(side, tmp_path, monkeypatch):
+    bot = signal_bot
+    base = candles(side)
+    frames, cards = {}, []
+    for tf in ("1h","4h"):
+        df = pd.DataFrame({k: np.r_[np.full(200,v[0]),v,v[-1]] for k,v in base.items()})
+        df["timestamp"] = pd.date_range(end=(stamp+pd.Timedelta(hours=1)).floor(tf),
+                                        periods=len(df),freq=tf)
+        df.loc[261,["low","high","close"]] = 100+side*.9
+        frames["TEST",tf] = frames["BTCUSDT",tf] = df
+        frames["OTHER",tf] = df.iloc[:200].copy()
+        frames["OTHER",tf].attrs["other"] = True
+    original = bot.compute_indicator_frame
+    def compute(df):
+        ind = original(df)
+        ind.update({k:df[k].to_numpy() for k in base})
+        for k,v in dict(adx=33,pdi=25+side*10,mdi=25-side*10,rsi=50+side*5,
+                        e200=100-side*5,td1=side*.2,vwap=100,mh=side*2).items():
+            ind[k][-1] = v
+        return ind
+    state = {"__ledger_version__":bot.LEDGER_SCHEMA_VERSION,"__ledger__":[]}
+    monkeypatch.setenv("SIGNAL_PRODUCTION","1")
+    monkeypatch.delenv("GITHUB_ENV",raising=False)
+    store = SimpleNamespace(claim=lambda _:True,delivered=lambda _:None)
+    monkeypatch.setattr(bot,"delivery_store",lambda _:store)
+    monkeypatch.setattr(bot,"check_live_drawdown_rollback",lambda **kw:None)
+    monkeypatch.setattr(bot,"fetch_macro_intel",bot.MacroIntel)
+    monkeypatch.setattr(bot,"fetch_coin_derivatives",lambda sym,m:bot.CoinDerivatives(symbol=sym,spread_bps=1))
+    monkeypatch.setattr(bot.market_context,"fetch_valuations",lambda:{})
+    monkeypatch.setattr(bot,"fetch_funding_history_and_z",lambda *a,**kw:(.0001,.2,"test"))
+    monkeypatch.setattr(bot.time,"time",lambda:stamp.timestamp()+3615)
+    monkeypatch.setattr(bot,"compute_indicator_frame",compute)
+    monkeypatch.setattr(bot,"compute_ema_bias",lambda df,*a,**kw:-side if df.attrs.get("other") else side)
+    monkeypatch.setattr(bot,"_compute_btc_returns",lambda *a,**kw:(0.,0.))
+    monkeypatch.setattr(bot,"fetch_klines_batch",lambda **kw:frames)
+    monkeypatch.setattr(bot,"load_state",lambda _:state)
+    monkeypatch.setattr(bot,"send_telegram_alert",lambda token,chat,card,**kw:cards.append(card) or True)
+    bot.scan_market_once(symbols=["TEST","OTHER"],timeframes=["1h"],state_path=tmp_path/"state.json",
+                         token="",chat_id="",send_telegram=True)
+    assert len(cards)==1 and "Spread stress" in cards[0] and "Breakout Retest" in cards[0]
+    assert "es95_pct" in state["__ledger__"][0]["quant_v1"]
