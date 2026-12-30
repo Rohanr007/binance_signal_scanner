@@ -4,7 +4,7 @@
 
 [Open the live terminal](https://vectorobserves.pages.dev) · [Signal scanner](https://github.com/Rohanr007/binance_signal_scanner)
 
-VECTOR Confluence is the decision engine. The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. VECTOR Guard is the selected Champion. VECTOR Edge (XGBoost) is the primary Challenger. New volume breakouts and first retests require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
+VECTOR Confluence 1.2 compares signed exposure correlation and spread stress within equally confirmed score bands. The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. VECTOR Guard is the selected Champion. VECTOR Edge (XGBoost) is the primary Challenger. New volume breakouts and first retests require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
 
 ## Reading the comparison
 
