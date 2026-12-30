@@ -1,0 +1,154 @@
+{
+  "calibration": [
+    -1.6009705909631258,
+    2.1679916855985155
+  ],
+  "prior": 0.5016823687752355,
+  "fit": {
+    "Volume Breakout": 11645,
+    "Breakout Retest": 60
+  },
+  "calibration_n": 2972,
+  "fit_end": 1738249200000000000,
+  "cal_start": 1738962000000000000,
+  "cal_end": 1760025600000000000,
+  "paired": 6149,
+  "first": 1761418800000000000,
+  "last": 1795885200000000000,
+  "scored": 4349,
+  "parity_max": 0.0,
+  "eligible": 6149,
+  "promotion": false,
+  "Volume Breakout": {
+    "n": 2278,
+    "v1_error": 0.2992624747365495,
+    "v2_error": 0.2911399849791759,
+    "loss_rate": 0.5355575065847235,
+    "predicted": 0.4957050710819224,
+    "brier": 0.25084789867615387,
+    "constant_brier": 0.24988318868708917
+  },
+  "Breakout Retest": {
+    "n": 5,
+    "v1_error": 0.2252874495791417,
+    "v2_error": 0.18367449067106068,
+    "loss_rate": 0.8,
+    "predicted": 0.5351942787439445,
+    "brier": 0.2234750324914137,
+    "constant_brier": 0.24899340909955456
+  },
+  "all": {
+    "n": 2283,
+    "v1_error": 0.2991004619788679,
+    "v2_error": 0.2909046247200693,
+    "loss_rate": 0.5361366622864652,
+    "predicted": 0.4957915564250279,
+    "brier": 0.25078794934153986,
+    "constant_brier": 0.24988123998015194
+  },
+  "spot_v1": {
+    "base": {
+      "portfolio_return_pct": 40.01,
+      "portfolio_max_dd_pct": 11.33,
+      "filled_win_rate_pct": 53.17,
+      "profit_factor": 1.245,
+      "avg_r_per_filled": 0.1195,
+      "fills": 946,
+      "losses": 443,
+      "stops": 427,
+      "breakout_fills": 627,
+      "within_cap": true
+    },
+    "stress": {
+      "portfolio_return_pct": 15.64,
+      "portfolio_max_dd_pct": 11.96,
+      "filled_win_rate_pct": 50.34,
+      "profit_factor": 1.027,
+      "avg_r_per_filled": 0.0148,
+      "fills": 588,
+      "losses": 292,
+      "stops": 281,
+      "breakout_fills": 392,
+      "within_cap": true
+    }
+  },
+  "spot_v2": {
+    "base": {
+      "portfolio_return_pct": 40.58,
+      "portfolio_max_dd_pct": 10.94,
+      "filled_win_rate_pct": 52.85,
+      "profit_factor": 1.213,
+      "avg_r_per_filled": 0.1046,
+      "fills": 929,
+      "losses": 438,
+      "stops": 420,
+      "breakout_fills": 581,
+      "within_cap": true
+    },
+    "stress": {
+      "portfolio_return_pct": 21.85,
+      "portfolio_max_dd_pct": 11.97,
+      "filled_win_rate_pct": 50.0,
+      "profit_factor": 1.03,
+      "avg_r_per_filled": 0.0162,
+      "fills": 738,
+      "losses": 369,
+      "stops": 352,
+      "breakout_fills": 473,
+      "within_cap": true
+    }
+  },
+  "perp_v1": {
+    "base": {
+      "portfolio_return_pct": 29.24,
+      "portfolio_max_dd_pct": 11.22,
+      "filled_win_rate_pct": 54.15,
+      "profit_factor": 1.258,
+      "avg_r_per_filled": 0.1235,
+      "fills": 892,
+      "losses": 409,
+      "stops": 398,
+      "breakout_fills": 598,
+      "within_cap": true
+    },
+    "stress": {
+      "portfolio_return_pct": 14.36,
+      "portfolio_max_dd_pct": 11.54,
+      "filled_win_rate_pct": 53.41,
+      "profit_factor": 1.122,
+      "avg_r_per_filled": 0.0616,
+      "fills": 925,
+      "losses": 431,
+      "stops": 417,
+      "breakout_fills": 613,
+      "within_cap": true
+    }
+  },
+  "perp_v2": {
+    "base": {
+      "portfolio_return_pct": 30.4,
+      "portfolio_max_dd_pct": 11.45,
+      "filled_win_rate_pct": 52.89,
+      "profit_factor": 1.18,
+      "avg_r_per_filled": 0.0884,
+      "fills": 866,
+      "losses": 408,
+      "stops": 395,
+      "breakout_fills": 538,
+      "within_cap": true
+    },
+    "stress": {
+      "portfolio_return_pct": 12.3,
+      "portfolio_max_dd_pct": 11.95,
+      "filled_win_rate_pct": 50.74,
+      "profit_factor": 1.005,
+      "avg_r_per_filled": 0.0025,
+      "fills": 609,
+      "losses": 300,
+      "stops": 289,
+      "breakout_fills": 390,
+      "within_cap": true
+    }
+  },
+  "sha256": "dfd7b4351039f4b3ef0b2aebe76589bb18af18eb78705b5b496fa3753fcdb2ef"
+}

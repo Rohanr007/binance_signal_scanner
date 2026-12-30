@@ -201,13 +201,18 @@ def main():
     meta = next(v for v in reg["versions"] if v["version"] == reg["active_version"])
     cutoff = max(int(meta["holdout_start_ts"]), end+192*HOUR)
     records, _, _ = load_spot_lake_and_build_records(years=10, use_rest_tail=False,
-                                                       research_levels=True, tp1_r=1.2)
+                                                       research_levels=True, include_retests=True, tp1_r=1.2)
     records = [r for r in records if entry_grade(r["score"])]
     scores = model.xgb.predict_raw_batch(np.array([r["feat"] for r in records]))
     if not np.isfinite(scores).all():
         raise ValueError("Nonfinite baseline")
     for r, score in zip(records, scores, strict=True):
         r["edge"] = float(score)
+    from guard2_review import evaluate
+    guard2 = evaluate(records, BinanceVisionDataLake(market="spot", use_rest_tail=False),
+                      BinanceVisionDataLake(lake_dir=Path("futures_archive"), market="futures", use_rest_tail=False),
+                      end, cutoff)
+    records = [r for r in records if r["setup"] != "Breakout Retest"]
     pool = [r for r in records if (r["entry_ts"] < end-192*HOUR and r["setup"] == BREAKOUT)
             or (r["entry_ts"] >= cutoff and r["edge"] >= MIN_ENTRY_R)]
     pairs = paired(pool, BinanceVisionDataLake(lake_dir=Path("futures_archive"), market="futures", use_rest_tail=False),
@@ -223,7 +228,7 @@ def main():
                     perp_only=sum(n["filled"] and not s["filled"] for s,n,_,_ in test),
                     spot_only=sum(s["filled"] and not n["filled"] for s,n,_,_ in test))
     print("COVERAGE", json.dumps(coverage), flush=True)
-    report = dict(coverage=coverage, promotion=False, policies={})
+    report = dict(guard2=guard2, coverage=coverage, promotion=False, policies={})
     from breakout_context import context
     policies = plans(dev, test)
     counts, extra = context(test, BinanceVisionDataLake(market="spot", use_rest_tail=False))

@@ -128,6 +128,21 @@ VECTOR Arena records daily realized modeled P&L sensitivity to 5, 20 and 50 hypo
 
 Method reference · [Quant Trading Math](https://github.com/51bodila/quant-trading-math), levels 3, 8, 9 and 10. Calculations run locally using existing scanner dependencies.
 
+### VECTOR Guard 2.0 forward evaluation
+
+The December 29 Guard remains Champion. Guard 2.0 records forecasts on the same eligible volume breakouts and first retests without changing alerts or risk. Its 80 trees use 41 inputs including timeframe, retest status, hourly volatility regime, directional tail losses and autocorrelation. Training used 11,645 breakouts and 60 retests. A later block of 2,972 fills calibrated the loss estimate after a 192-hour embargo.
+
+[Paired historical replay](models/guard2_report.json) across 6,149 opportunities from October 25, 2025 through November 28, 2026 UTC. Both policies use the same entry scorer, risk rules and 0.75R adverse movement limit. Stress adds 0.05R in costs per fill. These simulations isolate the filter and do not reproduce every live ranking or fill.
+
+| Market and model | Fills | Return | Max drawdown | Mean net R | Stress return | Stress drawdown |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Spot Guard | 946 | 40.01% | 11.33% | 0.1195 | 15.64% | 11.96% |
+| Spot Guard 2.0 | 929 | 40.58% | 10.94% | 0.1046 | 21.85% | 11.97% |
+| Futures Guard | 892 | 29.24% | 11.22% | 0.1235 | 14.36% | 11.54% |
+| Futures Guard 2.0 | 866 | 30.40% | 11.45% | 0.0884 | 12.30% | 11.95% |
+
+Adverse movement error fell from 0.2991R to 0.2909R over 2,283 filled futures examples, including only five retests. Loss probability scored worse than a constant baseline (Brier 0.2508 vs 0.2499, lower is better). Stressed futures expectancy fell from 0.0616R to 0.0025R. The candidate remains experimental. Arena compares resolved paired opportunities, including setups the Champion declined. Promotion still requires forward validation, input stability, walk-forward checks and drawdown within 12%.
+
 ### VECTOR Guard
 
 VECTOR Guard combines the VECTOR Edge XGBoost score with an adverse movement filter. VECTOR Confluence 1.1 adds first retests and context ranking. Its release number tracks the decision rules separately from the model weights. Future training includes eligible retests using their defended limit. Historical comparison datasets keep their original scope.
