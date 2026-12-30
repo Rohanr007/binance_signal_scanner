@@ -27,6 +27,7 @@ import arena
 import ridge_shadow
 import paper_review
 import chart_read
+import vector_quant
 import market_context
 from decision_review import evidence, priority as context_priority
 from collections import Counter
@@ -1339,6 +1340,8 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
     }
     if getattr(sig, "confirmations", None) is not None:
         rec["confirmations"] = sig.confirmations
+    if getattr(sig, "_quant", None):
+        rec["quant_v1"] = dict(sig._quant)
     if getattr(sig, "_valuation", None):
         rec["valuation_v1"] = sig._valuation
     if sig.model_version == MAE_VERSION and finite_real(sig.mae_r):
@@ -1973,6 +1976,7 @@ def scan_market_once(
                 logger.warning("Context study unavailable", exc_info=True)
                 sig._context = None
         _finalize_margin(sig, cd)
+        sig._quant = vector_quant.execution(sig, cd)
         if claims is not None and sig.ml_active and finite_real(sig.expected_r):
             try:
                 paper_candidates.append(_build_ledger_dict(sig, wall_start))
@@ -2022,7 +2026,20 @@ def scan_market_once(
     tg_send_ms = 0.0
     close_to_tg_ms = 0.0
 
-    for sig in ranked_stage2:
+    positions = [(r.get("sym"), r.get("dir")) for r in state.get("__ledger__", [])
+                 if isinstance(r, dict) and r.get("status", "OPEN") == "OPEN"]
+    histories = {}
+    pending = ranked_stage2.copy()
+    if pending:
+        for sym in locked_symbols | {s.symbol for s in pending}:
+            try:
+                histories[sym] = vector_quant.history(data_cache.get((sym, "1h")), wall_start)
+            except (KeyError, ValueError, TypeError, OverflowError, AttributeError):
+                logger.warning("Hourly quant history unavailable for %s", sym)
+    while pending:
+        sig = vector_quant.choose(pending, positions, histories, _priority)
+        pending.pop(next(i for i, item in enumerate(pending) if item is sig))
+        sig._quant.update(vector_quant.features(histories.get(sig.symbol), sig.direction))
         if len(selected) >= MAX_ALERTS_PER_SCAN:
             if _record_shadow_entry(state, sig, wall_start, "max_alerts_cap"):
                 state_changed = True
@@ -2048,6 +2065,9 @@ def scan_market_once(
         if veto:
             logger.warning("Final entry check blocked delivery")
             continue
+        quant_line = vector_quant.note(sig._quant)
+        if quant_line:
+            sig.derivatives_block += "\n" + quant_line
         card = format_signal_card(sig)
         markup = build_signal_reply_markup(sig.symbol)
         _local_preview(card, send_telegram)
@@ -2090,6 +2110,7 @@ def scan_market_once(
             _record_ledger_entry(state, sig, sent_at, delivered=send_telegram)
             reserved_dirs.append(sig.direction)
             reserved_risks.append(eff_risk)
+            positions.append((sig.symbol, sig.direction))
             selected.append(sig)
             sent_count += 1
             state_changed = True
@@ -2220,6 +2241,7 @@ def scan_market_once(
                 rivals.append((ridge_shadow.NAME, ridge_snapshot[1], MIN_ENTRY_R))
             pairs = arena.scoreboard(cohort_state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
             report = dict(policy=LIVE_POLICY, pairs=pairs, context=arena.diagnostics(matured))
+            report["quant"] = vector_quant.evidence(cohort_state.get("__ledger__", []), wall_start, ENGINE_RELEASE)
             logger.info("B floor 70 | forward research %s", json.dumps(report, allow_nan=False))
             if report != state.get(arena.KEY):
                 state[arena.KEY] = report
