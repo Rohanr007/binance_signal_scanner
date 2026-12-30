@@ -177,7 +177,8 @@ def _build_breadth_series(data: dict[tuple[str, str], pd.DataFrame], symbols: li
             continue
         hs = h[["timestamp", "close"]].sort_values("timestamp").copy()
         he20, he50 = ema(hs["close"], 20), ema(hs["close"], 50)
-        hs[s] = (he20 > he50).astype(float)
+        hs[s] = np.where(he20 > he50, 1., np.where(he20 < he50, 0., .5))
+        hs.loc[~(he20.notna() & he50.notna()), s] = np.nan
         hs["timestamp"] = pd.to_datetime(hs["timestamp"], utc=True) + pd.Timedelta(hours=4)
         frames.append(hs[["timestamp", s]].set_index("timestamp"))
     if not frames:
@@ -647,13 +648,13 @@ def merge_confluence_records(
             if scores is not None:
                 out_scores.append(float(scores[k1]))
         else:
-            best_k = max(
-                idxs,
-                key=lambda k: (
-                    float(scores[k]) if scores is not None else float(records[k]["score"]),
-                    float(records[k]["score"]),
-                ),
-            )
+            def rank(k):
+                return (float(scores[k]) if scores is not None else float(records[k]["score"]),
+                        float(records[k]["score"]))
+            best_k = max(idxs, key=rank)
+            if any(records[k]["dir"] != records[best_k]["dir"] and rank(k) == rank(best_k)
+                   for k in idxs):
+                continue
             out_recs.append(records[best_k])
             if scores is not None:
                 out_scores.append(float(scores[best_k]))
@@ -692,13 +693,14 @@ def run_portfolio_simulation(
         }
 
     recs_m, scores_m = merge_confluence_records(elig_recs, elig_scores)
-    order = sorted(
-        range(len(recs_m)),
-        key=lambda idx: (
-            recs_m[idx]["entry_ts"],
-            -(float(scores_m[idx]) if scores_m is not None else float(recs_m[idx]["score"])),
-        ),
-    )
+    swings = {(r["entry_ts"], r["symbol"], r["dir"]):
+              (r, float(elig_scores[i]) if elig_scores is not None else float(r["score"]))
+              for i, r in enumerate(elig_recs) if r.get("tf") == "4h"}
+    # A rejected combined plan can release its independently eligible swing
+    # for ranking at the same timestamp, using the swing's own score and exit.
+    order = [(r["entry_ts"], -(float(scores_m[i]) if scores_m is not None else float(r["score"])), i)
+             for i, r in enumerate(recs_m)]
+    heapq.heapify(order)
     # Active positions min-heap of (exit_ts, symbol, direction, r_val, risk_frac)
     active_heap: list[tuple[int, str, str, float, float]] = []
     daily_r: dict[int, float] = defaultdict(float)
@@ -709,7 +711,8 @@ def run_portfolio_simulation(
     day_ns = 86_400 * 1_000_000_000
 
     batch_ts, batch_size = None, 0
-    for idx in order:
+    while order:
+        _, _, idx = heapq.heappop(order)
         rec = recs_m[idx]
         et = int(rec["entry_ts"])
         xt = int(rec["exit_ts"])
@@ -748,6 +751,11 @@ def run_portfolio_simulation(
                 open_pre_tp1_risks=open_risks,
             )
             if not ok:
+                fallback = swings.get((et, sym, rec["dir"])) if tf_k == "1h+4h" else None
+                if fallback:
+                    swing, rank_score = fallback
+                    heapq.heappush(order, (et, -rank_score, len(recs_m)))
+                    recs_m.append(swing)
                 continue
         else:
             eff_risk = cfg.risk_per_trade_4h_pct if tf_k == "4h" else cfg.risk_per_trade_pct

@@ -108,6 +108,16 @@ The terminal shows VECTOR Guard as Champion and VECTOR Edge as the primary Chall
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
+### VECTOR Confluence 1.3 · Direction and risk
+
+- Flat 4H EMA trends give half a vote to each side. The scanner skips stale 4H breadth inputs. The 4H setup uses the latest complete UTC day assembled from six closed candles. Missing daily context is neutral.
+- The same score rule applies to longs and shorts. Opposing setups with equal final priority are withheld. Volatility is checked before display rounding.
+- If a combined 1H and 4H plan cannot fit the portfolio budget, an independently qualified, aligned 4H setup can compete at its own entry, stop, score and smaller risk. The scanner rechecks the portfolio before delivery. Exposure caps, the daily loss stop and the 12% modeled drawdown ceiling are unchanged.
+- VECTOR Guard retains the 0.75R adverse movement cutoff and +0.010R minimum predicted net return. Scan logs count otherwise positive breakout forecasts rejected between 0.75R inclusive and 0.80R exclusive by side. These counts cannot authorize entries.
+- There is no mandatory wait after a position resolves. Duplicate decisions and unresolved symbols stay locked. The 48-hour 1H and 192-hour 4H windows limit holding time. The separate 192-hour training embargo keeps validation samples away from training outcomes. A training-only 1H run uses 48 hours.
+
+Model weights and fingerprints are unchanged. Earlier replay results do not establish the performance of this release.
+
 ### VECTOR Confluence 1.2 · Quantitative ranking
 
 For candidates in the same 0.02R score band with equal confirmations, VECTOR first prefers a setup whose signed hourly returns have less than 0.80 correlation with every reserved position. It then compares predicted R after an additional half-spread stress using OKX swap quotes. Both comparisons require data for all peers. Missing observations disable that comparison. Selection updates after each reservation. Original model scores, grade gates and wallet limits remain unchanged.
