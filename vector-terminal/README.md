@@ -19,3 +19,7 @@ The terminal is read-only and cannot send Telegram alerts, dispatch scans, place
 ### Last entry scan
 
 The terminal shows the latest published entry window, including scans with zero alerts. Expand it to see why checks stopped. One symbol can contribute a 1H and a 4H check. The public projection includes aggregate counts and scan time only. Eligible first retests can reach Telegram. Separate paper observations never count as delivered trades. The public build uses the fixture adapter. Production coin artwork and the private ledger adapter remain on the edge.
+
+### VECTOR Guard 2.0
+
+Arena compares the December 29 Guard with a candidate trained on volume breakouts and first retests. The comparison uses resolved fills with both forecasts recorded before the outcome. Each side counts the fills it would accept. These totals can differ from delivered signals. The candidate has no authority over alerts or sizing.

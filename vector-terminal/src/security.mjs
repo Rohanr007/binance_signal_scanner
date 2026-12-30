@@ -69,7 +69,7 @@ export function publicArena(report){
   if(s.fills&&(!Number.isFinite(s.mean)||Math.abs(s.mean)>1000))return null;
   return {fills:s.fills,wins:s.wins,mean:s.fills?s.mean:null};
  };
- for(const key of ["ensemble","lgbm","xgb","linear","ridge_refit","mlp","tcn"]){
+ for(const key of ["ensemble","lgbm","xgb","linear","ridge_refit","mlp","tcn","guard2"]){
   const x=report?.pairs?.[key], live=side(x?.live),candidate=side(x?.candidate);
   if(live&&candidate)pairs[key]={live,candidate};
  }

@@ -57,9 +57,9 @@ async function refresh(manual=false){
   const next=await res.json();
   if(!res.ok||!next.account||!Array.isArray(next.trades))throw Error("Ledger unavailable");
   const isFirst=data===null,newIds=next.trades.filter(x=>!previousIds.has(x.id));previousIds=new Set(next.trades.map(x=>x.id));
-  const oldSignature=data?JSON.stringify([data.account,data.trades,data.arena?.policy]):"";
+  const oldSignature=data?JSON.stringify([data.account,data.trades,data.arena]):"";
   data=next;renderScan(next.scan);loadError=false;updateFeedStatus();renderArena();
-  if(oldSignature!==JSON.stringify([data.account,data.trades,data.arena?.policy])){render();if(!isFirst&&newIds.length)toast(newIds.length+" new Telegram-confirmed setup"+(newIds.length===1?"":"s"))}
+  if(oldSignature!==JSON.stringify([data.account,data.trades,data.arena])){render();if(!isFirst&&newIds.length)toast(newIds.length+" new Telegram-confirmed setup"+(newIds.length===1?"":"s"))}
   if(!data.feed?.lastSuccess||data.feed?.status==="degraded"){
    $("warning").textContent=data.feed?.lastSuccess?"The source could not be refreshed. The last verified ledger remains visible; outcomes may be delayed.":"The first verified synchronization is pending. No trades will be displayed until the source is validated.";
    $("warning").classList.remove("hidden");
@@ -208,7 +208,7 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket(
 if("ResizeObserver" in window){let chartWidth=0;new ResizeObserver(()=>{const w=$("equityChart").clientWidth;if(w!==chartWidth){chartWidth=w;renderChart()}}).observe($("equityChart"))}else window.addEventListener("resize",renderChart);
 refresh();updateClock();setInterval(updateClock,1000);setInterval(()=>{if(!document.hidden)refresh()},15000);
 
-const modelNames={xgb:"VECTOR Edge",ensemble:"LGB + XGB",lgbm:"LightGBM",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
+const modelNames={guard2:"VECTOR Guard 2.0",xgb:"VECTOR Edge",ensemble:"LGB + XGB",lgbm:"LightGBM",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
 function renderArena(){
  const a=data?.arena, pick=$("opponent"), keys=Object.keys(modelNames).filter(k=>a?.pairs?.[k]);
  const mae=a?.policy==="mae-12-v1", active=mae||a?.policy==="xgb-12-v1";
@@ -247,7 +247,7 @@ function renderArena(){
  const n=Math.min(pair.live.fills,pair.candidate.fills);
  $("reviewProgress").value=Math.min(20,n);
  put("reviewStatus",n<20?"Collecting evidence · "+n+" / 20 fills on the smaller side":"Both models have 20+ fills · further checks required");
- put("learning",Number.isInteger(a.matured)?"VECTOR Context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
+ put("learning",pick.value==="guard2"?"Shadow evaluation · Only matched, filled breakouts and first retests. Guard 2.0 has no control over alerts or position sizing.":Number.isInteger(a.matured)?"VECTOR Context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
 }
 $("opponent").addEventListener("change",renderArena);
 

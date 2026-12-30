@@ -85,3 +85,14 @@ test("scan summary allows counts only and rejects inconsistent input",async()=>{
  for(const bad of [null,{}, {...row,sent:2},{...row,at:Infinity},{...row,shortlisted:-1},
                     {...row,counts:{evaluated:"NaN"}}])assert.equal(publicScan(bad),null);
 });
+
+test("Guard 2.0 only exposes validated aggregate comparisons",async()=>{
+ const {publicArena}=await import("../src/security.mjs");
+ const stats={fills:1,wins:0,mean:-1};
+ const live={...stats,features:[1,2]};
+ const candidate={fills:0,wins:0,mean:null};
+ const report={policy:"mae-12-v1",pairs:{guard2:{live,candidate}}};
+ assert.deepEqual(publicArena(report).pairs.guard2,{live:stats,candidate});
+ candidate.wins=1;
+ assert.equal(publicArena(report),null);
+});
