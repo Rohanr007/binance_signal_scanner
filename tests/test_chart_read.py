@@ -234,5 +234,13 @@ def test_quant_scan_to_mock_delivery(side, tmp_path, monkeypatch):
     monkeypatch.setattr(bot,"send_telegram_alert",lambda token,chat,card,**kw:cards.append(card) or True)
     bot.scan_market_once(symbols=["TEST","OTHER"],timeframes=["1h"],state_path=tmp_path/"state.json",
                          token="",chat_id="",send_telegram=True)
+    # The real Guard 2 snapshot vetoes this long while the old Guard accepts it.
+    if side == 1:
+        assert not cards and not state["__ledger__"]
+        row = state["__shadow_ledger__"][0]
+        assert row["mae_r"] >= .75 > row["guard1_challenger"]["mae"]
+        assert row["shadow_reason"] == "ml_gate:adverse_move"
+        return
+    assert "VECTOR Guard 2.0" in cards[0]
     assert len(cards)==1 and "Spread stress" in cards[0] and "Breakout Retest" in cards[0]
     assert "es95_pct" in state["__ledger__"][0]["quant_v1"]

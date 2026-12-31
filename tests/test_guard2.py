@@ -33,13 +33,13 @@ def test_portable_regression_and_calibration():
 
 def test_only_exact_resolved_pairs_count():
     import guard2_shadow as g
-    obs = dict(seen=100, snapshot=g.SHA, mae=.72, loss_probability=.3)
+    obs = dict(seen=100, snapshot=g.LEGACY_FP, mae=.72, loss_probability=.3)
     row = dict(sym="ETHUSDT", tf="1h", bar_ts="a", dir="LONG",setup=TYPES[1], grade="A",
                full_minutes_only=True, status="WIN2", filled=True, resolved_at=300,
                sent_at=105, model_version=g.MAE_VERSION, model_fingerprints={"mae":g.MAE_FP},
                model_gates={"mae":False}, model_preds={"mae":.04,"xgb":.04}, expected_r=.04,
-               tp1_r=1.2, r=1.5, mae_r=.75, guard2_observation=obs)
-    rows=[row,dict(row,tf="4h",guard2_observation=dict(obs,snapshot="other")),
+               tp1_r=1.2, r=1.5, mae_r=.75, guard1_challenger=obs)
+    rows=[row,dict(row,tf="4h",guard1_challenger=dict(obs,snapshot="other")),
           dict(row,bar_ts="b",status="OPEN"),dict(row,bar_ts="c",filled=False),
           dict(row,bar_ts="d",model_gates={"mae":True}),dict(row,bar_ts="e",rule_vetoed=True)]
     state={"__ledger__":rows,"__shadow_ledger__":[row]}
@@ -65,11 +65,11 @@ def test_observer_never_changes_eligibility(monkeypatch):
     sig=SimpleNamespace(model_version=g.MAE_VERSION,setup_type=TYPES[0],timeframe="1h",
                         direction="SHORT",mae_r=.8,expected_r=.02,model_preds={"mae":.02},
                         model_gates={"mae":False})
-    monkeypatch.setattr(g,"history",lambda *_:np.random.default_rng(3).normal(0,.01,168))
-    snap=dict(features=SCHEMA,trees=[.05],base=.1,calibration=[0,1])
-    obs=g.observe(snap,sig,np.zeros(36),None,100)
+    sig._loss_probability = .42
+    snap=dict(features=FEATURE_NAMES,trees=[.05],base=.1,calibration=[0,1])
+    obs=g.observe(snap,sig,np.zeros(36),100)
     assert obs["mae"]<.75 and sig.model_gates=={"mae":False} and sig.mae_r==.8
-    assert g.observe(None,sig,np.zeros(36),None,100) is None
+    assert g.observe(None,sig,np.zeros(36),100) is None
 
 
 def test_pinned_snapshot_scores_both_setup_types():

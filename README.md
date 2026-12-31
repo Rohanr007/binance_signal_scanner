@@ -78,8 +78,8 @@ The public scanner is the only production Telegram sender. The terminal never di
 | --- | --- |
 | **Alerts** | LONG and SHORT with spot-reference candles, funding source shown on the card |
 | **Decision engine** | VECTOR Confluence |
-| **Live Champion** | VECTOR Guard · `v20261229-mae12` · operator selection under forward validation |
-| **Primary Challenger** | VECTOR Edge (XGBoost) · `v20261225_0929-xgb12` · independent paper tracking only |
+| **Live Champion** | VECTOR Guard 2.0 · `v20261231-guard2` · operator selection under forward validation |
+| **Primary Challenger** | VECTOR Guard 1.0 · `v20261229-mae12` · observation only |
 | **Registered comparison** | `v20261225_0929` · LightGBM and XGBoost ensemble · 1.5R first target |
 | **Monitoring** | One-minute candle replay, setup warnings and persistent delivery receipts |
 | **Research only** | Independent spot BUY and SELL exits, native USD-M LONG and SHORT models |
@@ -104,7 +104,7 @@ On a 4H card, BTC 1D and BTC 4H compare the 20 and 50 exponential moving average
 
 ## Forward model comparisons
 
-The terminal shows VECTOR Guard as Champion and VECTOR Edge as the primary Challenger. Matched comparisons use setups scored by both models with frozen weights. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
+The terminal shows VECTOR Guard 2.0 as Champion and the December 29 Guard as the primary Challenger. Matched comparisons use setups scored by both models with frozen weights. It includes eligible shadow observations. Each side chooses its own entries, so fill counts can differ. The 20-fill minimum for each side is one requirement for a review. The scoreboard cannot replace the Champion.
 
 A candidate can also qualify with one material economic improvement and a win rate at least two percentage points higher if no other measured return, expectancy, profit factor, Sharpe or drawdown worsens in the matched comparison. The standard profitability, stressed-cost, drift, walk-forward and forward evidence checks still apply. Weekly scheduled research runs in dry-run mode.
 
@@ -128,9 +128,11 @@ VECTOR Arena records daily realized modeled P&L sensitivity to 5, 20 and 50 hypo
 
 Method reference · [Quant Trading Math](https://github.com/51bodila/quant-trading-math), levels 3, 8, 9 and 10. Calculations run locally using existing scanner dependencies.
 
-### VECTOR Guard 2.0 forward evaluation
+### VECTOR Guard 2.0 production policy
 
-The December 29 Guard remains Champion. Guard 2.0 records forecasts on the same eligible volume breakouts and first retests without changing alerts or risk. Its 80 trees use 41 inputs including timeframe, retest status, hourly volatility regime, directional tail losses and autocorrelation. Training used 11,645 breakouts and 60 retests. A later block of 2,972 fills calibrated the loss estimate after a 192-hour embargo.
+On December 31, 2026 (IST), the operator selected Guard 2.0 before 20 matched forward outcomes. This one-time exception does not change future promotion rules. The 12% modeled drawdown ceiling, sizing, grades and exits remain in force. Guard 2.0 checks volume breakouts and first retests. Missing or incomplete hourly history blocks these entries. Loss probabilities are diagnostic only. The December 29 model scores the same opportunities independently. VECTOR Edge still supplies the entry score.
+
+Guard 2.0’s 80 trees use 41 inputs including timeframe, retest status, hourly volatility regime, directional tail losses and autocorrelation. Training used 11,645 breakouts and 60 retests. A later block of 2,972 fills calibrated the loss estimate after a 192-hour embargo.
 
 [Paired historical replay](models/guard2_report.json) across 6,149 opportunities from October 25, 2025 through November 28, 2026 UTC. Both policies use the same entry scorer, risk rules and 0.75R adverse movement limit. Stress adds 0.05R in costs per fill. These simulations isolate the filter and do not reproduce every live ranking or fill.
 
@@ -141,9 +143,9 @@ The December 29 Guard remains Champion. Guard 2.0 records forecasts on the same 
 | Futures Guard | 892 | 29.24% | 11.22% | 0.1235 | 14.36% | 11.54% |
 | Futures Guard 2.0 | 866 | 30.40% | 11.45% | 0.0884 | 12.30% | 11.95% |
 
-Adverse movement error fell from 0.2991R to 0.2909R over 2,283 filled futures examples, including only five retests. Loss probability scored worse than a constant baseline (Brier 0.2508 vs 0.2499, lower is better). Stressed futures expectancy fell from 0.0616R to 0.0025R. The candidate remains experimental. Arena compares resolved paired opportunities, including setups the Champion declined. Promotion still requires forward validation, input stability, walk-forward checks and drawdown within 12%.
+Adverse movement error fell from 0.2991R to 0.2909R over 2,283 filled futures examples, including only five retests. Loss probability scored worse than a constant baseline (Brier 0.2508 vs 0.2499, lower is better). Stressed futures expectancy fell from 0.0616R to 0.0025R. Live profitability is unproven. Arena compares resolved paired opportunities, including setups the Champion declined. Future promotion still requires forward validation, input stability, walk-forward checks and drawdown within 12%.
 
-### VECTOR Guard
+### December 29 Guard benchmark (historical)
 
 VECTOR Guard combines the VECTOR Edge XGBoost score with an adverse movement filter. VECTOR Confluence 1.1 adds first retests and context ranking. Its release number tracks the decision rules separately from the model weights. Future training includes eligible retests using their defended limit. Historical comparison datasets keep their original scope.
 
@@ -168,13 +170,13 @@ A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/a
 | Registered ensemble, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
 | XGBoost, B or better, first target at 1.2R | 1,067 | 52.48% | +0.1033 | 1.210 | +41.51% | 11.10% | +22.31% |
 
-The former XGBoost Champion now runs as the primary Challenger. Forward profitability remains unproven.
+The December 29 Guard now runs as the primary Challenger. Forward profitability remains unproven.
 
 **New signals** take 50% at 1.2R and 50% at 2.5R. The stop moves to entry on the bar after the first target. The 3.5R level is a reference only. Each row keeps its own first target through final settlement. Earlier positions keep 1.5R. All open exposure and historical drawdown still count.
 
 The terminal compares matched forecasts under the current policy fingerprint. VECTOR Guard and VECTOR Edge also maintain independent simulation books with 1.2R first targets. Existing open trades retain their original terms and stay in portfolio totals. A separate simulation study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
 
-**Rollback** requires changing `LIVE_POLICY` in `production_policy.py` to `"xgb-12-v1"` for the previous Champion or `"registered"` for the original ensemble and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
+**Rollback** to the December 29 policy requires reverting this release through review, preserving both ledgers. An alternative emergency switch requires changing `LIVE_POLICY` in `production_policy.py` to `"xgb-12-v1"` for VECTOR Edge or `"registered"` for the original ensemble and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
 
 ### Context study
 
