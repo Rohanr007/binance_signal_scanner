@@ -94,17 +94,40 @@ def books(rows, swap, now):
     return out
 
 
+def _history(frame, expected):
+    """Match the latest closed window exactly, allowing a forming candle."""
+    if frame is None or len(frame) < len(expected):
+        return None
+    end = len(frame)
+    last = frame.timestamp.iloc[-1]
+    if last > expected[-1]:
+        if last != expected[-1] + expected.freq:
+            return None
+        end -= 1
+    if end < len(expected):
+        return None
+    history = frame.iloc[end-len(expected):end]
+    if pd.DatetimeIndex(history.timestamp).equals(expected):
+        return history
+    return None
+
+
+def _expected(now, tf, count):
+    end = pd.Timestamp(now, unit="s", tz="UTC").floor(tf)
+    return pd.date_range(end=end, periods=count+1, freq=tf)[:-1]
+
+
 def quality(frame, spot, swap, now):
+    history = _history(frame, _expected(now, "1h", 672))
+    return _quality(history, spot, swap) if history is not None else None
+
+
+def _quality(history, spot, swap):
     """Use closed hours for history and current executable quotes for costs."""
     mid, spread, depth, turnover = spot
     mark, perp_spread, perp_depth, perp_turnover = swap
     if (spread > 20 or perp_spread > 15 or abs(mark/mid-1) > .025
             or min(depth, perp_depth) < 20 or min(turnover, perp_turnover) < 1e6):
-        return None
-    end = pd.Timestamp(int(now//3600)*3600, unit="s", tz="UTC")
-    history = frame[frame.timestamp < end].tail(672)
-    if len(history) != 672 or not pd.DatetimeIndex(history.timestamp).equals(
-            pd.date_range(end=end-pd.Timedelta(hours=1), periods=672, freq="h")):
         return None
     values = history[["quote_volume", "close", "trades"]].to_numpy(dtype=float)
     if not np.isfinite(values).all() or (values <= 0).any():
@@ -114,27 +137,33 @@ def quality(frame, spot, swap, now):
     low = np.quantile(vol, .1)
     returns = np.diff(np.log(price))
     spikes = max(abs(returns[-24:]))
-    if (typical < 25000 or low < 5000 or np.median(trades) < 100
+    activity = np.median(trades)
+    if (typical < 25000 or low < 5000 or activity < 100
             or spikes > .15 or turnover > 12*24*typical or abs(mid/price[-1]-1) > .1):
         return None
     # Limit the influence of any one ticker or a short-lived volume burst.
-    return (typical, low, np.median(trades), perp_turnover, min(depth, perp_depth),
+    return (typical, low, activity, perp_turnover, min(depth, perp_depth),
             -spread, -perp_spread, -spikes, -abs(mark/mid-1))
 
 
 def select(cache, spots, swaps, now, prior=(), *, reserve=0):
     observed = POOL.intersection(spots, swaps)
-    covered = [s for s in sorted(observed) if (s, "1h") in cache]
-    if len(covered) < .75*len(POOL):
-        raise ValueError(f"insufficient paired coverage {len(covered)}/{len(POOL)}")
+    expected = _expected(now, "1h", 672)
+    covered = 0
     features = {}
-    for s in covered:
+    for s in sorted(observed):
         try:
-            row = quality(cache[s, "1h"], spots[s], swaps[s], now)
+            history = _history(cache.get((s, "1h")), expected)
+            if history is None:
+                continue
+            covered += 1
+            row = _quality(history, spots[s], swaps[s])
             if row and np.isfinite(row).all():
                 features[s] = row
         except (ValueError, AttributeError, KeyError, TypeError, OverflowError):
             continue
+    if covered < .75*len(POOL):
+        raise ValueError(f"insufficient paired coverage {covered}/{len(POOL)}")
     if len(features) < 25:
         raise ValueError(f"only {len(features)} eligible markets")
     ranks = pd.DataFrame.from_dict(features, orient="index").rank(pct=True)
@@ -142,7 +171,7 @@ def select(cache, spots, swaps, now, prior=(), *, reserve=0):
     # A small retention margin never overrides a failed eligibility check.
     ordered = sorted(features, key=lambda s: (-(scores[s]+.025*(s in prior)), s))
     chosen = ordered[:LIMIT+reserve]
-    return dict(at=int(now), covered=len(covered), eligible=len(features), symbols=chosen,
+    return dict(at=int(now), covered=covered, eligible=len(features), symbols=chosen,
                 scores={s:round(float(scores[s]), 5) for s in chosen})
 
 
@@ -161,10 +190,10 @@ async def _hourly():
 
 
 def refresh(start, prior):
-    cache = asyncio.run(_hourly())
     with ThreadPoolExecutor(max_workers=2) as pool:
         spot = pool.submit(_get, PUBLIC_SPOT_API_URL+"/api/v3/ticker/24hr")
         perp = pool.submit(_get, "https://www.okx.com/api/v5/market/tickers?instType=SWAP")
+        cache = asyncio.run(_hourly())
         spot_rows, swaps = spot.result(), perp.result()
     now = time.time()
     if swaps.get("code") != "0" or int(start//3600) != int(now//3600):
@@ -173,33 +202,38 @@ def refresh(start, prior):
     return report, cache
 
 
-def ready(cache, symbol, now):
+def _windows(now):
+    return (("1h", _expected(now, "1h", 672)), ("4h", _expected(now, "4h", 336)))
+
+
+def ready(cache, symbol, now, windows=None):
     """Leave enough contiguous data for the daily bias derived from 4H."""
-    for tf, step, count in (("1h", 3600, 672), ("4h", 14400, 336)):
-        frame = cache.get((symbol, tf))
-        if frame is None:
-            return False
-        end = pd.Timestamp(int(now//step)*step, unit="s", tz="UTC")
-        closed = frame[frame.timestamp < end].tail(count)
-        if not pd.DatetimeIndex(closed.timestamp).equals(pd.date_range(
-                end=end-pd.Timedelta(seconds=step), periods=count, freq=tf)):
+    for tf, expected in (windows or _windows(now)):
+        closed = _history(cache.get((symbol, tf)), expected)
+        if closed is None:
             return False
         prices = closed[["open", "high", "low", "close", "volume"]].to_numpy(dtype=float)
         if not np.isfinite(prices).all() or (prices <= 0).any():
             return False
+        opening, high, low, close, _ = prices.T
+        if (low > np.minimum(opening, close)).any() or (high < np.maximum(opening, close)).any():
+            return False
     return True
+
 
 def finalize(report, cache, now):
     """Promote complete reserves in rank order, without loosening any gate."""
+    windows = _windows(now)
     usable = []
-    for symbol in report["symbols"]:
+    for checked, symbol in enumerate(report["symbols"], 1):
         try:
-            if ready(cache, symbol, now):
+            if ready(cache, symbol, now, windows):
                 usable.append(symbol)
+                if len(usable) == LIMIT:
+                    break
         except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             continue
     if len(usable) < 25:
         raise ValueError(f"only {len(usable)} markets with complete timeframes")
-    chosen = usable[:LIMIT]
-    return dict(report, symbols=chosen, checked=len(report["symbols"]),
-                scores={s:report["scores"][s] for s in chosen})
+    return dict(report, symbols=usable, checked=checked,
+                scores={s:report["scores"][s] for s in usable})

@@ -19,13 +19,9 @@
 
 ---
 
-## Explore VECTOR
+VECTOR reviews 199 markets every hour and selects up to 50 for 1H and 4H signal checks. The [terminal](https://vectorobserves.pages.dev) tracks delivered setups against a modeled $10,000 portfolio. Live OKX marks are indicative. Fills and exits come from candle replay.
 
-**[VECTOR's live public terminal](https://vectorobserves.pages.dev)** brings the production scanner's Telegram-delivered signals to life as a transparent virtual portfolio. Follow modeled limit entries, stops, partial take-profits, exits and expiry as the scanner publishes its results. Monitor live indicative marks, portfolio equity and the execution journal.
-
-### VECTOR Confluence · Decision engine
-- VECTOR Guard screens 1H and 4H breakouts and first retests alongside XGBoost entry scoring.
-- Closed-candle signals, confirmed delivery and minute replay.
+[Market selection](#hourly-market-selection) · [Signal rules](#how-an-alert-qualifies) · [Risk limits](#portfolio-controls) · [Local setup](#run-safely)
 
 ### What informs a decision
 
@@ -35,29 +31,7 @@
 - **Fundamentals.** A single [CoinGecko market snapshot](https://docs.coingecko.com/demo/reference/coins-markets) supplies market cap, fully diluted valuation relative to cap, and 24-hour volume relative to cap when available. The scanner checks both provider ID and ticker and excludes snapshots over 30 minutes old. These ratios provide context only. They cannot establish token unlock dates or intrinsic value.
 - **Evidence.** The terminal's last entry scan explains the latest completed checks, even when no setup clears the rules. Open the panel for the breakdown. Missing optional data remains unavailable and cannot generate a positive vote.
 
-### Quantitative research terminal
-- Virtual $10,000 starting portfolio, equity curve, trade history and active positions.
-- Real Telegram-delivered setups only; live OKX spot reference prices.
-
-### Risk and validation
-- Win rate, profit factor, average Net-R expectancy, cumulative return and drawdown.
-- Risk-aware Champion–Challenger research with a 12% modeled admission ceiling.
-
-**This is the public-facing signal and research project, not a live brokerage account or automated order-execution service.** Live OKX spot marks are indicative; fills, costs and exits follow the scanner's modeled ledger, not exchange executions. The terminal uses Cloudflare's global edge network with layered request protection, anonymous browser sessions, minimized public data and strict browser security policies.
-
-## Public and private development
-
-### Public VECTOR
-- Open signal intelligence, reproducible research and public quantitative research terminal.
-- Production Telegram signals and read-only modeled trade tracking.
-- No automatic real orders.
-
-### Private companion project
-- Separate private strategy research, validation, backtesting and execution-development work.
-- Workstation-capable simulation-only strategy loop and isolated sandbox testing.
-- Automatic real orders deliberately disabled; live execution would require separate development, risk validation and authorization.
-
-Private source, credentials and unpublished research are not exposed by this repository. The public production workflow is independent of the private strategy loop.
+The private companion project runs separate simulations and sandbox tests. Neither project places automatic orders.
 
 ## Architecture
 
@@ -94,7 +68,7 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 At each fresh hourly entry window, [VECTOR](universe_live.py) ranks up to **50 USDT pairs** from a reviewed pool of 199 Binance spot and perpetual markets with corresponding OKX swaps (31 December 2026). Membership changes automatically within that pool. New listings require identity and contract checks before admission. Half-hour monitoring continues independently, including trades that leave the shortlist. Explicit `--symbols` runs use the requested list.
 
-The selector uses 28 complete days of hourly spot history and fresh Binance spot and OKX swap quotes. It rejects missing data, extreme moves, volume bursts, wide spreads and weak two-sided liquidity. Cross-sectional ranks weight typical and quiet-hour turnover (40%), trade count (8%), swap turnover (12%), top-of-book size (8%), spreads (20%), recent jumps (7%) and spot/swap divergence (5%). A 2.5 percentage point retention bonus reduces churn for eligible recent selections. Passing fewer than 50 markets leaves empty slots. Insufficient feed coverage pauses entries. Each shortlisted market still needs usable 1H and 4H history, funding and the existing model and risk checks.
+The selector uses 28 complete days of hourly spot history and fresh Binance spot and OKX swap quotes. It rejects missing data, extreme moves, volume bursts, wide spreads and weak two-sided liquidity. Cross-sectional ranks weight typical and quiet-hour turnover (40%), trade count (8%), swap turnover (12%), top-of-book size (8%), spreads (20%), recent jumps (7%) and spot/swap divergence (5%). A 2.5 percentage point retention bonus reduces churn for eligible recent selections. Passing fewer than 50 markets leaves empty slots. At least 150 markets need paired quotes and continuous hourly history. The scanner pauses new entries if fewer than 25 eligible markets have complete 1H and 4H data. Monitoring continues during a pause. Each shortlisted market still needs usable 1H and 4H history, funding and the existing model and risk checks.
 
 The selector uses explicit rules. VECTOR Guard scores trade setups downstream. The [fixed 50](config.py) remain the training and historical comparison set. Archived 5, 10, 15, 20, 30 and 50 pair liquidity screens do not reproduce live spreads, depth or hourly rotation. Earlier returns and drawdowns cannot establish performance for this selection policy.
 
@@ -153,44 +127,9 @@ Guard 2.0’s 80 trees use 41 inputs including timeframe, retest status, hourly 
 
 Adverse movement error fell from 0.2991R to 0.2909R over 2,283 filled futures examples, including only five retests. Loss probability scored worse than a constant baseline (Brier 0.2508 vs 0.2499, lower is better). Stressed futures expectancy fell from 0.0616R to 0.0025R. Live profitability is unproven. Arena compares resolved paired opportunities, including setups the Champion declined. Future promotion still requires forward validation, input stability, walk-forward checks and drawdown within 12%.
 
-### December 29 Guard benchmark (historical)
+### Historical research
 
-VECTOR Guard combines the VECTOR Edge XGBoost score with an adverse movement filter. VECTOR Confluence 1.1 adds first retests and context ranking. Its release number tracks the decision rules separately from the model weights. Future training includes eligible retests using their defended limit. Historical comparison datasets keep their original scope.
-
-The Champion retains the frozen XGBoost entry score and the +0.010R floor. For volume breakouts and first retests it also predicts the maximum adverse price move in units of initial stop risk, capped at 1R in training. A forecast of **0.75R or higher** blocks entry. Missing breakout estimates block entry. Other setups keep the previous entry rules. The threshold is a forecast filter, not a new stop or an exit instruction.
-
-The [paired replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52471063591) compared 6,127 eligible signals from 25 October 2025 through 28 November 2026 on historical USD-M perpetual candles. Each policy applied its own portfolio limits and an additional 0.05R per fill in the stress test.
-
-| Policy | Fills | Win rate | Mean net R | Profit factor | Return | Max drawdown | Stressed return |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| VECTOR Guard | 883 | 53.79% | +0.1130 | 1.235 | +29.12% | 11.22% | +12.92% |
-| VECTOR Edge | 1,029 | 52.87% | +0.0925 | 1.189 | +23.51% | 11.17% | +4.63% |
-
-This operator selection used previously examined history. The normal drawdown increased by 0.05 percentage points. Stressed drawdown was 11.54% versus 11.97%. These are simulated outcomes. Live monitoring still uses spot-reference candles. The scanner cannot confirm exchange fills. [Portable model verification](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52473459910) compares the frozen model with native predictions.
-
-### Earlier spot-reference replay
-
-A [30-pair archive replay](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52369235158) compared the same entry window from October 2025 through November 2026. Results below are cumulative portfolio simulations at standard risk. Stress charges another 0.05R per fill and reruns the exposure decisions.
-
-| Policy | Fills | Net wins | Mean net R | Profit factor | Return | Max drawdown | Stressed return |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Earlier floor of 65 | 1,071 | 46.03% | +0.0793 | 1.142 | +29.43% | 11.33% | −8.63% |
-| Registered ensemble, B or better | 989 | 45.50% | +0.0621 | 1.111 | +21.72% | 11.66% | −6.98% |
-| XGBoost, B or better, first target at 1.2R | 1,067 | 52.48% | +0.1033 | 1.210 | +41.51% | 11.10% | +22.31% |
-
-The December 29 Guard now runs as the primary Challenger. Forward profitability remains unproven.
-
-**New signals** take 50% at 1.2R and 50% at 2.5R. The stop moves to entry on the bar after the first target. The 3.5R level is a reference only. Each row keeps its own first target through final settlement. Earlier positions keep 1.5R. All open exposure and historical drawdown still count.
-
-The terminal compares matched forecasts under the current policy fingerprint. VECTOR Guard and VECTOR Edge also maintain independent simulation books with 1.2R first targets. Existing open trades retain their original terms and stay in portfolio totals. A separate simulation study compares XGBoost at 1.2R with the ensemble at 1.5R using independent exposure. Weekly registered-model evaluation retains the original 1.5R cohort. Missing or changed model fingerprints block new signals.
-
-**Rollback** to the December 29 policy requires reverting this release through review, preserving both ledgers. An alternative emergency switch requires changing `LIVE_POLICY` in `production_policy.py` to `"xgb-12-v1"` for VECTOR Edge or `"registered"` for the original ensemble and deploying through the normal reviewed workflow. Keep the ledger and original model files intact.
-
-### Context study
-
-On eligible scans, a separate model estimates net R and win probability from previously resolved, filled setups. It compares current conditions with similar past observations and halves the influence of each observation every 14 days. It abstains below 60 fills, below ten examples of either outcome or below 25 effective observations. Later results score the frozen predictions against the prior win rate using Brier loss. These forecasts cannot change entries, position sizing or promotions.
-
-Inputs include OKX top-trader positioning, taker flow, spread, basis and open interest, plus volatility, funding, BTC trend disagreement, market breadth, dollar and VIX context. Missing values have separate flags. Top-trader ratios are exchange aggregates. They do not identify wallets. Dated RSS items flag rates, policy, conflict and security topics for two hours. Coverage is incomplete. Indexed X mentions are display-only. The [tentative Fed calendar](https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm) covers decisions through January 2028 and needs review when dates change.
+[Previous benchmarks and context study](https://github.com/Rohanr007/binance_signal_scanner/blob/45ed87a293df7d675b8c5ad169df320ff6fc2c5e/README.md#december-29-guard-benchmark-historical) cover earlier model versions and fixed market lists. The current hourly selector requires separate forward validation.
 
 ### Isolated margin
 
@@ -281,19 +220,8 @@ Coverage varies with listing dates. Check dates, funding source, costs, fill cou
 
 On contiguous closed candles the scanner marks swing highs and lows after two bars of confirmation on each side. It projects unbroken rising support and falling resistance through the two most recent pivots. Alert cards show the swing direction and, when available, the trendline and nearest opposing pivot in units of initial risk. When model scores tie, aligned structure ranks ahead of mixed or opposing structure. Grade, expected return, breakout risk, freshness and portfolio limits still apply.
 
-The **Breakout Retest** signal checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. When no standard trigger wins the score comparison, a retest can enter the live shortlist at the breakout score floor. The limit sits 0.1 ATR inside the breakout side and the stop extends 0.4 ATR beyond the level or retest extreme. The signal shares the portfolio limits, funding checks, grade floor and breakout model gates. The frozen models use the breakout feature for retests. Their performance on retests is unvalidated. The independent simulation still records raw opportunities and cannot send alerts. Historical results below predate this combination.
+The **Breakout Retest** signal checks the first return to a 20-bar breakout level over the next five bars. It requires agreement between swing structure, EMA direction and higher timeframe, no opposing BTC bias, volume confirmation and a close back on the breakout side. When no standard trigger wins the score comparison, a retest can enter the live shortlist at the breakout score floor. The limit sits 0.1 ATR inside the breakout side and the stop extends 0.4 ATR beyond the level or retest extreme. The signal shares the portfolio limits, funding checks, grade floor and breakout model gates. The frozen models use the breakout feature for retests. Their performance on retests is unvalidated. The independent simulation still records raw opportunities and cannot send alerts. Historical results predate this combination.
 
 Look for `Entry decisions` in each scan log. The private ledger retains 48 recent entry-window summaries. A half-hour monitoring run is generally outside the ten-minute entry window. Early rule rejections, missing inputs, model vetoes, missed limits and portfolio restrictions have separate counters. A retest count records patterns before funding and portfolio checks.
 
-### Entry selection review · 29 December 2026
-
-[Matched replay and cost sensitivity](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52507866587) used 30 spot markets with historical funding from 25 October 2025 through 28 November 2026. The model weights and 1.2R first target stayed fixed. These observed windows are exploratory. They differ from the perpetual-candle comparison above.
-
-| Selection | Filled | Win rate | Average R | Profit factor | Modeled return | Max drawdown | Return with extra 0.05R per fill |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Existing ranking | 945 | 53.23% | 0.1220 | 1.251 | 41.68% | 11.33% | 14.51% |
-| Reconsider near-threshold pullbacks using limit room | 957 | 52.87% | 0.1135 | 1.231 | 38.46% | 11.33% | 11.91% |
-| Rank similar scores by context | 840 | 53.69% | 0.1443 | 1.299 | 45.91% | 11.33% | 8.73% |
-| Both changes | 935 | 52.73% | 0.1076 | 1.229 | 33.37% | 11.33% | 6.26% |
-
-Risk controls run again after costs, so the set of fills can change. In the later window from May 2026, the existing and context rankings both lost money under stress (−1.53% and −1.21%). The live scanner keeps the grade and model floors. Within each 0.02R band it prioritizes trend, taker flow, breadth, relative strength and funding confirmations, then exact predicted return and swing alignment. The context ranking had a lower stressed return over the full window. Below-grade pullbacks remain excluded. A separate paper pair checks the broader 0.02R ranking bands against unmodified model order using the same eligible signals, separate risk budgets and completed minutes. Neither book sends trades or promotes itself.
+[Entry selection review](https://github.com/Rohanr007/binance_signal_scanner/blob/45ed87a293df7d675b8c5ad169df320ff6fc2c5e/README.md#entry-selection-review--29-december-2026) · [Breakout replay guide](docs/DEDICATED_MARKETS.md#breakout-risk-replay)

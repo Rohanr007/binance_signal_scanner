@@ -13,7 +13,6 @@ BOOK = (100., 2., 500., 5e6)
 
 
 def frame(tf="1h"):
-    step = pd.Timedelta(tf)
     end = pd.Timestamp(NOW, unit="s", tz="UTC").floor(tf)
     return pd.DataFrame(dict(timestamp=pd.date_range(end=end, periods=700, freq=tf),
                              open=100., high=101., low=99., close=100., volume=1000.,
@@ -93,7 +92,9 @@ def test_reserve_fills_only_when_complete():
     report = dict(symbols=names, scores=dict.fromkeys(names, .7))
     cache = {(s,tf):df for s in names for tf,df in [("1h",h),("4h",four)]}
     del cache[names[0],"4h"]
-    assert live.finalize(report, cache, NOW)["symbols"] == names[1:51]
+    chosen = live.finalize(report, cache, NOW)
+    assert chosen["symbols"] == names[1:51]
+    assert chosen["checked"] == 51
     with pytest.raises(ValueError):
         live.finalize(report, {}, NOW)
 
@@ -104,3 +105,55 @@ def test_optional_valuation_batch_is_scoped_to_shortlist():
         get.return_value.status_code = 429
         assert mc.fetch_valuations(["AEROUSDT", "BTCUSDT", "FAKEUSDT"]) == {}
         assert get.call_args.kwargs["params"]["ids"] == "aerodrome-finance,bitcoin"
+
+
+def test_gapped_histories_do_not_count_towards_coverage():
+    full = frame()
+    gapped = full.drop(400)
+    cache = {(s, "1h"): full if i < 149 else gapped for i, s in enumerate(sorted(live.POOL))}
+    books = dict.fromkeys(live.POOL, BOOK)
+    with pytest.raises(ValueError, match="paired coverage 149/199"):
+        live.select(cache, books, books, NOW)
+
+
+@pytest.mark.parametrize("tf, field, value", [("1h", "low", 100.5), ("4h", "high", 99.5)])
+def test_impossible_closed_candle_rejected(tf, field, value):
+    cache = {("BTCUSDT", t): frame(t) for t in ("1h", "4h")}
+    cache["BTCUSDT", tf].loc[698, field] = value
+    assert not live.ready(cache, "BTCUSDT", NOW)
+
+
+def test_normalization_keeps_first_duplicate_and_order():
+    from data_fetcher import _normalize_df
+
+    def row(t, close):
+        return [t, "1", "3", "1", close, "42", t+999, "90", 3, "21", "45", "0"]
+
+    rows = [row(0, "1.5"), row(1000, "2.0")]
+    expected = _normalize_df(rows)
+    assert expected.close.tolist() == [1.5, 2.]
+    pd.testing.assert_frame_equal(expected, _normalize_df([*reversed(rows), row(0, "3")]))
+
+
+def test_closed_only_history_allowed_but_future_bar_rejected():
+    h = frame()
+    assert live.quality(h.iloc[:-1], BOOK, BOOK, NOW) == live.quality(h, BOOK, BOOK, NOW)
+    h.loc[699, "timestamp"] += pd.Timedelta(hours=1)
+    assert live.quality(h, BOOK, BOOK, NOW) is None
+
+
+def test_last_server_failure_does_not_sleep_or_retry():
+    import asyncio
+    from unittest.mock import MagicMock
+    import data_fetcher as fetcher
+
+    session = MagicMock()
+    session.get.return_value.__aenter__.return_value.status = 503
+    session.get.return_value.__aenter__.return_value.headers = {}
+    with patch.object(asyncio, "sleep") as sleep:
+        result = asyncio.run(fetcher._fetch_single_kline_async(
+            session, asyncio.Semaphore(1), "BTCUSDT", "1h", None,
+            fetcher.VISION_KLINES_URL, 1, 7))
+    assert result == (("BTCUSDT", "1h"), None)
+    session.get.assert_called_once()
+    sleep.assert_not_called()

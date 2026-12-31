@@ -9,7 +9,9 @@ from drift_monitor import observe_candidate
 from ml_ranker import FEATURE_NAMES, build_reference_profile
 from model_registry import GateConfig, compute_live_shadow_scoreboard, evaluate_promotion_gate
 from signal_bot import TradeSignal, format_signal_card
+from signal_core import simulate_trade_path
 from train_ml import (
+    _outcome_coverage,
     _prepare_funding_features,
     compute_sample_weights,
     compute_uniqueness_weights,
@@ -132,3 +134,40 @@ def test_card_ux_and_dry_run_digest_labels() -> None:
 
     dig = format_retrain_digest({"dry_run": True, "promoted": False, "dataset": {}, "psi": {}})
     assert "DRY-RUN RESEARCH — LIVE CHAMPION UNCHANGED" in dig
+
+
+def test_exact_model_cannot_count_subfloor_predictions():
+    def row(i, pred, gate, status="WIN2", fp="weights"):
+        return dict(sym="BTCUSDT", tf="1h", dir="LONG", bar_ts=str(i), r=1., status=status,
+                    model_preds={"lgbm":pred}, model_gates={"lgbm":gate}, model_fingerprints={"lgbm":fp})
+    rows = [row(0,.009,True), row(1,.01,True), row(2,.4,False), row(3,.001,True,"UNFILLED"),
+            row(4,.1,True,"UNFILLED"), row(5,.2,True,fp="older")]
+    check = compute_live_shadow_scoreboard({"__shadow_ledger__":rows},exact_model=("lgbm","weights"))
+    assert check["lgbm"]["taken_n"] == 1
+    assert check["lgbm"]["unfilled_n"] == 1
+    assert check["live"]["taken_n"] == 0
+
+
+def test_bar_after_expiry_cannot_stop_trade():
+    price = np.full(49, 100.)
+    low = price.copy()
+    low[48] = 90.
+    fill, _, last, outcome, _ = simulate_trade_path(price, price, low, price, 0, 48, 100., 2., 1)
+    assert fill and last == 47 and outcome == "EXPIRED"
+
+
+def test_coverage_requires_full_horizon_without_candle_or_funding_gaps():
+    h = 3600 * 10**9
+    ts = np.arange(40) * h
+    f = np.arange(0, 33, 8) * h
+    ok = _outcome_coverage(ts, h, 8, f)
+    assert ok[23] and not ok[24]
+    assert not _outcome_coverage(ts, h, 8, np.delete(f, 2))[8]
+    assert not _outcome_coverage(np.delete(ts, 5), h, 8, None)[0]
+
+
+def test_max_five_per_decision_regardless_of_risk():
+    rows = [dict(entry_ts=1, exit_ts=2, symbol=str(i), dir="LONG" if i%2 else "SHORT",
+                 tf="4h", score=90, y=1, r=1., filled=True) for i in range(8)]
+    result = run_portfolio_simulation(rows, np.ones(8), .01)
+    assert len(result["taken"]) == 5
