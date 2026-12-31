@@ -40,18 +40,16 @@ def _normalize_df(rows: list[list]) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=KLINE_COLUMNS)
     if df.empty:
         return df
-    numeric_cols = ["open", "high", "low", "close", "volume", "quote_volume", "taker_buy_base"]
-    for col in numeric_cols:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["trades"] = pd.to_numeric(df["trades"], errors="coerce").fillna(0).astype(int)
-    df["timestamp"] = pd.to_datetime(df["open_time"].astype("int64"), unit="ms", utc=True)
-    df = (
-        df[["timestamp", "open", "high", "low", "close", "volume", "quote_volume", "trades", "taker_buy_base"]]
-        .drop_duplicates(subset=["timestamp"])
-        .sort_values("timestamp")
-        .reset_index(drop=True)
-    )
-    return df
+    # Normal snapshots are already ordered and unique. Preserve the first
+    # observation on overlaps from paginated or out-of-order responses.
+    stamps = pd.to_datetime(df["open_time"].astype("int64"), unit="ms", utc=True)
+    columns = ["open", "high", "low", "close", "volume", "quote_volume", "trades", "taker_buy_base"]
+    values = {key: pd.to_numeric(df[key], errors="coerce") for key in columns}
+    values["trades"] = values["trades"].fillna(0).astype(int)
+    result = pd.DataFrame({"timestamp": stamps, **values})
+    if stamps.is_monotonic_increasing and stamps.is_unique:
+        return result
+    return result.drop_duplicates("timestamp").sort_values("timestamp", ignore_index=True)
 
 
 _THREAD_LOCAL = threading.local()
@@ -310,6 +308,8 @@ async def _fetch_single_kline_async(
                     if 300 <= resp.status < 400:
                         return (symbol, interval), None
                     if resp.status >= 500:
+                        if attempt == max_retries:
+                            return (symbol, interval), None
                         await asyncio.sleep(min(6.0, float(1.5 ** attempt)) * random.uniform(0.5, 1.0))
                         continue
                     if resp.status >= 400:

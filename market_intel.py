@@ -978,23 +978,6 @@ _OKX_MARK_URL = "https://www.okx.com/api/v5/public/mark-price"
 _OKX_INDEX_URL = "https://www.okx.com/api/v5/market/index-tickers"
 
 
-def fetch_okx_top_trader_ratios(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
-    """Fetch OKX top-trader (whale) account & position Long/Short ratios in parallel."""
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_ACCT_URL, timeout)
-        f2 = pool.submit(_fetch_okx_ratio, symbol, _OKX_TOP_POS_URL, timeout)
-        return f1.result(), f2.result()
-
-
-def fetch_okx_basis_bps(symbol: str, timeout: int = 4) -> float | None:
-    """Fetch perpetual mark-price minus spot index-price basis in bps (+ = perp premium)."""
-    ccy = _base_ccy(symbol)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_m = pool.submit(_fetch_okx_px, symbol, _OKX_MARK_URL, {"instType": "SWAP", "instId": f"{ccy}-USDT-SWAP"}, "markPx", timeout)
-        f_i = pool.submit(_fetch_okx_px, symbol, _OKX_INDEX_URL, {"instId": f"{ccy}-USDT"}, "idxPx", timeout)
-        return _basis_bps_from_px(f_m.result(), f_i.result())
-
-
 def fetch_orderbook_imbalance(symbol: str, timeout: int = 4) -> tuple[float | None, float | None]:
     return _depth_snapshot(symbol, timeout)[:2]
 

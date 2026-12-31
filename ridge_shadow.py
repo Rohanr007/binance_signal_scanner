@@ -10,7 +10,7 @@ from entry_policy import MIN_ENTRY_R, allowed_entry
 from ml_ranker import FEATURE_NAMES, PureNumpyLinear
 
 NAME = "ridge_refit"
-PATH = Path(__file__).with_name("ridge_shadow.json")
+PATH = Path(__file__).parent / "models" / "ridge_shadow.json"
 
 
 def load_snapshot(path=PATH):

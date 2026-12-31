@@ -1625,6 +1625,8 @@ def scan_market_once(
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
         needed_pairs = _monitor_pairs(monitor_symbols)
+    elif not dynamic:
+        needed_pairs.update(_monitor_pairs(monitor_symbols))
     paper_candidates = []
     retests = []
     decisions = Counter()
@@ -1657,6 +1659,7 @@ def scan_market_once(
             # Positions, including rotated-out symbols, never depend on selection.
             needed_pairs = _monitor_pairs(monitor_symbols | set(symbols))
         data_cache = {pair:hourly[pair] for pair in needed_pairs if pair in hourly}
+        del hourly  # Release unselected histories before loading 4H bars.
         data_cache.update(fetch_klines_batch(
             pairs=sorted(needed_pairs.difference(data_cache)),
             lookback_days=LOOKBACK_DAYS,
@@ -1787,7 +1790,7 @@ def scan_market_once(
 
         # Stop new entries on a degraded feed. Ledger replay has already run
         # and setup reviews and persistence still execute below.
-        entry_symbols = symbols if not degraded_reasons else ()
+        entry_symbols = symbols if not degraded_reasons and (in_fresh_window or allow_stale_bar) else ()
         for sym in entry_symbols:
             prev_open = sym.upper() in locked_symbols
             for tf in timeframes:
@@ -1826,7 +1829,7 @@ def scan_market_once(
                 live_retest = None
                 try:
                     i = len(closed)-1
-                    step = pd.Timedelta(tf)
+                    step = pd.Timedelta(milliseconds=int(TIMEFRAME_TO_MS[tf]))
                     stamps = pd.DatetimeIndex(closed["timestamp"].tail(61))
                     if stamps.equals(pd.date_range(end=stamps[-1], periods=61, freq=step)):
                         chart = chart_read.read(pre[1], i)

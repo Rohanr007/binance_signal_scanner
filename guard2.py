@@ -1,4 +1,4 @@
-"""Portable VECTOR Guard 2.0 candidate. Never controls delivery or wallet risk."""
+"""VECTOR Guard 2.0 features and calibrated breakout forecasts."""
 import math
 import numpy as np
 from excursion_model import score

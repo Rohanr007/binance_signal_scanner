@@ -17,7 +17,7 @@ def frozen_reference(timeframe, fingerprint, path=None):
     """Use only pre-evaluation histograms tied to these exact calling weights."""
     if path is None:
         for name in ("drift_baselines.json", "xgb_drift_baselines.json"):
-            ref = frozen_reference(timeframe, fingerprint, Path(__file__).with_name(name))
+            ref = frozen_reference(timeframe, fingerprint, Path(__file__).parent / "models" / name)
             if ref is not None:
                 return ref
         return None
