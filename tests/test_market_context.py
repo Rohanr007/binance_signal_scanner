@@ -14,6 +14,16 @@ ROW = dict(id="bitcoin", symbol="btc", market_cap=1000000000, fully_diluted_valu
            total_volume=50000000, last_updated=datetime.fromtimestamp(NOW,timezone.utc).isoformat())
 
 
+def test_scan_universe_has_complete_market_metadata():
+    assert len(SIGNAL_SYMBOLS) == len(set(SIGNAL_SYMBOLS)) == 50
+    for symbol in SIGNAL_SYMBOLS:
+        assert symbol.endswith("USDT")
+        assert intel.OKX_CT_VAL[symbol[:-4]] > 0
+        assert intel.COIN_KEYWORDS[symbol]
+        assert intel.COIN_NEWS_QUERIES[symbol]
+        assert intel.COIN_X_QUERIES[symbol]
+
+
 def test_valuation_identity_freshness_and_scale():
     assert set(mc.IDS) == {k.removesuffix("USDT") for k in SIGNAL_SYMBOLS}
     assert len(set(mc.IDS.values())) == len(SIGNAL_SYMBOLS)

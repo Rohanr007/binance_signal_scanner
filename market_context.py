@@ -15,6 +15,13 @@ IDS = {
     "HBAR": "hedera-hashgraph", "XLM": "stellar", "BCH": "bitcoin-cash", "ICP": "internet-computer",
     "OP": "optimism", "FIL": "filecoin", "RENDER": "render-token", "DOT": "polkadot",
     "TIA": "celestia", "APT": "aptos", "ATOM": "cosmos",
+    "ZEC": "zcash", "HYPE": "hyperliquid", "STRK": "starknet",
+    "TAO": "bittensor", "ENA": "ethena", "DASH": "dash",
+    "WLD": "worldcoin-wld", "ARKM": "arkham", "ONDO": "ondo-finance",
+    "ZRO": "layerzero", "ZEN": "zencash", "QNT": "quant-network",
+    "POL": "polygon-ecosystem-token", "ETHFI": "ether-fi", "LDO": "lido-dao",
+    "AR": "arweave", "CRV": "curve-dao-token", "ETC": "ethereum-classic",
+    "STX": "blockstack", "JUP": "jupiter-exchange-solana",
 }
 
 
