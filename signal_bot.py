@@ -1829,9 +1829,8 @@ def scan_market_once(
                 live_retest = None
                 try:
                     i = len(closed)-1
-                    step = pd.Timedelta(milliseconds=int(TIMEFRAME_TO_MS[tf]))
                     stamps = pd.DatetimeIndex(closed["timestamp"].tail(61))
-                    if stamps.equals(pd.date_range(end=stamps[-1], periods=61, freq=step)):
+                    if stamps.equals(pd.date_range(end=stamps[-1], periods=61, freq=tf)):
                         chart = chart_read.read(pre[1], i)
                         if chart:
                             idea = chart_read.retest(pre[1], i, chart, htf_bias, btc_bias_tf,
