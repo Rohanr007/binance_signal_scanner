@@ -14,9 +14,13 @@ LIQUID_KEY = "__paper_top5_v1__"
 CONTROL = "__paper_champion_15_v1__"
 XGB = "__paper_xgb_12_v1__"
 MATCH = (CONTROL, XGB)
-MAE_MATCH = ("__paper_mae_12_v1__", "__paper_xgb_vs_mae_12_v1__")
-CONTEXT_MATCH = ("__paper_context_control_v1__", "__paper_context_rank_v1__")
-BOOKS = (*CONTEXT_MATCH, KEY, LIQUID_KEY, *MATCH, *MAE_MATCH, chart_read.BOOK)
+LEGACY_MATCHES = (
+    ("__paper_mae_12_v1__", "__paper_xgb_vs_mae_12_v1__"),
+    ("__paper_context_control_v1__", "__paper_context_rank_v1__"),
+)
+MAE_MATCH = ("__paper_mae_12_v2__", "__paper_xgb_vs_mae_12_v2__")
+CONTEXT_MATCH = ("__paper_context_control_v2__", "__paper_context_rank_v2__")
+BOOKS = (*LEGACY_MATCHES[0], *LEGACY_MATCHES[1], *CONTEXT_MATCH, KEY, LIQUID_KEY, *MATCH, *MAE_MATCH, chart_read.BOOK)
 LIMIT = 500  # freeze the cohort rather than evict losses or open observations
 FIRST = 0.90
 
@@ -179,8 +183,8 @@ def advance(book, candidates, frames, now, identity, cfg, delay, *, observed_at=
 
 def paired_books(state, candidates, frames, now, fingerprints, slot, threshold, cfg, delay, observed_at, *, match=MATCH):
     """Same observed opportunities, separate exposure, targets and completed-minute exits."""
-    is_context = match == CONTEXT_MATCH
-    if match not in (MATCH, MAE_MATCH, CONTEXT_MATCH) or (match != MATCH) != (slot == "mae"):
+    is_context = match in (CONTEXT_MATCH, LEGACY_MATCHES[1])
+    if match not in (MATCH, MAE_MATCH, CONTEXT_MATCH, *LEGACY_MATCHES) or (match != MATCH) != (slot == "mae"):
         raise ValueError("Unexpected paper policy pair")
     control, rival = match
     ids = [slot, fingerprints.get(slot), fingerprints.get("xgb"), threshold]

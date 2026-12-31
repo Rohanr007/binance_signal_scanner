@@ -84,7 +84,7 @@ from ml_ranker import (
 from drift_monitor import observe_candidate, frozen_reference
 from model_registry import check_live_drawdown_rollback, target_cohort
 from production_policy import MAE_FP, MAE_LIMIT, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
-from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME
+from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME, LEGACY_FP
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -1361,8 +1361,8 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
     }
     if getattr(sig, "confirmations", None) is not None:
         rec["confirmations"] = sig.confirmations
-    if getattr(sig, "_guard2", None):
-        rec[guard2_shadow.KEY] = dict(sig._guard2)
+    if getattr(sig, "_guard1", None):
+        rec[guard2_shadow.KEY] = dict(sig._guard1)
     if getattr(sig, "_quant", None):
         rec["quant_v1"] = dict(sig._quant)
     if getattr(sig, "_valuation", None):
@@ -1706,8 +1706,8 @@ def scan_market_once(
         if LIVE_POLICY == MAE_POLICY and (ml_model.metadata or {}).get("ml_enabled") is True:
             model_fingerprints["mae"] = MAE_FP
             logger.info("%s | Champion %s %s | Challenger %s %s | policy %s",
-                        ENGINE_RELEASE, MAE_NAME, MAE_FP[:12], XGB_NAME,
-                        model_fingerprints["xgb"][:12], LIVE_POLICY)
+                        ENGINE_RELEASE, MAE_NAME, MAE_FP[:12], "VECTOR Guard 1.0",
+                        LEGACY_FP[:12], LIVE_POLICY)
         ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         raw_gate = (ml_model.metadata or {}).get(
@@ -1937,7 +1937,7 @@ def scan_market_once(
     except (TypeError, ValueError, KeyError, AttributeError):
         logger.warning("Invalid forward observations, skipping adaptive fit")
         matured = []
-    guard2 = guard2_shadow.load() if slot == "mae" else None
+    challenger = getattr(ml_model, "challenger", None) if slot == "mae" else None
     observed = 0
     for sig in shortlist:
         cd = coin_intel_map.get(sig.symbol) or CoinDerivatives(symbol=sig.symbol)
@@ -1987,12 +1987,12 @@ def scan_market_once(
                     feat = _build_ml_features_from_eval(
                         sig._raw_eval, utc_hour=sig._utc_hour, htf_bias_int=sig._htf_bias_int,
                         btc_bias_int=sig._btc_bias_int, funding_rate_8h=fr_dec, funding_z=sig.funding_z)
-                score_policy(sig, ml_model, feat)
-                if guard2 is not None and _untouched_limit(
+                score_policy(sig, ml_model, feat, data_cache.get((sig.symbol, "1h")), wall_start)
+                if challenger is not None and _untouched_limit(
                         sig, data_cache.get((sig.symbol, sig.timeframe)), wall_start):
-                    sig._guard2 = guard2_shadow.observe(
-                        guard2, sig, feat, data_cache.get((sig.symbol, "1h")), wall_start)
-                    observed += int(sig._guard2 is not None)
+                    sig._guard1 = guard2_shadow.observe(
+                        challenger, sig, feat, wall_start)
+                    observed += int(sig._guard1 is not None)
                 sig.confirmations = evidence(feat)
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
@@ -2259,6 +2259,12 @@ def scan_market_once(
                     state, paper_candidates, bars_1m, wall_start, model_fingerprints,
                     "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
                     time.time(), match=paper_review.MAE_MATCH))
+            for previous in paper_review.LEGACY_MATCHES:
+                if any(k in state for k in previous):
+                    paired.update(paper_review.paired_books(
+                        state, [], bars_1m, wall_start, model_fingerprints,
+                        "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
+                        time.time(), match=previous))
             json.dumps(paired, allow_nan=False)
             for key, book in paired.items():
                 if book != state.get(key):
@@ -2304,11 +2310,11 @@ def scan_market_once(
             if ridge_snapshot:
                 rivals.append((ridge_shadow.NAME, ridge_snapshot[1], MIN_ENTRY_R))
             pairs = arena.scoreboard(cohort_state, (slot, model_fingerprints[slot], champ_eval_th), rivals)
-            if guard2 is not None:
+            if challenger is not None:
                 try:
                     pair, quality = guard2_shadow.comparison(cohort_state, wall_start)
-                    pairs["guard2"] = pair
-                    logger.info("VECTOR Guard 2.0 shadow %s | observed=%d | %s",
+                    pairs["guard1"] = pair
+                    logger.info("VECTOR Guard 2.0 active %s | observed=%d | %s",
                                 guard2_shadow.SHA[:12], observed, quality)
                 except (ValueError, TypeError, ArithmeticError, KeyError, AttributeError):
                     logger.warning("Guard 2.0 comparison unavailable")
