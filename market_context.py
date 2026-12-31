@@ -22,6 +22,56 @@ IDS = {
     "POL": "polygon-ecosystem-token", "ETHFI": "ether-fi", "LDO": "lido-dao",
     "AR": "arweave", "CRV": "curve-dao-token", "ETC": "ethereum-classic",
     "STX": "blockstack", "JUP": "jupiter-exchange-solana",
+    "0G": "zero-gravity", "1INCH": "1inch", "2Z": "doublezero",
+    "A": "vaulta", "ACH": "alchemy-pay", "ACT": "act-i-the-ai-prophecy",
+    "AERO": "aerodrome-finance", "AEVO": "aevo-exchange", "AGLD": "adventure-gold",
+    "AIXBT": "aixbt", "ALLO": "allora", "ANIME": "anime",
+    "APE": "apecoin", "API3": "api3", "ASTER": "aster-2",
+    "AT": "apro", "AUCTION": "auction", "AVNT": "avantis",
+    "AXS": "axie-infinity", "BABY": "babylon", "BAND": "band-protocol",
+    "BARD": "lombard-protocol", "BAT": "basic-attention-token", "BB": "bouncebit",
+    "BERA": "berachain-bera", "BICO": "biconomy", "BIGTIME": "big-time",
+    "BIO": "bio-protocol", "BLUR": "blur", "BOME": "book-of-meme",
+    "BREV": "brevis", "CELO": "celo", "CFX": "conflux-token",
+    "CHIP": "chip-2", "CHZ": "chiliz", "COMP": "compound-governance-token",
+    "CVX": "convex-finance", "DYDX": "dydx-chain", "EDEN": "openeden",
+    "EGLD": "elrond-erd-2", "EIGEN": "eigenlayer", "ENJ": "enjincoin",
+    "ENS": "ethereum-name-service", "ENSO": "enso", "ESP": "espresso",
+    "F": "synfutures", "FLOW": "flow", "FOGO": "fogo",
+    "GALA": "gala", "GAS": "gas", "GIGGLE": "giggle-fund",
+    "GLM": "golem", "GMT": "stepn", "GMX": "gmx",
+    "GPS": "goplus-security", "GRAM": "the-open-network", "GRT": "the-graph",
+    "HMSTR": "hamster-kombat", "HOME": "home", "HUMA": "huma-finance",
+    "IMX": "immutable-x", "IOST": "iostoken", "IOTA": "iota",
+    "JTO": "jito-governance-token", "KAITO": "kaito", "KAT": "katana-network-token",
+    "KITE": "kite-2", "KMNO": "kamino", "KSM": "kusama",
+    "LA": "lagrange", "LAYER": "solayer", "LINEA": "linea",
+    "LPT": "livepeer", "LQTY": "liquity", "MAGIC": "magic",
+    "MANA": "decentraland", "MASK": "mask-network", "ME": "magic-eden",
+    "MEGA": "megaeth", "MEME": "memecoin-2", "MET": "meteora",
+    "METIS": "metis-token", "MINA": "mina-protocol", "MMT": "momentum-3",
+    "MON": "monad", "MORPHO": "morpho", "MOVE": "movement",
+    "MUBARAK": "mubarak", "NEIRO": "neiro-3", "NEO": "neo",
+    "NIGHT": "midnight-3", "NMR": "numeraire", "NOT": "notcoin",
+    "ONE": "harmony", "ONT": "ontology", "OPG": "opengradient",
+    "OPN": "opinion", "ORDI": "ordinals", "PARTI": "particle-network",
+    "PENDLE": "pendle", "PENGU": "pudgy-penguins", "PEOPLE": "constitutiondao",
+    "PLUME": "plume", "PROVE": "succinct", "PUMP": "pump-fun",
+    "PYTH": "pyth-network", "QTUM": "qtum", "RE": "re",
+    "RESOLV": "resolv", "ROBO": "robo-token-2", "RSR": "reserve-rights-token",
+    "S": "sonic-3", "SAHARA": "sahara-ai", "SAND": "the-sandbox",
+    "SAPIEN": "sapien-2", "SEI": "sei-network", "SENT": "sentient",
+    "SHELL": "myshell", "SIGN": "sign-global", "SKY": "sky",
+    "SNX": "havven", "SPK": "spark-2", "SSV": "ssv-network",
+    "SUSHI": "sushi", "SYRUP": "syrup", "THETA": "theta-token",
+    "TRB": "tellor", "TRUMP": "official-trump", "TURBO": "turbo",
+    "UMA": "uma", "VANA": "vana", "VIRTUAL": "virtual-protocol",
+    "W": "wormhole", "WAL": "walrus-2", "WCT": "connect-token-wct",
+    "WIF": "dogwifcoin", "WLFI": "world-liberty-financial", "WOO": "woo-network",
+    "XPL": "plasma", "XTZ": "tezos", "YB": "yield-basis",
+    "YFI": "yearn-finance", "YGG": "yield-guild-games", "ZAMA": "zama",
+    "ZBT": "zerobase", "ZIL": "zilliqa", "ZK": "zksync",
+    "ZKP": "zkpass", "ZRX": "0x",
 }
 
 
@@ -53,11 +103,17 @@ def valuations(rows, now):
     return result
 
 
-def fetch_valuations():
+def fetch_valuations(symbols=None):
     """One bounded batch for the universe, with no per-token fallback requests."""
+    if symbols is None:
+        from config import SIGNAL_SYMBOLS
+        symbols = SIGNAL_SYMBOLS
+    requested = sorted({IDS[s[:-4]] for s in symbols if s.endswith("USDT") and s[:-4] in IDS})
+    if not requested:
+        return {}
     try:
         response = requests.get("https://api.coingecko.com/api/v3/coins/markets",
-                                params={"vs_currency":"usd", "ids":",".join(IDS.values()), "sparkline":"false"},
+                                params={"vs_currency":"usd", "ids":",".join(requested), "sparkline":"false"},
                                 timeout=(2, 3), allow_redirects=False)
         if response.status_code == 200:
             return valuations(response.json(), datetime.now(timezone.utc).timestamp())

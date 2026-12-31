@@ -85,3 +85,22 @@ def test_rotation_keeps_open_positions_and_reuses_hours(tmp_path, outage):
     assert "ARKMUSDT" in minutes.call_args.args[0] and ledger.called
     assert ("AEROUSDT","1h") not in pairs
     assert (("AEROUSDT","4h") in pairs) != outage
+
+
+def test_reserve_fills_only_when_complete():
+    names = sorted(live.POOL)[:60]
+    h, four = frame(), frame("4h")
+    report = dict(symbols=names, scores=dict.fromkeys(names, .7))
+    cache = {(s,tf):df for s in names for tf,df in [("1h",h),("4h",four)]}
+    del cache[names[0],"4h"]
+    assert live.finalize(report, cache, NOW)["symbols"] == names[1:51]
+    with pytest.raises(ValueError):
+        live.finalize(report, {}, NOW)
+
+
+def test_optional_valuation_batch_is_scoped_to_shortlist():
+    import market_context as mc
+    with patch.object(mc.requests, "get") as get:
+        get.return_value.status_code = 429
+        assert mc.fetch_valuations(["AEROUSDT", "BTCUSDT", "FAKEUSDT"]) == {}
+        assert get.call_args.kwargs["params"]["ids"] == "aerodrome-finance,bitcoin"

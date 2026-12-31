@@ -1650,11 +1650,6 @@ def scan_market_once(
                     and 0 <= wall_start-previous["at"] <= 6*3600) else []
                 report, hourly = universe_live.refresh(wall_start, prior)
                 symbols = report["symbols"]
-                state[universe_live.KEY] = report
-                state_changed = True
-                logger.info("Hourly universe | pool=%d covered=%d eligible=%d selected=%d symbols=%s",
-                            len(universe_live.POOL), report["covered"], report["eligible"],
-                            len(symbols), ",".join(symbols))
             except Exception as exc:
                 symbols = []
                 selection_error = "Hourly universe unavailable. New entries paused."
@@ -1670,6 +1665,19 @@ def scan_market_once(
             market="spot",
             limit_bars=FETCH_LIMIT_BARS,
         ))
+        if dynamic and not selection_error:
+            try:
+                report = universe_live.finalize(report, data_cache, wall_start)
+                symbols = report["symbols"]
+                state[universe_live.KEY] = report
+                state_changed = True
+                logger.info("Hourly universe | pool=%d covered=%d eligible=%d selected=%d symbols=%s",
+                            len(universe_live.POOL), report["covered"], report["eligible"],
+                            len(symbols), ",".join(symbols))
+            except Exception as exc:
+                symbols = []
+                selection_error = "Incomplete hourly selection. New entries paused."
+                logger.warning("Timeframe validation failed: %s", exc)
         fetch_ms = (time.monotonic() - t0) * 1000.0
 
         t_led = time.monotonic()
@@ -1781,9 +1789,6 @@ def scan_market_once(
         # and setup reviews and persistence still execute below.
         entry_symbols = symbols if not degraded_reasons else ()
         for sym in entry_symbols:
-            if dynamic and not universe_live.ready(data_cache, sym, wall_start):
-                decisions["incomplete_pair"] += 1
-                continue
             prev_open = sym.upper() in locked_symbols
             for tf in timeframes:
                 df = data_cache.get((sym, tf))
@@ -1922,7 +1927,8 @@ def scan_market_once(
     snapshots = {}
     if shortlist_syms:
         with ThreadPoolExecutor(max_workers=min(len(shortlist_syms) * 2 + 1, 17)) as pool:
-            valuation_job = pool.submit(market_context.fetch_valuations)
+            valuation_job = (pool.submit(market_context.fetch_valuations, shortlist_syms)
+                             if dynamic else pool.submit(market_context.fetch_valuations))
             f_intel = {pool.submit(fetch_coin_derivatives, sym, macro): sym for sym in shortlist_syms}
             f_fund = {pool.submit(fetch_funding_history_and_z, sym): sym for sym in shortlist_syms}
             for fut in as_completed(f_intel):

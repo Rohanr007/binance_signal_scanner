@@ -122,7 +122,7 @@ def quality(frame, spot, swap, now):
             -spread, -perp_spread, -spikes, -abs(mark/mid-1))
 
 
-def select(cache, spots, swaps, now, prior=()):
+def select(cache, spots, swaps, now, prior=(), *, reserve=0):
     observed = POOL.intersection(spots, swaps)
     covered = [s for s in sorted(observed) if (s, "1h") in cache]
     if len(covered) < .75*len(POOL):
@@ -141,7 +141,7 @@ def select(cache, spots, swaps, now, prior=()):
     scores = ranks @ [.25, .15, .08, .12, .08, .12, .08, .07, .05]
     # A small retention margin never overrides a failed eligibility check.
     ordered = sorted(features, key=lambda s: (-(scores[s]+.025*(s in prior)), s))
-    chosen = ordered[:LIMIT]
+    chosen = ordered[:LIMIT+reserve]
     return dict(at=int(now), covered=len(covered), eligible=len(features), symbols=chosen,
                 scores={s:round(float(scores[s]), 5) for s in chosen})
 
@@ -169,7 +169,7 @@ def refresh(start, prior):
     now = time.time()
     if swaps.get("code") != "0" or int(start//3600) != int(now//3600):
         raise ValueError("invalid snapshot or changed hour")
-    report = select(cache, books(spot_rows, False, now), books(swaps["data"], True, now), now, prior)
+    report = select(cache, books(spot_rows, False, now), books(swaps["data"], True, now), now, prior, reserve=10)
     return report, cache
 
 
@@ -188,3 +188,18 @@ def ready(cache, symbol, now):
         if not np.isfinite(prices).all() or (prices <= 0).any():
             return False
     return True
+
+def finalize(report, cache, now):
+    """Promote complete reserves in rank order, without loosening any gate."""
+    usable = []
+    for symbol in report["symbols"]:
+        try:
+            if ready(cache, symbol, now):
+                usable.append(symbol)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            continue
+    if len(usable) < 25:
+        raise ValueError(f"only {len(usable)} markets with complete timeframes")
+    chosen = usable[:LIMIT]
+    return dict(report, symbols=chosen, checked=len(report["symbols"]),
+                scores={s:report["scores"][s] for s in chosen})
