@@ -26,6 +26,7 @@ import math
 import arena
 import ridge_shadow
 import paper_review
+import universe_live
 import chart_read
 import vector_quant
 import guard2_shadow
@@ -1619,6 +1620,7 @@ def scan_market_once(
         <= MAX_ENTRY_DELAY_SECONDS
         for tf in timeframes
     )
+    dynamic = symbols is SIGNAL_SYMBOLS and (in_fresh_window or allow_stale_bar)
     need_macro_prefetch = send_heartbeat or allow_stale_bar or in_fresh_window
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
@@ -1629,7 +1631,7 @@ def scan_market_once(
     for book_key in (paper_review.BOOKS if claims is not None else ()):
         try:
             for sym, since in paper_review.pending(state.get(book_key, {})).items():
-                if finite_real(since) and since > 0 and sym in symbols:
+                if finite_real(since) and since > 0 and (sym in symbols or sym in universe_live.POOL):
                     since_1m[sym] = min(since, since_1m.get(sym, since))
         except Exception:
             logger.warning("Paper minute requests skipped for %s", book_key, exc_info=True)
@@ -1638,14 +1640,44 @@ def scan_market_once(
     try:
         macro_future = pool.submit(fetch_macro_intel) if need_macro_prefetch else None
         f_1m = pool.submit(fetch_1m_klines_batch, since_1m) if since_1m else None
-        data_cache = fetch_klines_batch(
-            pairs=sorted(needed_pairs),
+        selection_error = None
+        hourly = {}
+        if dynamic:
+            try:
+                previous = state.get(universe_live.KEY, {})
+                prior = previous.get("symbols", []) if (
+                    isinstance(previous, dict) and finite_real(previous.get("at"))
+                    and 0 <= wall_start-previous["at"] <= 6*3600) else []
+                report, hourly = universe_live.refresh(wall_start, prior)
+                symbols = report["symbols"]
+            except Exception as exc:
+                symbols = []
+                selection_error = "Hourly universe unavailable. New entries paused."
+                logger.warning("Selection failed: %s", exc)
+            # Positions, including rotated-out symbols, never depend on selection.
+            needed_pairs = _monitor_pairs(monitor_symbols | set(symbols))
+        data_cache = {pair:hourly[pair] for pair in needed_pairs if pair in hourly}
+        data_cache.update(fetch_klines_batch(
+            pairs=sorted(needed_pairs.difference(data_cache)),
             lookback_days=LOOKBACK_DAYS,
             base_url=PUBLIC_SPOT_API_URL,
             max_concurrency=25,
             market="spot",
             limit_bars=FETCH_LIMIT_BARS,
-        )
+        ))
+        if dynamic and not selection_error:
+            try:
+                report = universe_live.finalize(report, data_cache, wall_start)
+                symbols = report["symbols"]
+                state[universe_live.KEY] = report
+                state_changed = True
+                logger.info("Hourly universe | pool=%d covered=%d eligible=%d selected=%d symbols=%s",
+                            len(universe_live.POOL), report["covered"], report["eligible"],
+                            len(symbols), ",".join(symbols))
+            except Exception as exc:
+                symbols = []
+                selection_error = "Incomplete hourly selection. New entries paused."
+                logger.warning("Timeframe validation failed: %s", exc)
         fetch_ms = (time.monotonic() - t0) * 1000.0
 
         t_led = time.monotonic()
@@ -1668,7 +1700,7 @@ def scan_market_once(
         ledger_1m_ms = (time.monotonic() - t_led) * 1000.0
 
         # Data completeness & freshness health check
-        degraded_reasons: list[str] = []
+        degraded_reasons: list[str] = [selection_error] if selection_error else []
         coverage = len(data_cache) / max(1, len(needed_pairs))
         if coverage < 0.85:
             degraded_reasons.append(f"Low kline coverage: {len(data_cache)}/{len(needed_pairs)} ({coverage * 100:.0f}%)")
@@ -1895,7 +1927,8 @@ def scan_market_once(
     snapshots = {}
     if shortlist_syms:
         with ThreadPoolExecutor(max_workers=min(len(shortlist_syms) * 2 + 1, 17)) as pool:
-            valuation_job = pool.submit(market_context.fetch_valuations)
+            valuation_job = (pool.submit(market_context.fetch_valuations, shortlist_syms)
+                             if dynamic else pool.submit(market_context.fetch_valuations))
             f_intel = {pool.submit(fetch_coin_derivatives, sym, macro): sym for sym in shortlist_syms}
             f_fund = {pool.submit(fetch_funding_history_and_z, sym): sym for sym in shortlist_syms}
             for fut in as_completed(f_intel):
@@ -2285,7 +2318,7 @@ def scan_market_once(
             observations = paper_candidates
             if book_key == paper_review.LIQUID_KEY:
                 observations = paper_review.liquid_candidates(
-                    paper_candidates, data_cache, SIGNAL_SYMBOLS, wall_start)
+                    paper_candidates, data_cache, symbols, wall_start)
             reviewed = paper_review.advance(
                 paper_book, observations, bars_1m, wall_start, identity,
                 PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, observed_at=time.time())

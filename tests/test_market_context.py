@@ -25,8 +25,9 @@ def test_scan_universe_has_complete_market_metadata():
 
 
 def test_valuation_identity_freshness_and_scale():
-    assert set(mc.IDS) == {k.removesuffix("USDT") for k in SIGNAL_SYMBOLS}
-    assert len(set(mc.IDS.values())) == len(SIGNAL_SYMBOLS)
+    from universe_live import POOL
+    assert set(mc.IDS) == {k.removesuffix("USDT") for k in POOL}
+    assert len(set(mc.IDS.values())) == len(POOL)
     v = mc.valuations([ROW], NOW)["BTCUSDT"]
     assert v["turnover"] == 5 and v["dilution"] == 1.1
     assert "FDV/cap 1.10×" in mc.valuation_line(v)
