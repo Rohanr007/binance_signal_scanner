@@ -69,14 +69,14 @@ export function publicArena(report){
   if(s.fills&&(!Number.isFinite(s.mean)||Math.abs(s.mean)>1000))return null;
   return {fills:s.fills,wins:s.wins,mean:s.fills?s.mean:null};
  };
- for(const key of ["ensemble","lgbm","xgb","linear","ridge_refit","mlp","tcn","guard2"]){
+ for(const key of ["ensemble","lgbm","xgb","linear","ridge_refit","mlp","tcn","guard2","guard1"]){
   const x=report?.pairs?.[key], live=side(x?.live),candidate=side(x?.candidate);
   if(live&&candidate)pairs[key]={live,candidate};
  }
  if(!Object.keys(pairs).length)return null;
  const count=report?.context?.matured??report?.matured;
  const result={pairs,matured:validCount(count)?count:null};
- if(["mae-12-v1","xgb-12-v1","registered"].includes(report?.policy))result.policy=report.policy;
+ if(["mae-12-v2","mae-12-v1","xgb-12-v1","registered"].includes(report?.policy))result.policy=report.policy;
  return result;
 }
 

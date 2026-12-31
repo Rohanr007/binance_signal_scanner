@@ -91,8 +91,9 @@ test("Guard 2.0 only exposes validated aggregate comparisons",async()=>{
  const stats={fills:1,wins:0,mean:-1};
  const live={...stats,features:[1,2]};
  const candidate={fills:0,wins:0,mean:null};
- const report={policy:"mae-12-v1",pairs:{guard2:{live,candidate}}};
- assert.deepEqual(publicArena(report).pairs.guard2,{live:stats,candidate});
+ const report={policy:"mae-12-v2",pairs:{guard1:{live,candidate}}};
+ assert.equal(publicArena(report).policy,"mae-12-v2");
+ assert.deepEqual(publicArena(report).pairs.guard1,{live:stats,candidate});
  candidate.wins=1;
  assert.equal(publicArena(report),null);
 });

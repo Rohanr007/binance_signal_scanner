@@ -1,5 +1,5 @@
 "use strict";
-const MAE_VERSION="v20261229-mae12";
+const MAE_VERSION="v20261229-mae12", GUARD2_VERSION="v20261231-guard2";
 const XGB_VERSION="v20261225_0929-xgb12";
 const $=id=>document.getElementById(id);
 const nf=new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",minimumFractionDigits:2,maximumFractionDigits:2});
@@ -90,14 +90,14 @@ function render(){
  put("deliveredCount",String(a.total));put("deliverySub",a.unfilled+" unfilled or cancelled");
  put("drawdown",fmt(a.dd,3)+(a.dd===null?"":"%"),Number.isFinite(a.dd)&&a.dd>12?"red":"");$("drawbar").style.width=Number.isFinite(a.dd)?Math.min(100,Math.max(0,a.dd/12*100))+"%":"0%";
  put("reservedRisk",fmt(a.reservedRisk,2)+"%");
- const policy=data.arena?.policy, mae=policy==="mae-12-v1", xgb=policy==="xgb-12-v1", registered=policy==="registered";
- const current=mae?rows.find(r=>r.version===MAE_VERSION):xgb?rows.find(r=>r.version===XGB_VERSION):registered?rows.find(r=>r.model==="LGB+XGB"):latest;
- const model=mae?"VECTOR Guard":xgb?"VECTOR Edge":registered||current?.model==="LGB+XGB"?"LightGBM + XGBoost":current?.model||"—";
+ const policy=data.arena?.policy, v2=policy==="mae-12-v2", mae=v2||policy==="mae-12-v1", xgb=policy==="xgb-12-v1", registered=policy==="registered";
+ const current=mae?rows.find(r=>r.version===(v2?GUARD2_VERSION:MAE_VERSION)):xgb?rows.find(r=>r.version===XGB_VERSION):registered?rows.find(r=>r.model==="LGB+XGB"):latest;
+ const model=v2?"VECTOR Guard 2.0":mae?"VECTOR Guard":xgb?"VECTOR Edge":registered||current?.model==="LGB+XGB"?"LightGBM + XGBoost":current?.model||"—";
  put("modelLabel",model);
  put("engineModel",xgb?"VECTOR Edge · 1.2R":model);
- put("modelVersion",mae?MAE_VERSION:xgb?XGB_VERSION:current?.version||"No model evidence");
+ put("modelVersion",v2?GUARD2_VERSION:mae?MAE_VERSION:xgb?XGB_VERSION:current?.version||"No model evidence");
  put("forecast",plus(current?.expectedR,3,"R"),cls(current?.expectedR));
- put("policyNote",mae?"VECTOR Guard requires an estimated adverse move below 0.75R for breakouts and first retests. Targets remain 1.2R and 2.5R. Portfolio totals include earlier models.":xgb?"B or better · 50% at 1.2R and 50% at 2.5R. The score ranks entries. Portfolio totals include earlier models.":"New signals require A+, A, B+ or B. Earlier grades remain in history.");
+ put("policyNote",mae?model+" requires an estimated adverse move below 0.75R for breakouts and first retests. Targets remain 1.2R and 2.5R. Portfolio totals include earlier models.":xgb?"B or better · 50% at 1.2R and 50% at 2.5R. The score ranks entries. Portfolio totals include earlier models.":"New signals require A+, A, B+ or B. Earlier grades remain in history.");
  put("engineMessage",a.open?"Monitoring "+a.open+" open modeled position"+(a.open===1?"":"s"):a.pending?"Waiting for limit entry":"Awaiting next delivered signal");
  put("positionCount",String(a.open+a.pending));put("cAll",String(a.total));put("cOpen",String(a.open+a.pending));put("cClosed",String(a.closed));put("cUnfilled",String(a.unfilled));put("dataDetails","Archive: "+data.archiveTotal+" delivered setups. Current source retains "+(data.feed?.deliveredRows??"—")+" validated setups. Synchronized "+(data.feed?.lastSuccess?dtime(data.feed.lastSuccess/1000):"—")+".");
  renderChart();renderPositions();renderActivity();renderHistory();configureMarket();
@@ -193,7 +193,7 @@ function renderHistory(){
 }
 function renderDialog(r){
  const st=status(r);put("dialogTitle",symbol(r)+" · "+r.tf.toUpperCase());const risk=equityAt(r.sentAt)*r.riskPct/100,qty=risk/Math.abs(r.entry-r.stop),events=eventRows().filter(x=>x.r.id===r.id).reverse();
- const facts=[["Recorded status",st[0]],["Signal model",r.version===MAE_VERSION?"VECTOR Guard · 1.2R":r.version===XGB_VERSION?"VECTOR Edge · 1.2R":r.model||"—"],["Entry score",plus(r.expectedR,3,"R")],["Net modeled result",plus(r.netR,3,"R")],["Limit entry",price(r.entry)],["Original stop",price(r.stop)],["Target 1 · 50%",price(r.tp1)],["Target 2 · 50%",price(r.tp2)],["Modeled risk",fmt(r.riskPct,2)+"%"],["Modeled risk allocation",money(risk)],["Illustrative position size",fmt(qty,4)+" "+symbol(r)],["Estimated expiry",r.expiry?dtime(r.sentAt+r.expiry):"—"],["Final modeled exit price",price(r.exitPrice)]];
+ const facts=[["Recorded status",st[0]],["Signal model",r.version===GUARD2_VERSION?"VECTOR Guard 2.0 · 1.2R":r.version===MAE_VERSION?"VECTOR Guard · 1.2R":r.version===XGB_VERSION?"VECTOR Edge · 1.2R":r.model||"—"],["Entry score",plus(r.expectedR,3,"R")],["Net modeled result",plus(r.netR,3,"R")],["Limit entry",price(r.entry)],["Original stop",price(r.stop)],["Target 1 · 50%",price(r.tp1)],["Target 2 · 50%",price(r.tp2)],["Modeled risk",fmt(r.riskPct,2)+"%"],["Modeled risk allocation",money(risk)],["Illustrative position size",fmt(qty,4)+" "+symbol(r)],["Estimated expiry",r.expiry?dtime(r.sentAt+r.expiry):"—"],["Final modeled exit price",price(r.exitPrice)]];
  $("dialogContent").innerHTML='<div>'+tag(st[0],st[1])+' '+tag(r.side,r.side.toLowerCase())+' '+tag(r.grade||"Grade unknown")+'</div><div class="dialog-grid">'+facts.map(([l,v])=>'<div><small>'+esc(l)+'</small><b>'+esc(v)+'</b></div>').join("")+'</div><h3>Trade timeline</h3><div class="life">'+events.map(e=>'<div><b>'+esc(e.title)+'</b><small>'+esc(dtime(e.time)+" · "+e.text)+'</small></div>').join("")+'</div><div class="detail-note"><b>Model:</b> '+esc(r.model+" · "+r.version)+' · '+esc(r.setup)+'</div><p class="detail-note">This is a modeled setup from the Telegram-delivery ledger. Illustrative quantity assumes the virtual equity at delivery; it is not an actual exchange order. Live reference prices cannot verify fills, slippage, or funding.</p>';
 }
 function openTrade(id){const r=getRow(id);if(!r)return;dialogId=id;renderDialog(r);$("tradeDialog").showModal()}
@@ -208,16 +208,16 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden)stopMarket(
 if("ResizeObserver" in window){let chartWidth=0;new ResizeObserver(()=>{const w=$("equityChart").clientWidth;if(w!==chartWidth){chartWidth=w;renderChart()}}).observe($("equityChart"))}else window.addEventListener("resize",renderChart);
 refresh();updateClock();setInterval(updateClock,1000);setInterval(()=>{if(!document.hidden)refresh()},15000);
 
-const modelNames={guard2:"VECTOR Guard 2.0",xgb:"VECTOR Edge",ensemble:"LGB + XGB",lgbm:"LightGBM",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
+const modelNames={guard1:"VECTOR Guard 1.0",guard2:"VECTOR Guard 2.0",xgb:"VECTOR Edge",ensemble:"LGB + XGB",lgbm:"LightGBM",linear:"Linear",ridge_refit:"Ridge",mlp:"MLP",tcn:"TCN"};
 function renderArena(){
  const a=data?.arena, pick=$("opponent"), keys=Object.keys(modelNames).filter(k=>a?.pairs?.[k]);
- const mae=a?.policy==="mae-12-v1", active=mae||a?.policy==="xgb-12-v1";
+ const v2=a?.policy==="mae-12-v2", mae=v2||a?.policy==="mae-12-v1", active=mae||a?.policy==="xgb-12-v1";
  $("policyStats").classList.toggle("hidden",!active);
  if(active){
-  const closed=data.trades.filter(r=>r.version===(mae?MAE_VERSION:XGB_VERSION)&&r.filled&&r.status!=="OPEN"&&Number.isFinite(r.netR));
+  const closed=data.trades.filter(r=>r.version===(v2?GUARD2_VERSION:mae?MAE_VERSION:XGB_VERSION)&&r.filled&&r.status!=="OPEN"&&Number.isFinite(r.netR));
   const n=closed.length, wins=closed.filter(r=>r.netR>0).length;
   const summary=n?n+" closed fills · "+fmt(wins*100/n,1)+"% wins · "+plus(closed.reduce((sum,r)=>sum+r.netR,0),3,"R")+" net":"Awaiting the first closed fill";
-  put("policyStats",(mae?"VECTOR Guard · Delivered signals · ":"VECTOR Edge · Delivered signals · ")+summary+(data.archiveTotal>data.trades.length?" (latest 1,000 setups)":""));
+  put("policyStats",(v2?"VECTOR Guard 2.0 · Delivered signals · ":mae?"VECTOR Guard · Delivered signals · ":"VECTOR Edge · Delivered signals · ")+summary+(data.archiveTotal>data.trades.length?" (latest 1,000 setups)":""));
  }
  const previous=pick.dataset.policy===a?.policy?pick.value:"";
  pick.dataset.policy=a?.policy||"";
@@ -233,7 +233,7 @@ function renderArena(){
  if(!keys.length)return;
  const pair=a.pairs[pick.value];
  const xgb=a.policy==="xgb-12-v1";
- put("incumbent",mae?"VECTOR Guard":xgb?"VECTOR Edge · 1.2R":"Active model");
+ put("incumbent",v2?"VECTOR Guard 2.0":mae?"VECTOR Guard":xgb?"VECTOR Edge · 1.2R":"Active model");
  put("contender",modelNames[pick.value]);
  function stats(id,s){
   const items=[["Fills",fmt(s.fills,0)],["Win rate",s.fills?fmt(100*s.wins/s.fills,1)+"%":"—"],["Mean net R",plus(s.mean,3,"R")]];
@@ -247,7 +247,7 @@ function renderArena(){
  const n=Math.min(pair.live.fills,pair.candidate.fills);
  $("reviewProgress").value=Math.min(20,n);
  put("reviewStatus",n<20?"Collecting evidence · "+n+" / 20 fills on the smaller side":"Both models have 20+ fills · further checks required");
- put("learning",pick.value==="guard2"?"Shadow evaluation · Only matched, filled breakouts and first retests. Guard 2.0 has no control over alerts or position sizing.":Number.isInteger(a.matured)?"VECTOR Context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
+ put("learning",pick.value==="guard1"?"Guard 2.0 was selected before 20 matched outcomes. The December 29 Guard scores the same breakouts and first retests for comparison only.":pick.value==="guard2"?"Shadow evaluation · Only matched, filled breakouts and first retests. Guard 2.0 has no control over alerts or position sizing.":Number.isInteger(a.matured)?"VECTOR Context study · "+a.matured+" resolved fills. Forecasts require at least 60 fills with enough comparable outcomes.":"");
 }
 $("opponent").addEventListener("change",renderArena);
 

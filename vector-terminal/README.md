@@ -22,4 +22,4 @@ The terminal shows the latest published entry window, including scans with zero 
 
 ### VECTOR Guard 2.0
 
-Arena compares the December 29 Guard with a candidate trained on volume breakouts and first retests. The comparison uses resolved fills with both forecasts recorded before the outcome. Each side counts the fills it would accept. These totals can differ from delivered signals. The candidate has no authority over alerts or sizing.
+Arena shows Guard 2.0 as the active policy and the December 29 Guard as the Challenger. The operator selected Guard 2.0 before 20 matched forward outcomes. The comparison uses resolved fills with both forecasts recorded before the outcome. Each side counts the fills it would accept. These totals can differ from delivered signals. The December 29 Guard has no authority over alerts or sizing.
