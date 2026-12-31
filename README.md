@@ -90,6 +90,13 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 ---
 
+## Scan coverage
+
+Full 1H and 4H scans cover **50 USDT pairs** in the [configured universe](config.py). The original 30 remain in place. The 20 additions are ZEC, HYPE, STRK, TAO, ENA, DASH, WLD, ARKM, ONDO, ZRO, ZEN, QNT, POL, ETHFI, LDO, AR, CRV, ETC, STX, JUP.
+Monitoring runs can fetch a smaller set. Missing or stale data can reduce eligible coverage.
+
+The weekly comparison includes ranked subsets of 5, 10, 15, 20, 30 and 50 pairs alongside an unfiltered control. Historical 30-pair results do not establish performance or drawdown for the expanded universe. Existing entry, exposure and model promotion rules still apply.
+
 ## How an alert qualifies
 
 **New setups require B or better.** B starts at 70, B+ at 75, A at 80 and A+ at 90. Existing positions still receive protection. Historical results include all previously delivered grades.

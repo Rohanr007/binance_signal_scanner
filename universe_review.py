@@ -179,7 +179,7 @@ def render(report):
                     f'{pct(m["filled_win_rate_pct"])} | {pct(m["portfolio_return_pct"])} | '
                     f'{pct(m["portfolio_max_dd_pct"])} | {pct(result["later"]["portfolio_return_pct"])} | '
                     f'{pct(result["stress"]["portfolio_return_pct"])} |')
-    rows += ["", "The all-pairs control retains the original 30 symbols. Numeric sizes use lagged volume ranks. "
+    rows += ["", "The all-pairs control uses every available symbol without a liquidity screen. Numeric sizes use lagged volume ranks. "
              "The extra cost test charges an additional 0.05R per fill. The later window begins May 2026."]
     rows.append("Earlier exit uses unchanged Champion forecasts, half risk and a 1.20R first target. Research only.")
     rows.append(f'Last mature training entry {report["next_fit"]["latest_training_entry"][:10]} UTC. '
@@ -198,7 +198,7 @@ def render(report):
 
 def forward_books(state):
     output = {}
-    for name, key in (("All 30", "__paper_agreement_v1__"), ("Top 5", "__paper_top5_v1__")):
+    for name, key in (("All pairs", "__paper_agreement_v1__"), ("Top 5", "__paper_top5_v1__")):
         book = state.get(key, {})
         stats = book.get("stats") or {}
         if book.get("gap"):
@@ -234,8 +234,8 @@ def study(records, valid, x, champion, fixed, light, half, baseline, simulate, l
     print("WEEKLY", json.dumps({k:v for k,v in report.items() if k not in ("fits", "results")}), flush=True)
     split = pd.Timestamp("2026-05-01T00:00Z").value
     masks = {n:np.array([t["symbol"] in ranks[w][:n] for t,w in zip(valid,weeks)])
-             for n in (5, 10, 15, 20, 30)}
-    # Keep the original, unfiltered 30-pair universe as the matched control.
+             for n in (5, 10, 15, 20, 30, 50)}
+    # Keep the unfiltered universe as the matched control.
     masks["all"] = np.ones(len(dates), dtype=bool)
     for name, rows, values, risk in (
         ("incumbent", valid, champion, baseline),

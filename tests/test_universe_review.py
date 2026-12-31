@@ -75,6 +75,6 @@ def test_public_summary_never_includes_positions_or_invents_wins():
                                   "stats": {"fills": 3, "win_pct": 33.33, "extra": "value"}}}
     report = forward_books(state)
     assert report["Top 5"]["status"] == "Missing minutes"
-    assert report["All 30"]["stats"] == {}
+    assert report["All pairs"]["stats"] == {}
     assert report["Top 5"]["stats"] == {"fills": 3, "win_pct": 33.33}
     assert "value" not in str(report)

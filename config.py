@@ -23,7 +23,7 @@ BEST_CONFIG_PATH: Final[Path] = BASE_DIR / "best_config.json"
 
 # Market universe & timeframes
 DEFAULT_SYMBOLS: Final[list[str]] = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
-# 30 verified high-liquidity pairs active across Binance Spot, Binance USDⓈ-M Futures, and OKX SWAP
+# USDT scan universe shared by live scans and research. Keep the original 30 first.
 SIGNAL_SYMBOLS: Final[list[str]] = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
     "NEARUSDT", "DOGEUSDT", "TRXUSDT", "ADAUSDT", "SUIUSDT",
@@ -31,6 +31,10 @@ SIGNAL_SYMBOLS: Final[list[str]] = [
     "ARBUSDT", "INJUSDT", "ALGOUSDT", "FETUSDT", "HBARUSDT",
     "XLMUSDT", "BCHUSDT", "ICPUSDT", "OPUSDT", "FILUSDT",
     "RENDERUSDT", "DOTUSDT", "TIAUSDT", "APTUSDT", "ATOMUSDT",
+    "ZECUSDT", "HYPEUSDT", "STRKUSDT", "TAOUSDT", "ENAUSDT",
+    "DASHUSDT", "WLDUSDT", "ARKMUSDT", "ONDOUSDT", "ZROUSDT",
+    "ZENUSDT", "QNTUSDT", "POLUSDT", "ETHFIUSDT", "LDOUSDT",
+    "ARUSDT", "CRVUSDT", "ETCUSDT", "STXUSDT", "JUPUSDT",
 ]
 DEFAULT_TIMEFRAMES: Final[list[str]] = ["15m", "1h", "4h"]
 SYMBOL_CCXT_MAP: Final[dict[str, str]] = {
