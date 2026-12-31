@@ -33,6 +33,7 @@ from urllib.parse import quote_plus
 import requests
 
 from config import PUBLIC_FAPI_URL
+from universe_live import CONTRACTS as OKX_CT_VAL
 from market_access import DENIAL_STATUSES
 
 logger = logging.getLogger("binance_futures_bot.market_intel")
@@ -121,19 +122,6 @@ COIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "CRVUSDT": ("curve", "crv"),
     "STXUSDT": ("stacks", "stx"),
     "JUPUSDT": ("jupiter", "jup"),
-}
-# Verified OKX USDT-SWAP contract sizes (base coin per contract) for exact liquidation USD math
-OKX_CT_VAL: dict[str, float] = {
-    "BTC": 0.01, "ETH": 0.1, "SOL": 1.0, "XRP": 100.0, "BNB": 0.01,
-    "NEAR": 10.0, "DOGE": 1000.0, "TRX": 1000.0, "ADA": 100.0, "SUI": 1.0,
-    "UNI": 1.0, "LTC": 1.0, "LINK": 1.0, "AVAX": 1.0, "AAVE": 0.1,
-    "ARB": 10.0, "INJ": 0.1, "ALGO": 10.0, "FET": 10.0, "HBAR": 100.0,
-    "XLM": 100.0, "BCH": 0.1, "ICP": 0.01, "OP": 1.0, "FIL": 0.1,
-    "RENDER": 1.0, "DOT": 1.0, "TIA": 1.0, "APT": 1.0, "ATOM": 1.0,
-    "ZEC": 0.01, "HYPE": 0.1, "STRK": 1.0, "TAO": 0.01, "ENA": 10.0,
-    "DASH": 0.01, "WLD": 1.0, "ARKM": 1.0, "ONDO": 10.0, "ZRO": 1.0,
-    "ZEN": 0.1, "QNT": 1.0, "POL": 10.0, "ETHFI": 1.0, "LDO": 1.0,
-    "AR": 0.1, "CRV": 1.0, "ETC": 10.0, "STX": 10.0, "JUP": 10.0,
 }
 COIN_NEWS_QUERIES: dict[str, str] = {
     "BTCUSDT": "Bitcoin+BTC+crypto+when:2d",
@@ -628,7 +616,7 @@ def fetch_okx_liquidations(symbol: str, timeout: int = 5) -> tuple[float | None,
                 px = float(d.get("bkPx") or 0.0)
                 sz = float(d.get("sz") or 0.0)
                 # Verified OKX SWAP contract sizes (base coins per contract)
-                ct_mult = OKX_CT_VAL.get(ccy, 1.0)
+                ct_mult = OKX_CT_VAL[ccy]
                 notional = px * sz * ct_mult
                 if pos_side == "long":
                     long_usd += notional
@@ -1046,7 +1034,7 @@ def _depth_snapshot(symbol: str, timeout: int = 4):
                         return None, None, None
                     mid = (best_bid + best_ask) / 2.0
                     spread_bps = ((best_ask - best_bid) / mid * 10000.0) if mid > 0 else 0.0
-                    ct_mult = OKX_CT_VAL.get(ccy, 1.0)
+                    ct_mult = OKX_CT_VAL[ccy]
                     bid_usd = sum(float(b[0]) * float(b[1]) * ct_mult for b in bids)
                     ask_usd = sum(float(a[0]) * float(a[1]) * ct_mult for a in asks)
                     tot = bid_usd + ask_usd

@@ -90,12 +90,13 @@ A LONG alert does not authorize a separate spot purchase. Native futures data pa
 
 ---
 
-## Scan coverage
+## Hourly market selection
 
-Full 1H and 4H scans cover **50 USDT pairs** in the [configured universe](config.py). The original 30 remain in place. The 20 additions are ZEC, HYPE, STRK, TAO, ENA, DASH, WLD, ARKM, ONDO, ZRO, ZEN, QNT, POL, ETHFI, LDO, AR, CRV, ETC, STX, JUP.
-Monitoring runs can fetch a smaller set. Missing or stale data can reduce eligible coverage.
+At each fresh hourly entry window, [VECTOR](universe_live.py) ranks up to **50 USDT pairs** from a reviewed pool of 199 Binance spot and perpetual markets with corresponding OKX swaps (31 December 2026). Membership changes automatically within that pool. New listings require identity and contract checks before admission. Half-hour monitoring continues independently, including trades that leave the shortlist. Explicit `--symbols` runs use the requested list.
 
-The weekly comparison includes ranked subsets of 5, 10, 15, 20, 30 and 50 pairs alongside an unfiltered control. Historical 30-pair results do not establish performance or drawdown for the expanded universe. Existing entry, exposure and model promotion rules still apply.
+The selector uses 28 complete days of hourly spot history and fresh Binance spot and OKX swap quotes. It rejects missing data, extreme moves, volume bursts, wide spreads and weak two-sided liquidity. Cross-sectional ranks weight typical and quiet-hour turnover (40%), trade count (8%), swap turnover (12%), top-of-book size (8%), spreads (20%), recent jumps (7%) and spot/swap divergence (5%). A 2.5 percentage point retention bonus reduces churn for eligible recent selections. Passing fewer than 50 markets leaves empty slots. Insufficient feed coverage pauses entries. Each shortlisted market still needs usable 1H and 4H history, funding and the existing model and risk checks.
+
+The selector uses explicit rules. VECTOR Guard scores trade setups downstream. The [fixed 50](config.py) remain the training and historical comparison set. Archived 5, 10, 15, 20, 30 and 50 pair liquidity screens do not reproduce live spreads, depth or hourly rotation. Earlier returns and drawdowns cannot establish performance for this selection policy.
 
 ## How an alert qualifies
 
