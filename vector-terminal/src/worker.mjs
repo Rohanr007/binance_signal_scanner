@@ -53,7 +53,7 @@ async function snapshot(env,ctx){
  const result=await env.DB.prepare("SELECT payload FROM trades ORDER BY sent_at DESC LIMIT 1000").all();
  const rows=result.results.map(r=>publicTrade(JSON.parse(r.payload)));
  const c=await env.DB.prepare("SELECT COUNT(*) AS n FROM trades").first();
- const response=json({asOf:Date.now(),feed:publicFeed(m),scan:m.scan??null,arena:publicArena(m.arena),archiveTotal:c.n,windowLimit:1000,source:"Telegram-confirmed production ledger",account:performance(rows),trades:rows},200,"public, max-age=20");
+ const response=json({asOf:Date.now(),feed:publicFeed(m),scan:m.scan??null,arena:publicArena(m.arena),archiveTotal:c.n,windowLimit:1000,source:"Synthetic showcase fixture",account:performance(rows),trades:rows},200,"public, max-age=20");
  ctx.waitUntil(caches.default.put(key,response.clone()).catch(()=>{}));return privateSnapshot(response);
  }catch(err){console.warn(JSON.stringify({event:"snapshot_read_failed"}));return unavailable()}
 }

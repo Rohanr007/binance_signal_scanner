@@ -4,7 +4,13 @@
 
 [Open the live terminal](https://vectorobserves.pages.dev) · [Signal scanner](https://github.com/Rohanr007/binance_signal_scanner)
 
-VECTOR Confluence 1.3 counts flat market trends neutrally, withholds exact directional ties and rechecks independently qualified 4H setups against the available risk budget. It compares signed exposure correlation and spread stress within equally confirmed score bands. The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. VECTOR Guard is the selected Champion. VECTOR Edge (XGBoost) is the primary Challenger. New volume breakouts and first retests require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
+VECTOR Confluence 1.3 counts flat market trends neutrally, withholds exact directional ties and rechecks independently qualified 4H setups against the available risk budget. It compares signed exposure correlation and spread stress within equally confirmed score bands. The terminal tracks modeled outcomes of delivered signals. It receives the active policy from the scanner. VECTOR Guard 2.0 is the selected Champion. Guard 1.0 is the primary Challenger. VECTOR Edge (XGBoost) supplies the entry score. New volume breakouts and first retests require an estimated adverse move below 0.75R and an entry score of at least +0.010R. The first target remains 1.2R.
+
+## Exploring the terminal
+
+- Use 24H or 7D for the booked change over the available part of that period. The headline remains the total modeled balance.
+- Search by asset, side or status. For example, `BTC/USDT long` finds matching long setups. Reset filters restores the full history.
+- Open the last entry scan to see which checks limited delivery. Each symbol can contribute one check per timeframe.
 
 ## Reading the comparison
 
