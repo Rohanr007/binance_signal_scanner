@@ -81,6 +81,8 @@ from model_registry import (
     record_rejection,
 )
 from regime import MarketRegimeDetector
+from production_policy import (LIVE_POLICY, LIVE_TP1_R, POLICIES, GUARDS, LEGACY_POLICY,
+                               MAE_POLICY, CONTROL_FP, XGB_FP, select_model, mae_pass)
 from signal_core import (
     MIN_PULLBACK_SCORE,
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -1381,6 +1383,45 @@ def _refresh_shadow_only_slots(
     return True
 
 
+def _policy_holdout(model, records, features, lake, policy=LIVE_POLICY):
+    """Apply the frozen entry gates before sizing. A zero mask always fails MIN_ENTRY_R."""
+    from guard2_review import enrich, guard_decisions
+    from guard2 import TYPES
+    from production_policy import estimate_mae
+    from signal_bot import entry_grade
+    version, _, fingerprint = POLICIES[policy]
+    if model.metadata.get("ml_enabled") is not True or model.metadata.get("model_version") != version:
+        raise ValueError("Unverified policy benchmark")
+    scores = np.asarray(model.xgb.predict_raw_batch(features), dtype=float).copy()
+    if scores.shape != (len(records),) or not np.isfinite(scores).all():
+        raise ValueError("Invalid frozen entry scores")
+    if policy == MAE_POLICY:
+        if model.challenger is None:
+            raise ValueError("Missing paired Guard snapshot")
+        enrich(records, lake)
+    legacy = scores.copy() if policy == MAE_POLICY else None
+    missing = 0
+    for i, row in enumerate(records):
+        if not entry_grade(row["score"]) or scores[i] < MIN_ENTRY_R:
+            scores[i] = 0.
+            if legacy is not None:
+                legacy[i] = 0.
+            continue
+        if policy == MAE_POLICY:
+            old, keep, estimates = guard_decisions(row, model.challenger, model.excursion)
+            missing += int(row["setup"] in TYPES and estimates is None)
+            if not old:
+                legacy[i] = 0.
+        elif policy == LEGACY_POLICY:
+            estimate = estimate_mae(model.excursion, row["feat"]) if row["setup"] in TYPES else None
+            keep = mae_pass(row["setup"], estimate)
+        else:
+            keep = True
+        if not keep:
+            scores[i] = 0.
+    return ("mae" if policy in GUARDS else "xgb", fingerprint, MIN_ENTRY_R), scores, legacy, missing
+
+
 def train_and_validate(
     *,
     years: int = LOOKBACK_YEARS,
@@ -1400,7 +1441,11 @@ def train_and_validate(
 ) -> dict[str, Any]:
     sym_list = [s.upper() for s in (symbols or TRAIN_SYMBOLS)]
 
-    # 0. Check live drawdown auto-rollback circuit breaker (never touches best_config.json)
+    # A frozen scanner policy cannot be replaced by a registry write, even
+    # if a manual research dispatch omitted --dry-run.
+    pinned = LIVE_POLICY in POLICIES
+    if pinned:
+        dry_run = True
     rollback_event = None
     if not dry_run:
         rollback_event = check_live_drawdown_rollback(
@@ -1416,7 +1461,14 @@ def train_and_validate(
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
-            st_raw = target_cohort(json.loads(state_path.read_text(encoding="utf-8")), DEFAULT_TP1_R)
+            st_raw = target_cohort(json.loads(state_path.read_text(encoding="utf-8")), LIVE_TP1_R)
+            if pinned:
+                version, _, identity = POLICIES[LIVE_POLICY]
+                slot = "mae" if LIVE_POLICY in GUARDS else "xgb"
+                for key in ("__ledger__", "__shadow_ledger__"):
+                    st_raw[key] = [row for row in st_raw[key] if row.get("model_version") == version
+                                   and isinstance(row.get("model_fingerprints"), dict)
+                                   and row["model_fingerprints"].get(slot) == identity]
             live_shadow_board = compute_live_shadow_scoreboard(st_raw)
             live_tf_board = compute_live_timeframe_breakdown(st_raw)
         except Exception as exc:
@@ -1429,7 +1481,7 @@ def train_and_validate(
         sync_lake=sync_lake,
         use_rest_tail=use_rest_tail,
         apply_live_filters=True,
-        include_retests=True,
+        include_retests=LIVE_POLICY in GUARDS, tp1_r=LIVE_TP1_R,
     )
     if len(all_records) < 120:
         raise RuntimeError(f"Insufficient training samples ({len(all_records)}) from Spot lake.")
@@ -1458,6 +1510,15 @@ def train_and_validate(
     reg_before = load_registry(models_dir / "registry.json")
     champ_eval_model, champ_train_end_ts = (None, None) if force_fresh_bootstrap else _load_champion_eval_model(models_dir, reg_before)
     eval_cutoff_ts = max(holdout_start_ts, (champ_train_end_ts + embargo_ns) if champ_train_end_ts else holdout_start_ts)
+    policy_model = select_model(MLMetaRanker.load(save_path)) if pinned else None
+    if pinned:
+        if policy_model.metadata.get("ml_enabled") is not True or champ_eval_model is None:
+            raise ValueError("Unverified frozen incumbent")
+        evaluation = champ_eval_model.model_fingerprints()
+        if evaluation.get("xgb") != XGB_FP or evaluation.get("ensemble") != CONTROL_FP or not champ_train_end_ts:
+            raise ValueError("Registered snapshot differs from pinned scorer")
+        if LIVE_POLICY == MAE_POLICY:
+            eval_cutoff_ts = max(eval_cutoff_ts, policy_model.excursion["cal_end"] + embargo_ns + 1)
     te_mask = entry_ts >= eval_cutoff_ts
     te_indices = np.where(te_mask)[0]
     if len(te_indices) < 50:
@@ -1666,7 +1727,19 @@ def train_and_validate(
 
     champion_oos: dict[str, Any] | None = None
     incumbent = None
-    if champ_eval_model is not None and champ_train_end_ts and champ_eval_model.is_regression:
+    guard1_metrics, guard_missing, guard_forward = None, None, None
+    if pinned:
+        lake = BinanceVisionDataLake(lake_dir=lake_dir, market="spot", use_rest_tail=False)
+        incumbent, scores, legacy, guard_missing = _policy_holdout(policy_model, te_records, X_te, lake)
+        champion_oos = _matched_replay(te_records, scores, MIN_ENTRY_R, stressed)["metrics"]
+        if legacy is not None:
+            from guard2_shadow import comparison
+            guard1_metrics = _matched_replay(te_records, legacy, MIN_ENTRY_R, stressed)["metrics"]
+            pair, quality = comparison(st_raw, datetime.now(timezone.utc).timestamp())
+            guard_forward = dict(**pair, **quality)
+        logger.info("Policy replay | %s | %s | TP1 %.2fR | missing history %d",
+                    LIVE_POLICY, incumbent[1][:12], LIVE_TP1_R, guard_missing)
+    elif champ_eval_model is not None and champ_train_end_ts and champ_eval_model.is_regression:
         # The registered snapshot must identify today's calling weights and threshold.
         live = MLMetaRanker.load(save_path)
         slot = champ_eval_model.active_model_name
@@ -1720,6 +1793,8 @@ def train_and_validate(
         if ((dry_run or not decision.promoted) and champ_eval_model is not None)
         else active_model_label
     )
+    if pinned:
+        retained_label = POLICIES[LIVE_POLICY][1]
     now_dt = datetime.now(timezone.utc)
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1735,7 +1810,7 @@ def train_and_validate(
         "incumbent_fingerprint": incumbent[1] if incumbent else None,
         "ml_enabled": True,  # Standing Preference #1: ML stays ON
         "ml_underperforming_rules": bool(not ml_beats_rules),
-        "active_model": active_model_name,
+        "active_model": incumbent[0] if pinned else active_model_name,
         "active_model_label": retained_label,
         "challenger_model_label": active_model_label,
         "selected_candidate": best_cand_name,
@@ -1747,7 +1822,12 @@ def train_and_validate(
         "verdict_summary": ("Research checks passed. No promotion." if dry_run and decision.promoted else decision.summary),
         "gate_reasons": decision.reasons,
         "gate_deltas": decision.deltas,
-        "active_version": reg_before.get("active_version"),
+        "active_version": POLICIES[LIVE_POLICY][0] if pinned else reg_before.get("active_version"),
+        "incumbent_policy": LIVE_POLICY,
+        "tp1_r": LIVE_TP1_R,
+        "guard_missing_history": guard_missing,
+        "guard1_oos_metrics": guard1_metrics,
+        "guard_forward": guard_forward,
         "half_life_days": half_life_days,
         "lookback_years": years,
         "model_families": model_families,

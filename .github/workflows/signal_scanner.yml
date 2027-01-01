@@ -79,19 +79,6 @@ jobs:
         if: ${{ !inputs.test_alert && env.STATE_UPLOAD_NEEDED == '1' && hashFiles('signal_state.json') != '' }}
         run: .venv/bin/python .github/scripts/private_ledger.py put
 
-      - name: Persist auto-rollback model state
-        if: ${{ !inputs.test_alert && env.AUTO_ROLLBACK_PERSIST == '1' }}
-        run: |
-          git add -A ml_weights.json models/registry.json 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "No rollback file changes to commit."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore(ml): persist live drawdown auto-rollback [skip ci]"
-          git push
-
       - name: Alert Telegram on failure
         if: failure()
         env:

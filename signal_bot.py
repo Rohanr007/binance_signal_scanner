@@ -82,11 +82,13 @@ from ml_ranker import (
     extract_feature_vector,
     extract_sequence_features,
 )
-from drift_monitor import observe_candidate, frozen_reference
-from model_registry import check_live_drawdown_rollback, target_cohort
+from drift_monitor import record_drift
+from model_registry import target_cohort
 from production_policy import MAE_FP, MAE_LIMIT, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
 from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME, LEGACY_FP
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
+from production_policy import (GUARDS, LEGACY_NAME, LEGACY_VERSION, POLICIES,
+                               drawdown_review, live_model, verified_entry)
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     MAX_ALERTS_PER_SCAN,
@@ -788,10 +790,11 @@ def _ml_status_badge(s: TradeSignal) -> str:
         return "Rules-only (ML off)"
     clean_r = 0.0 if abs(s.expected_r) < 0.0005 else s.expected_r
     edge_display = "<0.001R" if 0.0 < s.expected_r < 0.0005 else f"{clean_r:+.3f}R"
-    if s.model_version == MAE_VERSION:
+    if s.model_version in (MAE_VERSION, LEGACY_VERSION):
         risk = getattr(s, "mae_r", None)
         detail = f" · Est. adverse move {risk:.3f}R" if finite_real(risk) else ""
-        return f"{MAE_NAME} · entry score <code>{_html_escape(edge_display)}</code>{detail} · TP1 {s.tp1_r:g}R"
+        name = MAE_NAME if s.model_version == MAE_VERSION else LEGACY_NAME
+        return f"{name} · entry score <code>{_html_escape(edge_display)}</code>{detail} · TP1 {s.tp1_r:g}R"
     if s.model_version == XGB_VERSION:
         return f"{XGB_NAME} · entry score <code>{_html_escape(edge_display)}</code> · TP1 {s.tp1_r:g}R"
     conv = _ml_conviction_label(s)
@@ -934,26 +937,42 @@ def save_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
     atomic_write_json(path, state)
 
 
-def archive_legacy_ledger_if_needed(state: dict[str, Any], now_ts: float) -> bool:
-    """Archive pre-v2 ledger once and start fresh with honest 1m tracking."""
-    if int(state.get("__ledger_version__", 0) or 0) >= LEDGER_SCHEMA_VERSION:
+def _valid_ledger(state, now):
+    """Never interpret missing metadata as permission to reset a live portfolio."""
+    version = state.get("__ledger_version__")
+    if type(version) is not int or version != LEDGER_SCHEMA_VERSION:
         return False
-    old_ledger = state.get("__ledger__")
-    if isinstance(old_ledger, list) and old_ledger:
-        archive = state.get("__ledger_archive__")
-        if not isinstance(archive, list):
-            archive = []
-        archive.append(
-            {
-                "archived_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
-                "reason": "Upgrade to v2 honest 1m tracking (archived pre-fix ledger)",
-                "count": len(old_ledger),
-                "records": old_ledger,
-            }
-        )
-        state["__ledger_archive__"] = archive[-3:]
-    state["__ledger__"] = []
-    state["__ledger_version__"] = LEDGER_SCHEMA_VERSION
+    rows = state.get("__ledger__")
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") not in (
+                "OPEN", "UNFILLED", "LOSS", "WIN1", "WIN2", "EXPIRED", "INVALIDATED"):
+            return False
+        if row["status"] == "OPEN":
+            if not _watchable(row):
+                return False
+        elif not finite_real(row.get("resolved_at")):
+            return False
+    return (all(map(finite_real, _daily_and_dd_stats(state, now)))
+            and all(map(finite_real, _open_exposure(state)[2])))
+
+
+def _watchable(row):
+    return (isinstance(row, dict) and isinstance(row.get("sym"), str) and bool(row["sym"])
+            and row.get("dir") in ("LONG", "SHORT") and row.get("tf") in ("1h", "4h", "1h+4h")
+            and all(finite_real(row.get(k)) and row[k] > 0
+                    for k in ("sent_at", "entry", "sl", "tp1", "tp2"))
+            and row["entry"] != row["sl"]
+            and all(row.get(k) is None or finite_real(row[k]) for k in
+                    ("last_checked_ts", "hit_tp1_at", "filled_at", "fill_window_s", "expiry_s", "tp1_r")))
+
+
+def archive_legacy_ledger_if_needed(state: dict[str, Any], now_ts: float) -> bool:
+    """Initialize an empty local preview only. Live migrations require explicit review."""
+    if state:
+        return False
+    state.update(__ledger__=[], __ledger_version__=LEDGER_SCHEMA_VERSION)
     return True
 
 
@@ -1368,7 +1387,7 @@ def _build_ledger_dict(sig: TradeSignal, now_ts: float, *, shadow_reason: str = 
         rec["quant_v1"] = dict(sig._quant)
     if getattr(sig, "_valuation", None):
         rec["valuation_v1"] = sig._valuation
-    if sig.model_version == MAE_VERSION and finite_real(sig.mae_r):
+    if sig.model_version in (MAE_VERSION, LEGACY_VERSION) and finite_real(sig.mae_r):
         rec["mae_r"] = sig.mae_r
     if getattr(sig, "_context", None):
         rec[arena.CONTEXT] = sig._context
@@ -1487,7 +1506,7 @@ def _entry_veto(sig: TradeSignal, threshold: float) -> str:
         return "invalid_entry_grade"
     if not sig.ml_active or sig.ml_task != "regression":
         return "ml_unavailable_or_not_net_r"
-    if getattr(sig, "model_version", None) == MAE_VERSION:
+    if getattr(sig, "model_version", None) in (MAE_VERSION, LEGACY_VERSION):
         if not mae_pass(sig.setup_type, sig.mae_r):
             return "adverse_move" if finite_real(sig.mae_r) else "missing_mae"
         if (sig.model_preds or {}).get("mae") != sig.expected_r:
@@ -1582,11 +1601,16 @@ def scan_market_once(
 
     claims = delivery_store(os.environ) if send_telegram and os.getenv("SIGNAL_PRODUCTION") == "1" else None
     state = load_state(state_path)
-    if claims is not None and not isinstance(state.get("__ledger__"), list):
-        raise RuntimeError("Production ledger missing or invalid, refusing a fresh start")
-    state_changed = archive_legacy_ledger_if_needed(state, wall_start)
-    if state_changed:
-        logger.info("Archived legacy pre-v2 ledger and initialized fresh v2 ledger.")
+    state_changed = not send_telegram and archive_legacy_ledger_if_needed(state, wall_start)
+    trusted = _valid_ledger(state, wall_start)
+    if not trusted:
+        logger.error("Unverified ledger schema or risk state. Read-only monitoring, entries blocked.")
+        # Never persist a filtered, migrated or empty replacement. Delivery claims
+        # remain durable even when the original ledger has to be recovered.
+        rows = state.get("__ledger__")
+        state = {"__ledger__": [r for r in rows if _watchable(r)] if isinstance(rows, list) else []}
+        symbols = []
+        send_heartbeat = False
 
     needed_pairs: set[tuple[str, str]] = set()
     for sym in symbols:
@@ -1621,7 +1645,7 @@ def scan_market_once(
         for tf in timeframes
     )
     dynamic = symbols is SIGNAL_SYMBOLS and (in_fresh_window or allow_stale_bar)
-    need_macro_prefetch = send_heartbeat or allow_stale_bar or in_fresh_window
+    need_macro_prefetch = trusted and (send_heartbeat or allow_stale_bar or in_fresh_window)
     if not need_macro_prefetch:
         # Outside the entry window only monitoring, replay and BTC health need candles.
         needed_pairs = _monitor_pairs(monitor_symbols)
@@ -1725,24 +1749,28 @@ def scan_market_once(
                 if not _fresh_context(frame, tf, wall_start):
                     degraded_reasons.append(f"Missing recent closed BTCUSDT {tf} context")
 
-        rb_event = check_live_drawdown_rollback(state_path=state_path) if send_telegram else None
-        if rb_event and send_telegram and token and chat_id:
-            rb_msg = (
-                f"⚠️ <b>ML AUTO-ROLLBACK TRIGGERED</b>\n"
-                f"Reverted <code>{_html_escape(str(rb_event['from_version']))}</code> → "
-                f"<code>{_html_escape(str(rb_event['to_version']))}</code>\n"
-                f"Reason: Live drawdown <code>{float(rb_event['live_max_dd_r']):.2f}R</code> "
-                f"over <code>{int(rb_event['live_trades'])}</code> trades."
-            )
-            send_telegram_alert(token, chat_id, rb_msg)
+        if not trusted:
+            if send_telegram and token and chat_id:
+                notify_updates(state["__ledger__"], data_cache, wall_start,
+                               lambda msg: send_telegram_alert(token, chat_id, msg), claims=claims)
+            return []
 
-        ml_model = select_model(MLMetaRanker.load())
-        model_fingerprints = ml_model.model_fingerprints()
-        if LIVE_POLICY == MAE_POLICY and (ml_model.metadata or {}).get("ml_enabled") is True:
-            model_fingerprints["mae"] = MAE_FP
-            logger.info("%s | Champion %s %s | Challenger %s %s | policy %s",
-                        ENGINE_RELEASE, MAE_NAME, MAE_FP[:12], "VECTOR Guard 1.0",
-                        LEGACY_FP[:12], LIVE_POLICY)
+        # Evaluate the just-replayed ledger, not the previous on-disk registry snapshot.
+        if LIVE_POLICY in POLICIES:
+            review = drawdown_review(state["__ledger__"])
+            if review != state.get("__policy_review__"):
+                state["__policy_review__"] = review
+                state_changed = True
+            if review["review"]:
+                logger.warning("Policy drawdown review required | %s | no automatic replacement", review)
+
+        ml_model, model_fingerprints = live_model()
+        if LIVE_POLICY in GUARDS and model_fingerprints.get("mae"):
+            _, name, fingerprint = GUARDS[LIVE_POLICY]
+            rival = (f"{LEGACY_NAME} {LEGACY_FP[:12]}" if getattr(ml_model, "challenger", None)
+                     else "unavailable")
+            logger.info("%s | Champion %s %s | Challenger %s | policy %s",
+                        ENGINE_RELEASE, name, fingerprint[:12], rival, LIVE_POLICY)
         ridge_snapshot = ridge_shadow.load_snapshot()
         ml_enabled = ml_model.loaded and (ml_model.metadata.get("ml_enabled") is not False)
         raw_gate = (ml_model.metadata or {}).get(
@@ -1790,7 +1818,7 @@ def scan_market_once(
 
         # Stop new entries on a degraded feed. Ledger replay has already run
         # and setup reviews and persistence still execute below.
-        entry_symbols = symbols if not degraded_reasons and (in_fresh_window or allow_stale_bar) else ()
+        entry_symbols = symbols if ml_enabled and not degraded_reasons and (in_fresh_window or allow_stale_bar) else ()
         for sym in entry_symbols:
             prev_open = sym.upper() in locked_symbols
             for tf in timeframes:
@@ -1840,7 +1868,7 @@ def scan_market_once(
                                     timeframe=tf, bar_ts=idea["bar_ts"]), df, wall_start):
                                 if claims is not None:
                                     retests.append(idea)
-                                if LIVE_POLICY == MAE_POLICY:
+                                if LIVE_POLICY in GUARDS:
                                     live_retest = idea
                 except Exception:
                     logger.warning("Chart review unavailable", exc_info=True)
@@ -1957,16 +1985,16 @@ def scan_market_once(
 
     # Evaluate evidence separately. Portfolio risk below retains ALL history and open positions.
     cohort_state = target_cohort(state, LIVE_TP1_R)
-    if LIVE_POLICY == MAE_POLICY:
+    if LIVE_POLICY in GUARDS:
         for key in ("__ledger__", "__shadow_ledger__"):
             cohort_state[key] = [r for r in cohort_state[key]
-                                 if (r.get("model_fingerprints") or {}).get("mae") == MAE_FP]
+                                 if (r.get("model_fingerprints") or {}).get("mae") == GUARDS[LIVE_POLICY][2]]
     proof = evaluate_live_proof(extract_closed_r_from_ledger(cohort_state["__ledger__"]))
     daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
 
     # Re-score ALL active + shadow models with real live funding_rate & funding_z
     passed_stage2: list[TradeSignal] = []
-    slot = ("mae" if LIVE_POLICY == MAE_POLICY else ml_model.active_model_name) if ml_enabled else ""
+    slot = ("mae" if LIVE_POLICY in GUARDS else ml_model.active_model_name) if ml_enabled else ""
     try:
         matured = list(arena.matured(cohort_state, wall_start, slot, model_fingerprints.get(slot)))
     except (TypeError, ValueError, KeyError, AttributeError):
@@ -1991,16 +2019,24 @@ def scan_market_once(
         sig.funding_z = float(fz_val)
         sig.funding_source = f_src
         if sig._raw_eval is not None and ml_enabled:
-            ml_out = _score_all_ml_models(
-                sig._raw_eval,
-                ml_model=ml_model,
-                utc_hour=sig._utc_hour,
-                htf_bias_int=sig._htf_bias_int,
-                btc_bias_int=sig._btc_bias_int,
-                funding_rate_8h=fr_dec,
-                funding_z=sig.funding_z,
-                seq_feats=sig._seq_feats,
-            )
+            try:
+                ml_out = _score_all_ml_models(
+                    sig._raw_eval,
+                    ml_model=ml_model,
+                    utc_hour=sig._utc_hour,
+                    htf_bias_int=sig._htf_bias_int,
+                    btc_bias_int=sig._btc_bias_int,
+                    funding_rate_8h=fr_dec,
+                    funding_z=sig.funding_z,
+                    seq_feats=sig._seq_feats,
+                )
+            except Exception:
+                logger.error("Model inference failed. Blocking this scan's entries.")
+                decisions["model_failure"] += 1
+                passed_stage2.clear()
+                paper_candidates.clear()
+                ml_enabled = False
+                break
             sig.ml_prob = ml_out["ml_prob"]
             sig.ml_lr_prob = ml_out["ml_lr_prob"]
             sig.ml_gbdt_prob = ml_out["ml_gbdt_prob"]
@@ -2031,21 +2067,8 @@ def scan_market_once(
                 sig.confirmations = evidence(feat)
                 sig._ridge_observation = ridge_shadow.observe(ridge_snapshot, feat)
                 reference = profiles.get(sig.timeframe) if isinstance(profiles, dict) else None
-                if not profiles:
-                    reference = frozen_reference(sig.timeframe, fingerprint)
-                drift = observe_candidate(
-                    state,
-                    sig.timeframe,
-                    f"{sig.symbol}:{sig.bar_ts}:{sig.direction}",
-                    fingerprint,
-                    feat,
-                    sig.expected_r,
-                    reference,
-                )
+                record_drift(state, sig, fingerprint, feat, reference, logger)
                 state_changed = True
-                logger.info("Live PSI %s | %s n=%s pred=%s max_feature=%s reason=%s", sig.timeframe,
-                            drift.get("status"), drift.get("samples"), drift.get("pred_psi"),
-                            drift.get("max_feature_psi"), drift.get("reason", "-"))
 
         if sig.ml_active and finite_real(sig.expected_r):
             try:
@@ -2161,7 +2184,8 @@ def scan_market_once(
 
         # Recheck after cross-timeframe resolution.
         veto = _entry_veto(sig, champ_eval_th)
-        if veto:
+        if veto or not verified_entry(sig):
+            decisions["final_policy_veto"] += 1
             logger.warning("Final entry check blocked delivery")
             continue
         quant_line = vector_quant.note(sig._quant)
@@ -2266,10 +2290,10 @@ def scan_market_once(
         except Exception:
             logger.warning("Retest study unavailable. Retained checkpoint.", exc_info=True)
 
-    if claims is not None and (slot == "mae" or any(k in state for k in paper_review.CONTEXT_MATCH)):
+    if claims is not None and (LIVE_POLICY == MAE_POLICY or any(k in state for k in paper_review.CONTEXT_MATCH)):
         try:
             comparisons = paper_review.paired_books(
-                state, paper_candidates, bars_1m, wall_start, model_fingerprints,
+                state, paper_candidates if LIVE_POLICY == MAE_POLICY else [], bars_1m, wall_start, model_fingerprints,
                 "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
                 time.time(), match=paper_review.CONTEXT_MATCH)
             json.dumps(comparisons, allow_nan=False)
@@ -2291,7 +2315,7 @@ def scan_market_once(
                 champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS, time.time())
             if slot == "mae" or any(k in state for k in paper_review.MAE_MATCH):
                 paired.update(paper_review.paired_books(
-                    state, paper_candidates, bars_1m, wall_start, model_fingerprints,
+                    state, paper_candidates if LIVE_POLICY == MAE_POLICY else [], bars_1m, wall_start, model_fingerprints,
                     "mae", champ_eval_th, PORTFOLIO_RISK_CFG, MAX_ENTRY_DELAY_SECONDS,
                     time.time(), match=paper_review.MAE_MATCH))
             for previous in paper_review.LEGACY_MATCHES:
