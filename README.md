@@ -98,7 +98,7 @@ A candidate can also qualify with one material economic improvement and a win ra
 - VECTOR Guard retains the 0.75R adverse movement cutoff and +0.010R minimum predicted net return. Scan logs count otherwise positive breakout forecasts rejected between 0.75R inclusive and 0.80R exclusive by side. These counts cannot authorize entries.
 - There is no mandatory wait after a position resolves. Duplicate decisions and unresolved symbols stay locked. The 48-hour 1H and 192-hour 4H windows limit holding time. The separate 192-hour training embargo keeps validation samples away from training outcomes. A training-only 1H run uses 48 hours.
 
-Model weights and fingerprints are unchanged. Earlier replay results do not establish the performance of this release.
+Confluence 1.3 changed ranking and risk checks while retaining the Guard 2.0 weights. Its historical replay covers a fixed market list. Live hourly rotation needs separate forward evidence.
 
 ### VECTOR Confluence 1.2 · Quantitative ranking
 
@@ -112,20 +112,22 @@ Method reference · [Quant Trading Math](https://github.com/51bodila/quant-tradi
 
 ### VECTOR Guard 2.0 production policy
 
-On December 31, 2026 (IST), the operator selected Guard 2.0 before 20 matched forward outcomes. This one-time exception does not change future promotion rules. The 12% modeled drawdown ceiling, sizing, grades and exits remain in force. Guard 2.0 checks volume breakouts and first retests. Missing or incomplete hourly history blocks these entries. Loss probabilities are diagnostic only. The December 29 model scores the same opportunities independently. VECTOR Edge still supplies the entry score.
+On December 31, 2026 (IST), the operator selected Guard 2.0 before 20 matched forward outcomes. This one-time exception does not change future promotion rules. The 12% modeled drawdown ceiling, sizing, grades and exits remain in force. Guard 2.0 checks volume breakouts and first retests. Missing or incomplete hourly history blocks these entries. Loss probabilities are diagnostic only. The December 29 model independently scores eligible paired breakout observations. If its snapshot fails verification, comparison pauses while a verified Champion can continue. VECTOR Edge still supplies the entry score.
 
 Guard 2.0’s 80 trees use 41 inputs including timeframe, retest status, hourly volatility regime, directional tail losses and autocorrelation. Training used 11,645 breakouts and 60 retests. A later block of 2,972 fills calibrated the loss estimate after a 192-hour embargo.
 
-[Paired historical replay](models/guard2_report.json) across 6,149 opportunities from October 25, 2025 through November 28, 2026 UTC. Both policies use the same entry scorer, risk rules and 0.75R adverse movement limit. Stress adds 0.05R in costs per fill. These simulations isolate the filter and do not reproduce every live ranking or fill.
+[Frozen Guard replay](models/guard2_report.json) · [January 2 workflow](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/53184429960). The fixed 50-market study matched 10,220 opportunities from October 25, 2025 through November 29, 2026 UTC. All 7,418 breakout and retest candidates had usable Guard inputs. Both policies use the same entry scorer, 1.2R first target, risk rules and 0.75R adverse-movement cutoff. Stress adds 0.05R per fill and recalculates every portfolio decision. The hourly market rotation and live order books require separate forward validation.
 
-| Market and model | Fills | Return | Max drawdown | Mean net R | Stress return | Stress drawdown |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Spot Guard | 946 | 40.01% | 11.33% | 0.1195 | 15.64% | 11.96% |
-| Spot Guard 2.0 | 929 | 40.58% | 10.94% | 0.1046 | 21.85% | 11.97% |
-| Futures Guard | 892 | 29.24% | 11.22% | 0.1235 | 14.36% | 11.54% |
-| Futures Guard 2.0 | 866 | 30.40% | 11.45% | 0.0884 | 12.30% | 11.95% |
+| Market and filter | Fills | Win rate | Return | Max drawdown | Mean net R | Stress return | Stress drawdown |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Spot Guard 1.0 | 1,204 | 51.58% | 37.96% | 10.86% | 0.0909 | 5.96% | 11.98% |
+| Spot Guard 2.0 | 1,128 | 49.20% | 34.02% | 11.83% | 0.0325 | 21.19% | 11.95% |
+| Futures Guard 1.0 | 668 | 48.35% | 14.42% | 11.97% | 0.0037 | 3.74% | 11.93% |
+| Futures Guard 2.0 | 691 | 50.07% | 31.76% | 11.94% | 0.0284 | 19.51% | 11.94% |
 
-Adverse movement error fell from 0.2991R to 0.2909R over 2,283 filled futures examples, including only five retests. Loss probability scored worse than a constant baseline (Brier 0.2508 vs 0.2499, lower is better). Stressed futures expectancy fell from 0.0616R to 0.0025R. Live profitability is unproven. Arena compares resolved paired opportunities, including setups the Champion declined. Future promotion still requires forward validation, input stability, walk-forward checks and drawdown within 12%.
+Guard 2.0 improved futures return but trailed Guard 1.0 on ordinary spot return and expectancy. Under stress, Guard 2.0 averaged +0.0089R on futures and +0.0092R on spot, both with profit factor 1.017. The small margins and drawdowns close to 12% warrant caution. The [earlier study](https://github.com/Rohanr007/binance_signal_scanner/blob/ea03395e9e7d87a2eccd0752d2dd79e43ec433c9/models/guard2_report.json) covered fewer opportunities. Changes between studies cannot be attributed to the missing-history fix.
+
+Adverse movement error fell from 0.2997R to 0.2923R over 3,773 filled futures examples, including only 16 retests. The loss estimate scored worse than a constant baseline (Brier 0.2516 vs 0.2499, lower is better). Live profitability is unproven.
 
 ### Historical research
 
@@ -155,7 +157,7 @@ The ledger models closed signals and carries equity and its peak across history 
 
 A replacement must earn positive net expectancy and portfolio return with profit factor above one. **51% wins is a target.** Promotion requires a shared time window and opportunity set, the 192-hour embargo, separate risk-aware replays with at least 120 fills apiece, and a material overall improvement. Both ordinary and stressed candidate drawdowns must stay within **12% before rounding**. Stress charges another 0.05R per fill and recalculates decisions. Missing inputs, inadequate walk-forward results, excess drift or fewer than 20 exact paired forward outcomes block replacement.
 
-Read [the matched evaluation](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52139856828) for the incumbent and candidate in `gate_summary.json`. Compare the 5, 10, 15, 20 and 30 pair rankings and unrestricted baseline in `universe_report.json`. Funding accrues only after entry and on the quantity remaining after the first target. These simulations cannot establish realized returns. Check the [independent native study](docs/DEDICATED_MARKETS.md) separately because dates, execution and costs differ.
+Read the latest [matched evaluation](.github/workflows/champion_review.yml) artifact. Check `incumbent_policy`, `incumbent_fingerprint`, `tp1_r` and `guard_missing_history` in `gate_summary.json` before comparing models. Compare the 5, 10, 15, 20 and 30 pair rankings and unrestricted baseline in `universe_report.json`. Funding accrues only after entry and on the quantity remaining after the first target. These simulations cannot establish realized returns. Check the [independent native study](docs/DEDICATED_MARKETS.md) separately because dates, execution and costs differ.
 
 ### Following a delivered setup
 
@@ -167,20 +169,21 @@ Archive scores for the frozen pair of models were trained on the original exits.
 
 ## What changes each week
 
-The [Sunday research job](https://github.com/Rohanr007/binance_signal_scanner/actions/workflows/ml_retrain.yml) runs in the public repository at 05:30 IST. Its [comparison code](universe_review.py) writes `universe_report.json` inside the weekly artifact. No additional signal scheduler is needed.
+The [Sunday research job](.github/workflows/ml_retrain.yml) runs at 05:30 IST. Manual and scheduled research both run read-only. A report can recommend review. Changing a frozen policy requires a separate operator decision.
 
-1. Rebuild historical weekly rankings and train a separate Ridge model on the earlier exit policy. Each fit uses only resolved examples entered more than 192 hours before that week. Older examples lose half their weight every 180 days.
-2. Review delivered, filled alerts for the same model. Estimate forecast error over 12 weeks, putting more weight on recent observations. Compare prior-week outcomes with the correction available before each alert. Missing history stays unknown.
-3. Compare the frozen Champion at half risk with an earlier first target of 1.20R across every liquidity tier, including an extra 0.05R per fill. This diagnostic cannot change live exits.
-4. Save a research snapshot, historical scores and extra-cost results. Check the latest archive date because funding data can lag live alerts. Current weights stay frozen unless a replacement passes independent checks.
+- **Policy comparison** in `gate_summary.json` uses the pinned XGBoost score, Guard 2.0 filter and 1.2R first target. The weekly candidate trains on 1.2R exits and competes on the same fixed-list spot holdout. Guard 1.0 also receives its own portfolio replay. Each portfolio starts flat and runs again with 0.05R extra cost per fill. Incomplete breakout history blocks Guard 2.0. The report counts affected positive-edge opportunities.
+- **Forward evidence** comes from the private ledger in the weekly job. Only the matching exit target, version and policy fingerprint enter the comparison. The Guard pair uses filled, resolved breakouts. The candidate also needs matching stored predictions. Pull request runs have no private ledger, so forward checks cannot pass there.
+- **Liquidity and exit studies** in `universe_report.json` use the older registered ensemble and separate Ridge experiments. They explore fixed lists, weekly liquidity ranks and half-risk exits. Historical candles cannot recreate live books, hourly selection, delivery timing or every fill.
 
 ### Drift monitoring
 
-XGBoost and the registered ensemble use separate 1H and 4H reference histograms from pre-evaluation candidates. The [XGBoost reference](https://github.com/Rohanr007/binance_signal_scanner/actions/runs/52395848019) uses 49,914 hourly and 11,442 four-hour observations. They require the same model fingerprint. Each timeframe needs 50 distinct observations before reporting PSI and retains the latest 256. Unknown drift is never recorded as a zero reading. Drift telemetry does not certify the expected return of an individual alert.
+The scanner tracks XGBoost entry scores and Guard 2.0 adverse-movement estimates separately on 1H and 4H. The [XGBoost reference](models/xgb_drift_baselines.json) covers 36 inputs. The [Guard reference](models/guard2_drift_baselines.json) covers 41, including the five breakout-specific inputs, from 31,443 hourly and 6,542 four-hour examples. Both use pre-holdout observations and require a matching fingerprint. The registered ensemble keeps its own research reference.
+
+Each stream warms up over 50 distinct observations and retains at most 256. Logs name the three features with the highest PSI and count consecutive high readings on distinct samples. The comparison thresholds are 0.20 for predictions, 0.25 for mean feature PSI and 0.50 for any feature. These are diagnostic in live scans. The training gate separately checks candidate drift. Missing references and invalid samples cannot establish stability.
 
 ### Research jobs
 
-- [Matched replay](.github/workflows/champion_review.yml) compares the registered snapshot, frozen baselines and alternative exit levels. It never writes weights.
+- [Matched replay](.github/workflows/champion_review.yml) runs the registered comparison study and checks the weekly policy benchmark. It never writes weights.
 - [Weekly training](.github/workflows/ml_retrain.yml) runs Sundays at 05:30 IST in dry-run mode. A scheduled run cannot replace the Champion.
 - [Market research](.github/workflows/market_research.yml) checks separate spot and futures candidates after a successful scheduled training run. Read the parity result separately from historical performance.
 
@@ -212,8 +215,10 @@ Coverage varies with listing dates. Check dates, funding source, costs, fill cou
 
 ## Operations
 
-- Preserve the private durable ledger and `signal-delivery-claims` branch in the public scanner. The scanner restores and writes raw state through an identity-restricted storage service; the public terminal serves only a minimized, modeled view. Missing state requires investigation; never initialize an empty live ledger.
-- Keep the active `ml_weights.json`, the [registry](models/registry.json) and versioned evaluation snapshots together. Verify active model predictions after a rollback.
+- **Ledger recovery.** Preserve the private ledger and the `signal-delivery-claims` branch. The scanner requires schema version 2. An unknown version or invalid portfolio state blocks new entries and ledger replacement. Recognizable positions can still receive protective reviews when their data is available. Recover the last verified snapshot and reconcile outstanding claims, original exits, reserved risk, equity and peak before resuming. Never initialize a new live ledger to clear a block.
+- **Model recovery.** Invalid model metadata, hashes or weights pause entries. Valid ledger replay and protective reviews continue. Restore the pinned files and confirm the next scan reports the expected policy, version and fingerprint. A green workflow alone does not establish that entries were enabled.
+- **Drawdown review.** The scanner records a review flag when the retained, delivered cohort for the active policy has at least ten completed fills and a peak-to-trough decline of 8R or more. This is a review in trade-risk units. The 12% portfolio admission limit separately uses all positions, the equity checkpoint and reserved risk.
+- **Rollback.** Only after explicit operator approval, change `LIVE_POLICY` in [production_policy.py](production_policy.py) through a reviewed commit. Guard 2.0 uses `MAE_POLICY` (c8b83fe2ebb2), Guard 1.0 uses `LEGACY_POLICY` (10115b3889c5), and standalone Edge uses `"xgb-12-v1"` (8d5c2059fbd2). Each keeps TP1 at 1.2R. Verify the chosen snapshot and run the safety suite before merging. Check the next scan and private ledger read-back. Open positions retain their own terms. No drawdown event can switch the policy automatically.
 - Keep credentials in the deployment secret store. Local ledgers, caches and generated research outputs stay out of commits.
 
 ### Reading the chart

@@ -56,7 +56,7 @@ def _verified_component(registered, policy):
     if not isinstance(registered.metadata, dict):
         return disabled_model()
     model = copy(registered)
-    model.metadata = dict(registered.metadata or {})
+    model.metadata = dict(registered.metadata)
     fingerprints = registered.model_fingerprints()
     if (policy not in POLICIES or not model.loaded or not model.is_regression
             or model.metadata.get("ml_enabled") is not True or model.xgb is None
@@ -121,6 +121,9 @@ def score_policy(sig, model, features, frame=None, now=None):
     legacy = sig.model_version == LEGACY_VERSION
     sig.model_label = LEGACY_NAME if legacy else MAE_NAME
     sig.mae_r = None
+    sig._guard_features = None
+    sig.model_preds.pop("mae", None)
+    sig.model_gates.pop("mae", None)
     if legacy and sig.setup_type in ("Volume Breakout", "Breakout Retest"):
         try:
             sig.mae_r = estimate_mae(model.excursion, features)
@@ -146,6 +149,7 @@ def score_policy(sig, model, features, frame=None, now=None):
     sig.model_gates["xgb"] = edge >= MIN_ENTRY_R
     sig.model_gates["mae"] = sig.model_gates["xgb"] and mae_pass(sig.setup_type, sig.mae_r)
 
+
 def live_model():
     """One fault boundary for loading and hashing. Disabled models have no delivery identity."""
     try:
@@ -170,12 +174,28 @@ def verified_entry(sig, policy=LIVE_POLICY):
     preds = getattr(sig, "model_preds", None) or {}
     gates = getattr(sig, "model_gates", None) or {}
     slot = "mae" if policy in GUARDS else "xgb"
-    return (sig.model_version == version and sig.tp1_r == 1.2
+    return (all(isinstance(m, dict) for m in (fp, preds, gates))
+            and getattr(sig, "model_version", None) == version and getattr(sig, "tp1_r", None) == 1.2
             and fp.get(slot) == expected and fp.get("xgb") == XGB_FP
             and fp.get("ensemble") == CONTROL_FP and gates.get(slot) is True
             and preds.get("xgb") == sig.expected_r == preds.get(slot)
             and finite_real(sig.expected_r) and sig.expected_r >= MIN_ENTRY_R
-            and (slot == "xgb" or mae_pass(sig.setup_type, sig.mae_r)))
+            and (slot == "xgb" or mae_pass(sig.setup_type, getattr(sig, "mae_r", None))))
+
+
+def policy_cohort(state, policy=LIVE_POLICY):
+    """Keep the active exit horizon, version and snapshot together in every scoreboard."""
+    from model_registry import target_cohort
+    if policy not in POLICIES:
+        return target_cohort(state, DEFAULT_TP1_R)
+    version, _, identity = POLICIES[policy]
+    slot = "mae" if policy in GUARDS else "xgb"
+    cohort = target_cohort(state, 1.2)
+    for key in ("__ledger__", "__shadow_ledger__"):
+        cohort[key] = [row for row in cohort[key] if row.get("model_version") == version
+                       and isinstance(row.get("model_fingerprints"), dict)
+                       and row["model_fingerprints"].get(slot) == identity]
+    return cohort
 
 
 def drawdown_review(rows, policy=LIVE_POLICY):

@@ -67,7 +67,8 @@ def test_rotation_and_hard_gates_override_retention():
 
 @pytest.mark.parametrize("outage", [False, True])
 def test_rotation_keeps_open_positions_and_reuses_hours(tmp_path, outage):
-    old = dict(sym="ARKMUSDT", sent_at=NOW-100, status="OPEN")
+    old = dict(sym="ARKMUSDT", sent_at=NOW-100, status="OPEN",
+               dir="LONG", tf="1h", entry=100., sl=99., tp1=101.2, tp2=102.5, risk_pct=.5)
     state = {"__ledger_version__":bot.LEDGER_SCHEMA_VERSION, "__ledger__":[old]}
     report = dict(symbols=["AEROUSDT"], covered=199, eligible=40, at=NOW)
     with (patch.object(bot, "load_state", return_value=state),

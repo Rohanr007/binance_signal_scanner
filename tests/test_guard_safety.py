@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -67,7 +67,7 @@ class GuardSafety(unittest.TestCase):
                 base.metadata = [1]
             elif failure == "tree":
                 base.xgb.trees[0]["t"] = float("inf")
-            with patch.object(guard2_shadow, "load", return_value=None):
+            with (patch.object(guard2_shadow, "load", return_value=None) if failure == "guard" else nullcontext()):
                 disabled = policy.select_model(base)
                 self.assertFalse(disabled.metadata["ml_enabled"])
                 self.assertFalse(disabled.model_fingerprints())
@@ -141,3 +141,63 @@ class GuardSafety(unittest.TestCase):
             self.assertEqual(check_portfolio_risk_gate("LONG", [], 0., dd)[0], allowed)
         self.assertFalse(check_portfolio_risk_gate("LONG", ["SHORT"], 0., 11.6,
                                                 open_pre_tp1_risks=[.005])[0])
+
+    def test_matching_policy_is_required_for_scoring_outcomes(self):
+        row = dict(monitored(), model_version=policy.MAE_VERSION, model_fingerprints={"mae":policy.MAE_FP})
+        rows = [row, dict(row, tp1_r=1.5), dict(row, model_version=policy.LEGACY_VERSION),
+                dict(row, model_fingerprints={"mae":policy.LEGACY_FP}), dict(row, model_fingerprints=[])]
+        state = {"__ledger__":rows, "__shadow_ledger__":rows}
+        cohort = policy.policy_cohort(state, policy.MAE_POLICY)
+        self.assertEqual(cohort["__ledger__"], [row])
+        self.assertEqual(cohort["__shadow_ledger__"], [row])
+        self.assertEqual(len(state["__ledger__"]), 5)
+
+    def test_invalid_checkpoint_preserves_live_snapshot(self):
+        for bad in (dict(equity=.9, peak=.7), dict(equity=0., peak=1.)):
+            state = {"__ledger_version__":2, "__ledger__":[monitored()], "__equity_checkpoint__":bad}
+            self.assertEqual(self.scan(state, MLMetaRanker.load()), (json.dumps(state), False))
+
+    def test_guard1_rollback_uses_legacy_weights_and_cutoff(self):
+        model = policy.select_model(MLMetaRanker.load(), policy.LEGACY_POLICY)
+        sig = SimpleNamespace(setup_type="Volume Breakout", model_version=policy.LEGACY_VERSION,
+                              expected_r=.02, model_preds={"xgb":.02}, model_gates={}, tp1_r=1.2,
+                              model_fingerprints=dict(model.model_fingerprints(), mae=policy.LEGACY_FP))
+        policy.score_policy(sig, model, np.zeros(36))
+        self.assertEqual(sig.mae_r, policy.estimate_mae(policy.load_excursion(), np.zeros(36)))
+        self.assertTrue(policy.verified_entry(sig, policy.LEGACY_POLICY))
+        self.assertFalse(policy.verified_entry(sig, policy.MAE_POLICY))
+        sig.mae_r = .75
+        self.assertFalse(policy.verified_entry(sig, policy.LEGACY_POLICY))
+
+    def test_private_writer_rejects_unversioned_data_before_authentication(self):
+        import runpy
+        path = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "private_ledger.py"
+        write = runpy.run_path(str(path))["write_private"]
+        with patch.dict(write.__globals__, authorized=lambda: self.fail("unexpected authentication")):
+            for v in (None, 1, 3, "2", 2.0):
+                raw = json.dumps({"__ledger__":[], "__ledger_version__":v}).encode()
+                with self.assertRaisesRegex(RuntimeError, "schema"):
+                    write(raw, "unused", {})
+
+    def test_frozen_reference_and_replay_match_the_deployed_filter(self):
+        from drift_monitor import frozen_reference
+        from ml_ranker import compute_psi_against_profile
+        from model_registry import load_registry
+        cutoff = next(v["train_end_ts"] for v in load_registry()["versions"]
+                      if v["version"] == "v20261225_0929")
+        for tf in ("1h", "4h"):
+            row = frozen_reference(tf, policy.MAE_FP)
+            self.assertEqual(row["cutoff"], cutoff)
+            self.assertLess(row["last_exit"], cutoff)
+            result = compute_psi_against_profile(row["profile"], np.zeros((50,41)),
+                                                 np.zeros(50), names=guard2.SCHEMA)
+            self.assertTrue(result["valid"])
+            self.assertEqual(set(result["feature_psi"]), set(guard2.SCHEMA))
+        report = json.loads(guard2_shadow.PATH.with_name("guard2_report.json").read_text())
+        self.assertEqual(report["policy"], policy.MAE_FP)
+        self.assertEqual(report["sha256"], policy.GUARD2_SHA)
+        self.assertEqual(report["xgb"], policy.XGB_FP)
+        self.assertFalse(report["promotion"])
+        for name in ("spot_v1", "spot_v2", "perp_v1", "perp_v2"):
+            for stats in report[name].values():
+                self.assertEqual(stats["within_cap"], stats["portfolio_dd_unrounded_pct"] <= 12)

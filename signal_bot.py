@@ -83,12 +83,11 @@ from ml_ranker import (
     extract_sequence_features,
 )
 from drift_monitor import record_drift
-from model_registry import target_cohort
 from production_policy import MAE_FP, MAE_LIMIT, MAE_POLICY, MAE_VERSION, mae_pass, score_policy
 from production_policy import ENGINE_RELEASE, MAE_NAME, XGB_NAME, LEGACY_FP
 from production_policy import LIVE_POLICY, LIVE_TP1_R, XGB_VERSION, select_model
 from production_policy import (GUARDS, LEGACY_NAME, LEGACY_VERSION, POLICIES,
-                               drawdown_review, live_model, verified_entry)
+                               drawdown_review, live_model, policy_cohort, verified_entry)
 from signal_core import (
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
     MAX_ALERTS_PER_SCAN,
@@ -943,14 +942,20 @@ def _valid_ledger(state, now):
     if type(version) is not int or version != LEDGER_SCHEMA_VERSION:
         return False
     rows = state.get("__ledger__")
-    if not isinstance(rows, list):
+    shadows = state.get("__shadow_ledger__", [])
+    if not isinstance(rows, list) or not isinstance(shadows, list):
         return False
+    for row in shadows:
+        if not isinstance(row, dict) or (row.get("status", "OPEN") == "OPEN" and
+                (not finite_real(row.get("sent_at")) or
+                 (row.get("last_checked_ts") is not None and not finite_real(row["last_checked_ts"])))):
+            return False
     for row in rows:
         if not isinstance(row, dict) or row.get("status") not in (
                 "OPEN", "UNFILLED", "LOSS", "WIN1", "WIN2", "EXPIRED", "INVALIDATED"):
             return False
         if row["status"] == "OPEN":
-            if not _watchable(row):
+            if not _watchable(row) or not finite_real(row.get("risk_pct")):
                 return False
         elif not finite_real(row.get("resolved_at")):
             return False
@@ -964,8 +969,10 @@ def _watchable(row):
             and all(finite_real(row.get(k)) and row[k] > 0
                     for k in ("sent_at", "entry", "sl", "tp1", "tp2"))
             and row["entry"] != row["sl"]
+            and finite_real(row.get("tp1_r", DEFAULT_TP1_R))
+            and 0 < row.get("tp1_r", DEFAULT_TP1_R)
             and all(row.get(k) is None or finite_real(row[k]) for k in
-                    ("last_checked_ts", "hit_tp1_at", "filled_at", "fill_window_s", "expiry_s", "tp1_r")))
+                    ("last_checked_ts", "hit_tp1_at", "filled_at", "fill_window_s", "expiry_s", "funding_rate_8h")))
 
 
 def archive_legacy_ledger_if_needed(state: dict[str, Any], now_ts: float) -> bool:
@@ -1984,11 +1991,7 @@ def scan_market_once(
     intel_ms = (time.monotonic() - t_int) * 1000.0
 
     # Evaluate evidence separately. Portfolio risk below retains ALL history and open positions.
-    cohort_state = target_cohort(state, LIVE_TP1_R)
-    if LIVE_POLICY in GUARDS:
-        for key in ("__ledger__", "__shadow_ledger__"):
-            cohort_state[key] = [r for r in cohort_state[key]
-                                 if (r.get("model_fingerprints") or {}).get("mae") == GUARDS[LIVE_POLICY][2]]
+    cohort_state = policy_cohort(state)
     proof = evaluate_live_proof(extract_closed_r_from_ledger(cohort_state["__ledger__"]))
     daily_r, current_dd_pct = _daily_and_dd_stats(state, wall_start)
 
@@ -2391,8 +2394,7 @@ def scan_market_once(
 
     if claims is not None:
         try:
-            cohort = [r for r in state.get("__ledger__", []) if r.get("tp1_r", DEFAULT_TP1_R) == LIVE_TP1_R
-                      and r.get("watch_enabled") is True
+            cohort = [r for r in policy_cohort(state)["__ledger__"] if r.get("watch_enabled") is True
                       and r.get("full_minutes_only") is True and not r.get("shadow_reason")
                       and model_fingerprints.get(slot)
                       and (r.get("model_fingerprints") or {}).get(slot) == model_fingerprints[slot]]

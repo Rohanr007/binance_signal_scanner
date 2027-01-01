@@ -75,14 +75,14 @@ from model_registry import (
     compute_time_decay_weights,
     evaluate_promotion_gate,
     load_registry,
-    paired_shadow_scoreboard, target_cohort,
+    paired_shadow_scoreboard,
     promote_champion,
     purged_walk_forward_folds,
     record_rejection,
 )
 from regime import MarketRegimeDetector
 from production_policy import (LIVE_POLICY, LIVE_TP1_R, POLICIES, GUARDS, LEGACY_POLICY,
-                               MAE_POLICY, CONTROL_FP, XGB_FP, select_model, mae_pass)
+                               MAE_POLICY, CONTROL_FP, XGB_FP, select_model, mae_pass, policy_cohort)
 from signal_core import (
     MIN_PULLBACK_SCORE,
     DEFAULT_LIMIT_ENTRY_ATR_OFFSET,
@@ -1461,18 +1461,16 @@ def train_and_validate(
     live_tf_board: dict[str, dict[str, Any]] = {}
     if state_path.exists():
         try:
-            st_raw = target_cohort(json.loads(state_path.read_text(encoding="utf-8")), LIVE_TP1_R)
-            if pinned:
-                version, _, identity = POLICIES[LIVE_POLICY]
-                slot = "mae" if LIVE_POLICY in GUARDS else "xgb"
-                for key in ("__ledger__", "__shadow_ledger__"):
-                    st_raw[key] = [row for row in st_raw[key] if row.get("model_version") == version
-                                   and isinstance(row.get("model_fingerprints"), dict)
-                                   and row["model_fingerprints"].get(slot) == identity]
+            from signal_bot import _valid_ledger
+            restored = json.loads(state_path.read_text(encoding="utf-8"))
+            if not _valid_ledger(restored, datetime.now(timezone.utc).timestamp()):
+                raise ValueError("Unverified ledger. Forward evidence unavailable.")
+            st_raw = policy_cohort(restored)
             live_shadow_board = compute_live_shadow_scoreboard(st_raw)
             live_tf_board = compute_live_timeframe_breakdown(st_raw)
         except Exception as exc:
-            logger.warning("Could not load signal_state shadow scoreboard: %s", exc)
+            st_raw, live_shadow_board, live_tf_board = {}, {}, {}
+            logger.warning("Forward evidence unavailable (%s)", type(exc).__name__)
 
     all_records, ds_summary, macro_regime = load_spot_lake_and_build_records(
         lake_dir=lake_dir,
