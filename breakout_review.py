@@ -184,7 +184,8 @@ def summary(rows, stress):
         month = str(pd.Timestamp(r["exit_ts"], unit="ns"))[:7]
         monthly[month] += float(np.log(max(1e-8, 1+r["r"]*r["eff_risk_pct"]/100)))
     stats["monthly"] = dict(monthly)
-    stats.update(fills=len(fills), losses=sum(bool(r["r"] < 0) for r in fills),
+    stats.update(portfolio_dd_unrounded_pct=m.get("portfolio_dd_unrounded_pct"),
+                 fills=len(fills), losses=sum(bool(r["r"] < 0) for r in fills),
                  stops=sum(r["status"] == "LOSS" for r in fills),
                  breakout_fills=sum(r["setup"] == BREAKOUT for r in fills),
                  within_cap=bool(fills and m["portfolio_dd_unrounded_pct"] <= 12))
@@ -203,6 +204,10 @@ def main():
     records, _, _ = load_spot_lake_and_build_records(years=10, use_rest_tail=False,
                                                        research_levels=True, include_retests=True, tp1_r=1.2)
     records = [r for r in records if entry_grade(r["score"])]
+    from production_policy import XGB_FP, CONTROL_FP
+    fp = model.model_fingerprints()
+    if fp.get("xgb") != XGB_FP or fp.get("ensemble") != CONTROL_FP:
+        raise ValueError("Replay requires the pinned evaluation snapshot")
     scores = model.xgb.predict_raw_batch(np.array([r["feat"] for r in records]))
     if not np.isfinite(scores).all():
         raise ValueError("Nonfinite baseline")

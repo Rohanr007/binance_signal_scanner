@@ -77,3 +77,18 @@ class TestExport(unittest.TestCase):
         self.assertEqual(json.loads(encode(report)), dict(losses=12, cap=True, edge=.25))
         with self.assertRaises(ValueError):
             encode({"metric":np.float32("nan")})
+
+
+class TestFrozenGuard(unittest.TestCase):
+    def test_missing_history_cannot_inherit_legacy_decision(self):
+        from guard2_review import guard_decisions
+        from guard2 import TYPES, SCHEMA
+        legacy = dict(base=.6, trees=[], features=list(range(36)))
+        current = dict(features=SCHEMA, base=.75, trees=[], calibration=[0, 1])
+        for setup in TYPES:
+            row = dict(setup=setup, feat=np.zeros(36))
+            self.assertEqual(guard_decisions(row, legacy, current), (True, False, None))
+            row["x2"] = np.zeros(41)
+            self.assertEqual(guard_decisions(row, legacy, current)[:2], (True, False))
+            self.assertEqual(guard_decisions(row, legacy, dict(current, base=.74))[:2], (True, True))
+        self.assertEqual(guard_decisions(dict(setup="Liquidity Sweep"), legacy, current)[:2], (True, True))

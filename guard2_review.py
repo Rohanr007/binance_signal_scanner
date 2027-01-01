@@ -1,15 +1,12 @@
 """Paired offline study, never an automatic model promotion."""
-import base64
-import hashlib
 import json
-import zlib
 from collections import Counter
 
 import numpy as np
 
 from breakout_review import HOUR, as_bars, encode, paired, summary
 from guard2 import SCHEMA, TYPES, forecast, probability, vector
-from production_policy import MAE_LIMIT, estimate_mae, load_excursion
+from production_policy import MAE_FP, GUARD2_SHA, LEGACY_FP, XGB_FP, estimate_mae, load_excursion, mae_pass
 
 
 def calibrate(scores, labels):
@@ -84,39 +81,70 @@ def enrich(rows, lake):
                     r["x2"] = x
 
 
+def guard_decisions(row, legacy, snapshot):
+    """Both filters see the same opportunity. Missing history vetoes Guard 2."""
+    setup = row["setup"]
+    if setup not in TYPES:
+        keep = mae_pass(setup, None)
+        return keep, keep, None
+    old = estimate_mae(legacy, row["feat"])
+    result = forecast(snapshot, row.get("x2"))
+    if result is None:
+        return mae_pass(setup, old), False, None
+    new, probability = result
+    return mae_pass(setup, old), mae_pass(setup, new), (old, new, probability)
+
+
+def export_reference(rows, snapshot, cutoff):
+    """Aggregate pre-holdout breakout inputs only. No outcomes or weights exported."""
+    from ml_ranker import build_reference_profile, compute_psi_against_profile
+    for tf in ("1h", "4h"):
+        sample = [r for r in rows if r["tf"] == tf and r["exit_ts"] < cutoff
+                  and r["entry_ts"] < cutoff-192*HOUR and "x2" in r]
+        if len(sample) < 200:
+            raise ValueError("Insufficient Guard development data")
+        x = np.stack([r["x2"] for r in sample])
+        scores = np.array([forecast(snapshot, a)[0] for a in x])
+        profile = build_reference_profile(x, scores, names=SCHEMA)
+        check = compute_psi_against_profile(profile, x, scores, names=SCHEMA)
+        if not check["valid"] or max(check["pred_psi"], check["max_feature_psi"]) > 1e-10:
+            raise ValueError("Invalid Guard reference")
+        data = encode(dict(timeframe=tf, fingerprint=MAE_FP, n=len(sample),
+                           last_exit=max(r["exit_ts"] for r in sample), cutoff=cutoff,
+                           profile=profile), separators=(",", ":"))
+        for i in range(0, len(data), 2500):
+            print("GUARD_REFERENCE", tf, i, data[i:i+2500], flush=True)
+
+
 def evaluate(records, spot, futures, end, cutoff):
-    import xgboost as xgb
+    from guard2_shadow import load
     from entry_policy import MIN_ENTRY_R
     pool = [r for r in records if (r["entry_ts"] < end-192*HOUR and r["setup"] in TYPES)
             or (r["entry_ts"] >= cutoff and r["edge"] >= MIN_ENTRY_R)]
     pairs = paired(pool, futures, spot)
     rows = [p[1] for p in pairs]
     enrich(rows,spot)
-    dev = [r for r in rows if r["exit_ts"] < end-192*HOUR and r["filled"] and "x2" in r]
+    snapshot, frozen = load(), load_excursion()
+    if snapshot is None or snapshot["cal_end"] + 192*HOUR >= cutoff:
+        raise ValueError("Missing or overlapping Guard snapshot")
+    export_reference(rows, snapshot, end)
     test = [(s,n) for s,n,_,_ in pairs if n["entry_ts"] >= cutoff]
-    snapshot, model = fit_model(dev)
-    frozen = load_excursion()
-    comparable = [n for _,n in test if "x2" in n]
-    native = model.predict(xgb.DMatrix(np.stack([r["x2"] for r in comparable])))
-    portable = np.array([forecast(snapshot,r["x2"])[0] for r in comparable])
-    np.testing.assert_allclose(native, portable, atol=2e-6,rtol=0)
-    np.testing.assert_array_equal(native < MAE_LIMIT, portable < MAE_LIMIT)
+    if not test:
+        raise ValueError("No matched Guard holdout")
     report = {k:v for k,v in snapshot.items() if k not in ("trees","features","base")}
     report.update(paired=len(test), first=test[0][1]["entry_ts"], last=test[-1][1]["entry_ts"],
-                  scored=len(comparable), parity_max=float(np.max(abs(native-portable))),
-                  eligible=sum(r["entry_ts"]>=cutoff for r in pool),promotion=False)
+                  scored=sum("x2" in n for _,n in test), missing_history=0,
+                  eligible=sum(r["entry_ts"]>=cutoff for r in pool), promotion=False,
+                  sha256=GUARD2_SHA, policy=MAE_FP, challenger=LEGACY_FP, xgb=XGB_FP, tp1_r=1.2)
     forecasts = []
     books = {k:[] for k in ("spot_v1","spot_v2","perp_v1","perp_v2")}
     for s,n in test:
-        keep1 = keep2 = True
-        if n["setup"] in TYPES:
-            old = estimate_mae(frozen,n["feat"])
-            keep1 = keep2 = old < MAE_LIMIT
-            if "x2" in n:
-                new,p = forecast(snapshot,n["x2"])
-                keep2 = new < MAE_LIMIT
-                if n["filled"]:
-                    forecasts.append((n["setup"], n["mae"],old,new,float(n["r"]<0),p))
+        keep1, keep2, estimates = guard_decisions(n, frozen, snapshot)
+        if n["setup"] in TYPES and estimates is None:
+            report["missing_history"] += 1
+        if estimates is not None and n["filled"]:
+            old, new, p = estimates
+            forecasts.append((n["setup"], n["mae"],old,new,float(n["r"]<0),p))
         for name, keep in (("v1",keep1),("v2",keep2)):
             if keep:
                 books["spot_"+name].append(s)
@@ -134,10 +162,5 @@ def evaluate(records, spot, futures, end, cutoff):
             m=summary(book,stress)
             m.pop("monthly")
             report[key]["stress" if stress else "base"]=m
-    raw = encode(snapshot,sort_keys=True,separators=(",",":")).encode()
-    report["sha256"] = hashlib.sha256(raw).hexdigest()
-    blob = base64.b64encode(zlib.compress(raw,9)).decode()
-    for i in range(0,len(blob),1800):
-        print("GUARD2_MODEL",i,blob[i:i+1800],flush=True)
     print("GUARD2_REPORT",encode(report),flush=True)
     return report
