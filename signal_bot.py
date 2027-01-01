@@ -955,7 +955,7 @@ def _valid_ledger(state, now):
                 "OPEN", "UNFILLED", "LOSS", "WIN1", "WIN2", "EXPIRED", "INVALIDATED"):
             return False
         if row["status"] == "OPEN":
-            if not _watchable(row) or not finite_real(row.get("risk_pct")):
+            if not _watchable(row):
                 return False
         elif not finite_real(row.get("resolved_at")):
             return False
@@ -1788,6 +1788,12 @@ def scan_market_once(
             champ_eval_th = max(MIN_ENTRY_R, champ_eval_th)
 
         t_comp = time.monotonic()
+        # Older v2 rows can lack a sizing field. Keep replay and checkpointing
+        # active while withholding entries until these positions resolve.
+        missing_size = any(r.get("status") == "OPEN" and "risk_pct" not in r for r in state["__ledger__"])
+        if missing_size:
+            logger.warning("Missing open risk size. Monitoring only.")
+            decisions["missing_open_risk"] += 1
         locked_symbols, reserved_dirs, reserved_risks = _open_exposure(state)
         btc_4h_bias = compute_ema_bias(btc_4h_df, "4h", now_ts=wall_start)
         btc_1h_bias = compute_ema_bias(btc_1h_df, "1h", now_ts=wall_start)
@@ -1825,7 +1831,8 @@ def scan_market_once(
 
         # Stop new entries on a degraded feed. Ledger replay has already run
         # and setup reviews and persistence still execute below.
-        entry_symbols = symbols if ml_enabled and not degraded_reasons and (in_fresh_window or allow_stale_bar) else ()
+        entry_symbols = (symbols if ml_enabled and not missing_size and not degraded_reasons
+                         and (in_fresh_window or allow_stale_bar) else ())
         for sym in entry_symbols:
             prev_open = sym.upper() in locked_symbols
             for tf in timeframes:
