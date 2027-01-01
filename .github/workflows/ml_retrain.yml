@@ -12,7 +12,7 @@ on:
         default: true
         type: boolean
       dry_run:
-        description: "Evaluate Challenger without promoting or committing"
+        description: "Compatibility flag. Frozen policy research always runs read-only."
         required: false
         default: true
         type: boolean
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
 
 jobs:
@@ -55,7 +55,7 @@ jobs:
           python3 -m venv .venv-ml
           .venv-ml/bin/pip install --no-cache-dir -r requirements-ml.txt
 
-      - name: Restore private live signal ledger (for scoreboard and circuit breaker)
+      - name: Restore private live signal ledger (for matched outcomes)
         run: .venv-ml/bin/python .github/scripts/private_ledger.py get
 
       - name: Build a job-local historical archive
@@ -66,15 +66,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SEND_TELEGRAM: ${{ inputs.send_telegram }}
-          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          # Scheduled runs default to dry_run=true (fail-closed until exact shadow evidence passes).
-          DRY_RUN="${DRY_RUN:-true}"
-          SEND_TELEGRAM="${SEND_TELEGRAM:-true}"
-          FLAGS="--years 10 --skip-sync --save-report research_report.json"
-          if [ "$DRY_RUN" = "true" ]; then
-            FLAGS="$FLAGS --dry-run"
-          fi
+          FLAGS="--years 10 --skip-sync --dry-run --save-report research_report.json"
           if [ "$SEND_TELEGRAM" != "false" ]; then
             FLAGS="$FLAGS --send-telegram"
           fi
@@ -99,22 +92,6 @@ jobs:
             gate_summary.json
           if-no-files-found: warn
           retention-days: 14
-
-      - name: Commit promoted Champion ML artifacts (never touches best_config.json)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run == false }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git add -A ml_weights.json models/ 2>/dev/null || true
-          if git diff --cached --quiet; then
-            echo "Champion retained; no ML artifact changes to commit."
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore(ml): weekly Spot Champion/Challenger update [skip ci]"
-          AUTH_HEADER=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" push
 
       - name: Alert Telegram on failure
         if: failure()

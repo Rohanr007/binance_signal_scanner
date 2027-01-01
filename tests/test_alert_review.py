@@ -38,7 +38,8 @@ class TestAlertReview(TestCase):
     def test_monitor_keeps_all_minutes_and_skips_full_minute_shadow_trends(self):
         now = 1800000000 // 3600 * 3600 + 1800
         def rec(sym, strict=True):
-            return dict(status="OPEN", sym=sym, sent_at=now-3600, full_minutes_only=strict)
+            return dict(status="OPEN", sym=sym, sent_at=now-3600, full_minutes_only=strict,
+                        dir="LONG", tf="1h", entry=100., sl=99., tp1=101.2, tp2=102.5, risk_pct=.5)
         state = {"__ledger_version__": bot.LEDGER_SCHEMA_VERSION,
                  "__ledger__": [rec("ETHUSDT")],
                  "__shadow_ledger__": [rec("SOLUSDT"),rec("XRPUSDT", False)]}

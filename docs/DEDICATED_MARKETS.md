@@ -31,7 +31,7 @@ Derived research aggregates use [Binance Public Data](https://github.com/binance
 
 Run the **Breakout risk replay** workflow. It uses public archives and emits aggregate results only. No secrets, Telegram messages, account orders or model writes are needed.
 
-The frozen development XGBoost snapshot and 1.2R first target approximate the earlier policy without scoring historical data with a later refit. The original evaluation window has already been inspected. This study cannot promote a model. Require independent forward evidence and a maximum modeled drawdown of 12% under ordinary and stressed costs before considering any live change.
+The Guard comparison checks the frozen XGBoost and ensemble fingerprints and loads both deployed Guard snapshots. Both use a 1.2R first target. Incomplete hourly data blocks Guard 2.0 breakouts and retests, even when Guard 1.0 would pass them. The report includes the missing-history count and unrounded portfolio drawdown. The workflow also emits Guard reference histograms from development rows that exited before the training cutoff. The original evaluation window has already been inspected. This study cannot promote a model. Require independent forward evidence and a maximum modeled drawdown of 12% under ordinary and stressed costs before considering any live change.
 
 ### Reading the report
 

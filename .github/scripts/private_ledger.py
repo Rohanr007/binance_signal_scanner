@@ -108,6 +108,11 @@ def read_local(path):
 
 
 def write_private(data, sha, condition):
+    # Reads may recover recognizable positions from older data. Only an
+    # explicitly versioned current ledger may replace the durable snapshot.
+    version = json.loads(data).get("__ledger_version__")
+    if type(version) is not int or version != 2:
+        raise RuntimeError("Refusing to persist unknown ledger schema")
     headers = authorized()
     headers.update({"Content-Type": "application/json", **condition})
     _, out = request(URL, headers, method="PUT", data=data, max_bytes=4096)

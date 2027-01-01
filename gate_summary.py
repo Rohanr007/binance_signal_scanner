@@ -14,10 +14,17 @@ def fields(source, names):
 
 def summarize(report):
     out = fields(report, "dry_run trained_at promoted passed_promotion_checks selected_candidate "
-                 "active_version cv_folds wf_positive_frac oos_samples shadow_gate_status")
+                 "active_version incumbent_policy incumbent_fingerprint tp1_r guard_missing_history cv_folds wf_positive_frac oos_samples shadow_gate_status")
     out["psi"] = fields(report.get("psi"), "valid pred_psi mean_feature_psi max_feature_psi")
     out["gate_reasons"] = [s for s in report.get("gate_reasons", []) if isinstance(s, str)]
-    for key in ("champion", "challenger"):
+    if report.get("guard_forward"):
+        pair = report["guard_forward"]
+        out["guard_forward"] = fields(pair, "paired changed brier")
+        for side in ("live", "candidate"):
+            out["guard_forward"][side] = fields(pair.get(side), "fills wins mean")
+    for key in ("champion", "challenger", "guard1"):
+        if key == "guard1" and not report.get("guard1_oos_metrics"):
+            continue
         m = report.get(key + "_oos_metrics") or {}
         out[key] = fields(m, "alerts filled_trades filled_wins filled_win_rate_pct avg_r_per_filled "
                           "profit_factor portfolio_return_pct portfolio_dd_unrounded_pct sharpe "

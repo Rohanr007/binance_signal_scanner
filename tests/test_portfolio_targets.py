@@ -87,7 +87,8 @@ def test_monitor_scan_skips_inactive_symbols_but_keeps_replay(tmp_path, monkeypa
 
     now = 1800000000 // 3600 * 3600 + 1800
     state = {"__ledger_version__": bot.LEDGER_SCHEMA_VERSION,
-             "__ledger__": [dict(sym="ETHUSDT", status="OPEN", sent_at=now-240)],
+             "__ledger__": [dict(sym="ETHUSDT", status="OPEN", sent_at=now-240,
+                                 dir="LONG", tf="1h", entry=100., sl=99., tp1=101.2, tp2=102.5, risk_pct=.5)],
              "__shadow_ledger__": [dict(sym="SOLUSDT", status="OPEN", sent_at=now-60)]}
     candles = Mock(return_value={})
     minutes = Mock(return_value={})

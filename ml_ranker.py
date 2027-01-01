@@ -1108,14 +1108,14 @@ def compute_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10,
     return _psi_divergence(_psi_histogram(exp, inner), _psi_histogram(act, inner))
 
 
-def build_reference_profile(X: np.ndarray, probs: np.ndarray, bins: int = 10) -> dict[str, Any]:
+def build_reference_profile(X: np.ndarray, probs: np.ndarray, bins: int = 10, *, names=FEATURE_NAMES) -> dict[str, Any]:
     """Versioned, full-coverage reference from one model and development data."""
     X = np.asarray(X, dtype=np.float64)
     pred = _psi_sample(probs)
-    if X.ndim != 2 or X.shape[1] != len(FEATURE_NAMES) or pred is None or len(pred) != len(X):
+    if X.ndim != 2 or X.shape[1] != len(names) or pred is None or len(pred) != len(X):
         return {}
     feat_edges, feat_pcts = {}, {}
-    for idx, name in enumerate(FEATURE_NAMES):
+    for idx, name in enumerate(names):
         col = _psi_sample(X[:, idx])
         if col is None:
             return {}
@@ -1128,14 +1128,14 @@ def build_reference_profile(X: np.ndarray, probs: np.ndarray, bins: int = 10) ->
 
 
 def compute_psi_against_profile(ref_profile: dict[str, Any] | None,
-                                X_cur: np.ndarray, probs_cur: np.ndarray) -> dict[str, Any]:
+                                X_cur: np.ndarray, probs_cur: np.ndarray, *, names=FEATURE_NAMES) -> dict[str, Any]:
     """Return JSON-safe null metrics when coverage, samples or profile are invalid."""
     invalid = {"pred_psi": None, "mean_feature_psi": None, "max_feature_psi": None,
                "valid": False, "feature_psi": {}}
     X_cur = np.asarray(X_cur, dtype=np.float64)
     pred = _psi_sample(probs_cur)
     if (not isinstance(ref_profile, dict) or ref_profile.get("schema_version") != 2
-            or X_cur.ndim != 2 or X_cur.shape[1] != len(FEATURE_NAMES)
+            or X_cur.ndim != 2 or X_cur.shape[1] != len(names)
             or pred is None or len(pred) != len(X_cur)):
         return invalid
     def hist_psi(edges, pcts, vals):
@@ -1151,7 +1151,7 @@ def compute_psi_against_profile(ref_profile: dict[str, Any] | None,
     try:
         fe, fp = ref_profile["feature_edges"], ref_profile["feature_pcts"]
         values = {name: hist_psi(fe[name], fp[name], X_cur[:, idx])
-                  for idx, name in enumerate(FEATURE_NAMES)}
+                  for idx, name in enumerate(names)}
         p = hist_psi(ref_profile["pred_edges"], ref_profile["pred_pcts"], pred)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
         return invalid
